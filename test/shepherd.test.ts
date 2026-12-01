@@ -3614,3 +3614,110 @@ test("PR Shepherd: setThinkingLevel persists to SQLite, updates conversations, a
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("PR Shepherd poller: detects new GitHub comment/review count on unchanged SHA and clears via markCommentsSeen/reviewPr", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-comments-"));
+	try {
+		const repoPath = path.join(tmpDir, "repo");
+		await fs.mkdir(repoPath, { recursive: true });
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+		const events: string[] = [];
+
+		let commentCount = 2;
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return [
+					{
+						number: 77,
+						title: "Comment delta PR",
+						author: "alice",
+						url: "https://github.com/acme/demo/pull/77",
+						baseRefName: "main",
+						headRefName: "feat/comments",
+						headRefOid: "sha-comments-1",
+						isDraft: false,
+						updatedAt: `2026-12-01T10:0${commentCount}:00Z`,
+						commentCount,
+					},
+				];
+			},
+			async ensureWorktree() {
+				const wt = path.join(worktreesDir, "acme_demo-pr-77");
+				await fs.mkdir(wt, { recursive: true });
+				return wt;
+			},
+			async getPrDiff({ baseRef, headSha }) {
+				return { mode: "full", range: `${baseRef}..${headSha}`, changedFiles: "M a.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "All green";
+			},
+			async postReview() {
+				return "Posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([fauxAssistantMessage("Initial review of #77")]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+				onEvent: (msg) => events.push(msg),
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 1);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			let pr = (await shepherd.listPrs(BACKGROUND_CONTEXT))[0]!;
+			assert.equal(pr.ref.commentCount, 2);
+			assert.equal(pr.ref.hasUnreadComments, false);
+
+			// Teammate posts 2 new comments without pushing a new commit
+			commentCount = 4;
+			await shepherd.triggerPoll("check-comments", BACKGROUND_CONTEXT);
+			await waitUntil(async () => Boolean((await shepherd.listPrs(BACKGROUND_CONTEXT))[0]?.ref.hasUnreadComments));
+
+			pr = (await shepherd.listPrs(BACKGROUND_CONTEXT))[0]!;
+			assert.equal(pr.ref.commentCount, 4);
+			assert.equal(pr.ref.hasUnreadComments, true);
+			assert.equal(pr.state?.hasUnreadComments, true);
+			assert.ok(events.some((e) => e.includes("New GitHub comment(s) on acme/demo#77 (+2")));
+
+			// Opening/acknowledging clears the unread flag
+			const cleared = await shepherd.markCommentsSeen("77", BACKGROUND_CONTEXT);
+			assert.equal(cleared, true);
+			pr = (await shepherd.listPrs(BACKGROUND_CONTEXT))[0]!;
+			assert.equal(pr.ref.hasUnreadComments, false);
+			assert.equal(pr.state?.hasUnreadComments, false);
+			assert.equal(pr.ref.lastSeenCommentCount, 4);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

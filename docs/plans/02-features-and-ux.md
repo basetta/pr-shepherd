@@ -91,10 +91,10 @@ The poller only triggers or flags activity when `headRefOid` changes. If a teamm
 - `test/shepherd.test.ts`
 
 ### Acceptance Criteria
-- [ ] Poller detects increased comment/review count on unchanged SHA, marks `hasUnreadComments = true`, and emits an event.
-- [ ] Opening/reviewing/acknowledging clears `hasUnreadComments`.
-- [ ] Test verifies comment-count delta detection without SHA change.
-- [ ] `npm run typecheck && npm test` passes.
+- [x] Poller detects increased comment/review count on unchanged SHA, marks `hasUnreadComments = true`, and emits an event.
+- [x] Opening/reviewing/acknowledging clears `hasUnreadComments`.
+- [x] Test verifies comment-count delta detection without SHA change.
+- [x] `npm run typecheck && npm test` passes.
 
 ---
 

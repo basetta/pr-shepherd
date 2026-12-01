@@ -296,6 +296,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					r.ref.mergeable === "CONFLICTING" ||
 					r.ref.mergeStateStatus === "BLOCKED" ||
 					r.ref.mergeStateStatus === "DIRTY" ||
+					Boolean(r.ref.hasUnreadComments || r.state?.hasUnreadComments) ||
 					(r.state?.findings.some((f) => f.status === "open") ?? false),
 			);
 		} else if (filterMode === "active") {
@@ -1365,6 +1366,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						selectedFindingIndex = 0;
 						findingScrollOffset = 0;
 						textScrollOffset = 0;
+						if (current.ref.hasUnreadComments || current.state?.hasUnreadComments) {
+							void options.shepherd.markCommentsSeen(current.ref.key, BACKGROUND_CONTEXT).catch(() => {});
+						}
 						void ensurePrWatch(current.ref.key);
 						render();
 						void refreshData();
@@ -1888,7 +1892,11 @@ function renderPrTable(
 					: `${DIM}${padRight(truncatePlain(findingsRaw, colFindings), colFindings)}${RESET}`;
 
 		const authorStr = padRight(truncatePlain(`@${row.ref.author}`, colAuthor), colAuthor);
-		const titleStr = padRight(truncatePlain(row.ref.title, colTitle), colTitle);
+		const hasUnread = Boolean(row.ref.hasUnreadComments || row.state?.hasUnreadComments);
+		const titleDisplay = hasUnread ? `[💬 new] ${row.ref.title}` : row.ref.title;
+		const titleStr = hasUnread
+			? `${CYAN}${padRight(truncatePlain(titleDisplay, colTitle), colTitle)}${RESET}`
+			: padRight(truncatePlain(titleDisplay, colTitle), colTitle);
 
 		const pointer = isSelected ? "▸ " : "  ";
 		const line = `${pointer}${prStr} ${repoStr} ${statusColored} ${ciColored} ${shaStr} ${findingsColored} ${authorStr} ${titleStr}`;

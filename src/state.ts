@@ -77,6 +77,9 @@ export type TrackedPrRef = {
 	mergeStateStatus?: string;
 	reviewDecision?: string;
 	labels?: string[];
+	commentCount?: number;
+	lastSeenCommentCount?: number;
+	hasUnreadComments?: boolean;
 };
 
 export type ShepherdRegistryState = {
@@ -139,6 +142,8 @@ export type PrState = {
 	mergeable?: string;
 	mergeStateStatus?: string;
 	reviewDecision?: string;
+	commentCount?: number;
+	hasUnreadComments?: boolean;
 	forkedFromPrKey?: string;
 };
 

@@ -988,6 +988,28 @@ export class PrShepherd {
 		return sigResult === "delivered";
 	}
 
+	async markCommentsSeen(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<boolean> {
+		const ref = await this.resolvePr(identifier, context);
+		let cleared = false;
+		await this.#root.commit(async (tx) => {
+			const reg = await tx.doc(ShepherdRegistryDoc);
+			const tracked = reg.prs[ref.key];
+			const prDoc = await tx.doc(PrStateDoc, ref.conversationId);
+			if (tracked?.hasUnreadComments || prDoc.hasUnreadComments) {
+				cleared = true;
+			}
+			if (tracked) {
+				tracked.hasUnreadComments = false;
+				if (tracked.commentCount !== undefined) {
+					tracked.lastSeenCommentCount = tracked.commentCount;
+				}
+			}
+			prDoc.hasUnreadComments = false;
+			return undefined;
+		}, context);
+		return cleared;
+	}
+
 	async reviewPr(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<TrackedPrRef> {
 		return await this.reviewPrNow(identifier, context);
 	}
@@ -1024,10 +1046,13 @@ export class PrShepherd {
 			if (tracked) {
 				if (effectiveWorktreePath) tracked.worktreePath = effectiveWorktreePath;
 				tracked.lastSubmittedSha = ref.headSha;
+				tracked.hasUnreadComments = false;
+				if (tracked.commentCount !== undefined) tracked.lastSeenCommentCount = tracked.commentCount;
 			}
 			const prDoc = await tx.doc(PrStateDoc, ref.conversationId);
 			if (effectiveWorktreePath) prDoc.worktreePath = effectiveWorktreePath;
 			prDoc.status = "reviewing";
+			prDoc.hasUnreadComments = false;
 			return undefined;
 		}, context);
 
@@ -1062,6 +1087,9 @@ export class PrShepherd {
 		const ref = await this.resolvePr(identifier, context);
 		const conv = await this.harness.conversation(ref.conversationId, context);
 		if (!conv) throw new Error(`Conversation ${ref.conversationId} not found for ${ref.key}`);
+		if (ref.hasUnreadComments) {
+			await this.markCommentsSeen(ref.key, context);
+		}
 
 		const prState = await this.harness.snapshot(PrStateDoc, ref.conversationId, context);
 		const openFindings = (prState?.findings ?? []).filter((f) => f.status === "open");

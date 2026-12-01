@@ -1135,6 +1135,15 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 								target.reviewDecision !== pr.reviewDecision;
 							const labelsChanged =
 								JSON.stringify(target.labels ?? []) !== JSON.stringify(nextLabels ?? []);
+							const prevCommentCount = target.commentCount;
+							const commentCountChanged =
+								pr.commentCount !== undefined && pr.commentCount !== prevCommentCount;
+							const newCommentDelta =
+								pr.commentCount !== undefined &&
+								prevCommentCount !== undefined &&
+								pr.commentCount > prevCommentCount
+									? pr.commentCount - prevCommentCount
+									: 0;
 							const metadataChanged =
 								target.title !== pr.title ||
 								target.baseRef !== pr.baseRefName ||
@@ -1145,7 +1154,8 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 								target.url !== pr.url ||
 								ciChanged ||
 								mergeChanged ||
-								labelsChanged;
+								labelsChanged ||
+								commentCountChanged;
 							if (!metadataChanged) return;
 							const ciFlippedToFail = target.ciOverall !== "fail" && pr.ciOverall === "fail";
 							const ciFlippedToPass = target.ciOverall === "pending" && pr.ciOverall === "pass";
@@ -1168,6 +1178,15 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 									if (pr.reviewDecision !== undefined) tracked.reviewDecision = pr.reviewDecision;
 									if (nextLabels !== undefined) tracked.labels = nextLabels;
 									else delete tracked.labels;
+									if (pr.commentCount !== undefined) {
+										if (tracked.commentCount === undefined) {
+											tracked.lastSeenCommentCount = pr.commentCount;
+										}
+										tracked.commentCount = pr.commentCount;
+										if (newCommentDelta > 0) {
+											tracked.hasUnreadComments = true;
+										}
+									}
 									const prDoc = await tx.doc(PrStateDoc, tracked.conversationId);
 									prDoc.title = pr.title;
 									prDoc.baseRef = pr.baseRefName;
@@ -1177,6 +1196,8 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 									if (pr.mergeable !== undefined) prDoc.mergeable = pr.mergeable;
 									if (pr.mergeStateStatus !== undefined) prDoc.mergeStateStatus = pr.mergeStateStatus;
 									if (pr.reviewDecision !== undefined) prDoc.reviewDecision = pr.reviewDecision;
+									if (pr.commentCount !== undefined) prDoc.commentCount = pr.commentCount;
+									if (newCommentDelta > 0) prDoc.hasUnreadComments = true;
 								}
 								return undefined;
 							}, context);
@@ -1186,6 +1207,11 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 								);
 							} else if (ciFlippedToPass) {
 								options.onEvent?.(`CI passed on ${prKey}`);
+							}
+							if (newCommentDelta > 0) {
+								options.onEvent?.(
+									`New GitHub comment(s) on ${prKey} (+${newCommentDelta}, total ${pr.commentCount})`,
+								);
 							}
 						};
 
@@ -1223,6 +1249,8 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 									if (pr.mergeable !== undefined) prDoc.mergeable = pr.mergeable;
 									if (pr.mergeStateStatus !== undefined) prDoc.mergeStateStatus = pr.mergeStateStatus;
 									if (pr.reviewDecision !== undefined) prDoc.reviewDecision = pr.reviewDecision;
+									if (pr.commentCount !== undefined) prDoc.commentCount = pr.commentCount;
+									prDoc.hasUnreadComments = false;
 
 									reg.prs[prKey] = {
 										key: prKey,
@@ -1246,6 +1274,9 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 										...(pr.mergeStateStatus !== undefined ? { mergeStateStatus: pr.mergeStateStatus } : {}),
 										...(pr.reviewDecision !== undefined ? { reviewDecision: pr.reviewDecision } : {}),
 										...(nextLabels !== undefined ? { labels: nextLabels } : {}),
+										...(pr.commentCount !== undefined
+											? { commentCount: pr.commentCount, lastSeenCommentCount: pr.commentCount, hasUnreadComments: false }
+											: {}),
 									};
 									return undefined;
 								}, context);
@@ -1323,6 +1354,8 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 								if (pr.mergeable !== undefined) prDoc.mergeable = pr.mergeable;
 								if (pr.mergeStateStatus !== undefined) prDoc.mergeStateStatus = pr.mergeStateStatus;
 								if (pr.reviewDecision !== undefined) prDoc.reviewDecision = pr.reviewDecision;
+								if (pr.commentCount !== undefined) prDoc.commentCount = pr.commentCount;
+								prDoc.hasUnreadComments = false;
 
 								reg.prs[prKey] = {
 									key: prKey,
@@ -1346,6 +1379,9 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 									...(pr.mergeStateStatus !== undefined ? { mergeStateStatus: pr.mergeStateStatus } : {}),
 									...(pr.reviewDecision !== undefined ? { reviewDecision: pr.reviewDecision } : {}),
 									...(nextLabels !== undefined ? { labels: nextLabels } : {}),
+									...(pr.commentCount !== undefined
+										? { commentCount: pr.commentCount, lastSeenCommentCount: pr.commentCount, hasUnreadComments: false }
+										: {}),
 								};
 								conversationId = created.id;
 							} else {
@@ -1362,6 +1398,8 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 								if (pr.mergeable !== undefined) prDoc.mergeable = pr.mergeable;
 								if (pr.mergeStateStatus !== undefined) prDoc.mergeStateStatus = pr.mergeStateStatus;
 								if (pr.reviewDecision !== undefined) prDoc.reviewDecision = pr.reviewDecision;
+								if (pr.commentCount !== undefined) prDoc.commentCount = pr.commentCount;
+								prDoc.hasUnreadComments = false;
 
 								tracked.title = pr.title;
 								tracked.baseRef = pr.baseRefName;
@@ -1378,6 +1416,11 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 								if (pr.reviewDecision !== undefined) tracked.reviewDecision = pr.reviewDecision;
 								if (nextLabels !== undefined) tracked.labels = nextLabels;
 								else delete tracked.labels;
+								if (pr.commentCount !== undefined) {
+									tracked.commentCount = pr.commentCount;
+									tracked.lastSeenCommentCount = pr.commentCount;
+								}
+								tracked.hasUnreadComments = false;
 							}
 							return undefined;
 						}, context);

@@ -44,6 +44,7 @@ export interface GitHubPrSummary {
 	readonly mergeStateStatus?: string;
 	readonly reviewDecision?: string;
 	readonly labels?: readonly string[];
+	readonly commentCount?: number;
 }
 
 export interface RebasePrResult {
@@ -256,7 +257,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					"--limit",
 					String(limit),
 					"--json",
-					"number,title,author,url,baseRefName,headRefName,headRefOid,isDraft,updatedAt,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,labels",
+					"number,title,author,url,baseRefName,headRefName,headRefOid,isDraft,updatedAt,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,labels,comments,reviews",
 				],
 				localRepoPath,
 				{ signal: options?.signal },
@@ -276,6 +277,8 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 				mergeStateStatus?: string;
 				reviewDecision?: string;
 				labels?: Array<{ name?: string } | string>;
+				comments?: unknown[];
+				reviews?: unknown[];
 			}>;
 			return raw.map((pr) => {
 				const rollup = summarizeStatusCheckRollup(pr.statusCheckRollup);
@@ -283,6 +286,11 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					? pr.labels
 							.map((l) => (typeof l === "string" ? l.trim() : typeof l?.name === "string" ? l.name.trim() : ""))
 							.filter(Boolean)
+					: undefined;
+				const hasCommentFields = Array.isArray(pr.comments) || Array.isArray(pr.reviews);
+				const commentCount = hasCommentFields
+					? (Array.isArray(pr.comments) ? pr.comments.length : 0) +
+						(Array.isArray(pr.reviews) ? pr.reviews.length : 0)
 					: undefined;
 				return {
 					number: pr.number,
@@ -301,6 +309,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					...(pr.mergeStateStatus ? { mergeStateStatus: pr.mergeStateStatus } : {}),
 					...(pr.reviewDecision ? { reviewDecision: pr.reviewDecision } : {}),
 					...(labels && labels.length > 0 ? { labels } : {}),
+					...(commentCount !== undefined ? { commentCount } : {}),
 				};
 			});
 		},
