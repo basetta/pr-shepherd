@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import net from "node:net";
 import { runCmd } from "./git.ts";
 import type { WatchedRepo } from "./state.ts";
 
@@ -62,12 +63,69 @@ export function parseGitRemoteUrl(rawUrl: string): ParsedGitRemote {
 	return { protocol: "other" };
 }
 
+export type PreflightEndpointProbe = (
+	url: string,
+	timeoutMs?: number,
+) => Promise<{ readonly ok: true } | { readonly ok: false; readonly code?: string; readonly error: string }>;
+
+function extractSocketError(err: unknown): { readonly code?: string; readonly error: string } {
+	if (err instanceof AggregateError && err.errors.length > 0) {
+		const first = err.errors[0] as NodeJS.ErrnoException | undefined;
+		const code = first?.code;
+		const msg = first?.message || code || err.message || "Connection failed";
+		return { ...(code ? { code } : {}), error: code && !msg.includes(code) ? `${code}: ${msg}` : msg };
+	}
+	const e = err as NodeJS.ErrnoException | undefined;
+	const code = e?.code;
+	const msg = e?.message || String(err);
+	return { ...(code ? { code } : {}), error: code && !msg.includes(code) ? `${code}: ${msg}` : msg };
+}
+
+export async function probeTcpEndpoint(
+	rawUrl: string,
+	timeoutMs = 4_000,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly code?: string; readonly error: string }> {
+	let parsed: URL;
+	try {
+		parsed = new URL(rawUrl);
+	} catch {
+		return { ok: false, error: `Invalid URL: ${rawUrl}` };
+	}
+	const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+	const host = parsed.hostname.replace(/^\[|\]$/g, "");
+	return await new Promise((resolve) => {
+		let settled = false;
+		const finish = (
+			result: { readonly ok: true } | { readonly ok: false; readonly code?: string; readonly error: string },
+		) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			socket.destroy();
+			resolve(result);
+		};
+		const socket = net.createConnection({ host, port, autoSelectFamily: true });
+		const timer = setTimeout(() => {
+			finish({ ok: false, code: "ETIMEDOUT", error: `Connection timed out after ${timeoutMs}ms` });
+		}, timeoutMs);
+		socket.once("connect", () => finish({ ok: true }));
+		socket.once("error", (err) => finish({ ok: false, ...extractSocketError(err) }));
+	});
+}
+
+function isLocalHostname(hostname: string): boolean {
+	const h = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+	return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "0.0.0.0";
+}
+
 export async function runStartupPreflight(options: {
 	readonly repos: readonly Pick<WatchedRepo, "ownerRepo" | "localPath">[];
 	readonly modelConfigured?: boolean;
 	readonly modelLabel?: string;
+	readonly modelBaseUrl?: string;
 	readonly runner?: PreflightCmdRunner;
 	readonly pathExists?: (p: string) => Promise<boolean>;
+	readonly probeEndpoint?: PreflightEndpointProbe;
 }): Promise<PreflightReport> {
 	const runner: PreflightCmdRunner =
 		options.runner ??
@@ -256,10 +314,51 @@ export async function runStartupPreflight(options: {
 		}),
 	);
 
-	const [ghChecks, sshChecks] = await Promise.all([ghChecksPromise, sshChecksPromise]);
+	const probeEndpoint = options.probeEndpoint ?? probeTcpEndpoint;
+
+	const modelEndpointPromise: Promise<PreflightCheck | undefined> = (async () => {
+		const rawUrl = options.modelBaseUrl?.trim();
+		if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return undefined;
+		let origin = rawUrl;
+		let isLocal = false;
+		try {
+			const parsed = new URL(rawUrl);
+			origin = parsed.origin;
+			isLocal = isLocalHostname(parsed.hostname);
+		} catch {
+			// handled by probeEndpoint
+		}
+		const providerName = options.modelLabel?.split("/")[0] || "model";
+		const res = await probeEndpoint(rawUrl, 4_000);
+		if (res.ok) {
+			return {
+				id: "model-endpoint",
+				label: `AI model endpoint (${providerName})`,
+				status: "ok",
+				detail: `reachable (${origin})`,
+			};
+		}
+		const isRefused = res.code === "ECONNREFUSED" || /ECONNREFUSED/i.test(res.error);
+		return {
+			id: "model-endpoint",
+			label: `AI model endpoint (${providerName})`,
+			status: "fail",
+			detail: `cannot connect to ${origin} (${res.code ?? res.error})`,
+			hint:
+				isLocal && isRefused
+					? `Local proxy at ${origin} is not running. Start your ${providerName} service first, or switch models with --model / Ctrl+M.`
+					: `Check network/VPN access to ${origin}, or switch models with --model / Ctrl+M.`,
+		};
+	})();
+
+	const [ghChecks, sshChecks, modelEndpointCheck] = await Promise.all([
+		ghChecksPromise,
+		sshChecksPromise,
+		modelEndpointPromise,
+	]);
 	checks.push(...ghChecks, ...sshChecks);
 
-	// 3. Model / provider configuration check
+	// 3. Model / provider configuration & endpoint reachability check
 	if (options.modelConfigured !== undefined) {
 		checks.push(
 			options.modelConfigured
@@ -277,6 +376,9 @@ export async function runStartupPreflight(options: {
 						hint: "Set an API key (e.g. ANTHROPIC_API_KEY / OPENAI_API_KEY) or configure ~/.pi/agent/models.json.",
 					},
 		);
+	}
+	if (modelEndpointCheck) {
+		checks.push(modelEndpointCheck);
 	}
 
 	const ok = checks.every((c) => c.status !== "fail");

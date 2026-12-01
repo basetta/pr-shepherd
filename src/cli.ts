@@ -106,7 +106,11 @@ async function runOneShotCommand(
 	args: readonly string[],
 	asJson: boolean,
 	shepherd: PrShepherd,
-	meta?: { readonly modelConfigured: boolean; readonly initialRepos: readonly string[] },
+	meta?: {
+		readonly modelConfigured: boolean;
+		readonly initialRepos: readonly string[];
+		readonly models?: Models;
+	},
 ): Promise<void> {
 	if (command === "doctor") {
 		const storedRepos = await shepherd.listRepos(BACKGROUND_CONTEXT);
@@ -121,10 +125,12 @@ async function runOneShotCommand(
 				})),
 		];
 		const model = shepherd.getDefaultModel();
+		const modelDef = meta?.models?.getModel(model.provider, model.modelId);
 		const report = await runStartupPreflight({
 			repos,
 			modelConfigured: meta?.modelConfigured ?? true,
 			modelLabel: `${model.provider}/${model.modelId}`,
+			...(modelDef?.baseUrl ? { modelBaseUrl: modelDef.baseUrl } : {}),
 		});
 		if (asJson) {
 			console.log(JSON.stringify(report, null, 2));
@@ -272,6 +278,7 @@ async function main(): Promise<void> {
 			await runOneShotCommand(oneShotCmd, positional.slice(1), argv.includes("--json"), shepherd, {
 				modelConfigured: detection.configured,
 				initialRepos: config.initialRepos,
+				models,
 			});
 		} finally {
 			await shepherd.close(BACKGROUND_CONTEXT);
@@ -328,10 +335,12 @@ async function main(): Promise<void> {
 					localPath: path.resolve(p),
 				})),
 		];
+		const probeModelDef = models.getModel(probeModel.provider, probeModel.modelId);
 		const preflight = await runStartupPreflight({
 			repos: mergedRepos,
 			modelConfigured: detection.configured,
 			modelLabel: `${probeModel.provider}/${probeModel.modelId}`,
+			...(probeModelDef?.baseUrl ? { modelBaseUrl: probeModelDef.baseUrl } : {}),
 		});
 		if (!preflight.ok) {
 			console.log(formatPreflightReport(preflight, Boolean(output.isTTY)));
@@ -525,10 +534,12 @@ async function runRepl(options: {
 					case "doctor": {
 						const repos = await shepherd.listRepos(BACKGROUND_CONTEXT);
 						const curModel = options.currentModel();
+						const curModelDef = models.getModel(curModel.provider, curModel.modelId);
 						const report = await runStartupPreflight({
 							repos,
 							modelConfigured: options.configured,
 							modelLabel: `${curModel.provider}/${curModel.modelId}`,
+							...(curModelDef?.baseUrl ? { modelBaseUrl: curModelDef.baseUrl } : {}),
 						});
 						console.log(formatPreflightReport(report, Boolean(output.isTTY)));
 						break;

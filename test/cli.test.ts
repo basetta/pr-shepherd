@@ -304,15 +304,18 @@ test("startup preflight checks parse remotes, verify gh/ssh auth, and report act
 	const okReport = await runStartupPreflight({
 		repos,
 		modelConfigured: true,
-		modelLabel: "anthropic/claude-sonnet-4-5",
+		modelLabel: "hai-proxy/anthropic--claude-4.6-sonnet",
+		modelBaseUrl: "http://localhost:6655/anthropic",
 		runner: healthyRunner,
 		pathExists: async () => true,
+		probeEndpoint: async () => ({ ok: true }),
 	});
 	assert.equal(okReport.ok, true);
 	// Deduplicates SSH checks across repos sharing git@github.com
 	assert.equal(sshCalls, 1);
+	assert.match(formatPreflightReport(okReport, false), /✓ AI model endpoint \(hai-proxy\): reachable \(http:\/\/localhost:6655\)/);
 
-	// 2) SSH agent empty + missing repo + unauthenticated gh
+	// 2) SSH agent empty + missing repo + unauthenticated gh + unreachable local proxy (ECONNREFUSED)
 	const failingRunner: PreflightCmdRunner = async (file, args) => {
 		if (file === "git" && args[0] === "remote") {
 			return { stdout: "ssh://git@github.com/emartech/me-msg-generator.git\n", stderr: "", exitCode: 0 };
@@ -331,8 +334,11 @@ test("startup preflight checks parse remotes, verify gh/ssh auth, and report act
 	const failReport = await runStartupPreflight({
 		repos,
 		modelConfigured: false,
+		modelLabel: "hai-proxy/anthropic--claude-4.6-sonnet",
+		modelBaseUrl: "http://localhost:6655/anthropic",
 		runner: failingRunner,
 		pathExists: async (p) => p !== "/repos/me-cli",
+		probeEndpoint: async () => ({ ok: false, code: "ECONNREFUSED", error: "connect ECONNREFUSED 127.0.0.1:6655" }),
 	});
 	assert.equal(failReport.ok, false);
 	assert.equal(failReport.hasWarnings, true);
@@ -342,4 +348,6 @@ test("startup preflight checks parse remotes, verify gh/ssh auth, and report act
 	assert.match(formatted, /✗ SSH git auth \(git@github\.com\)/);
 	assert.match(formatted, /ssh-add/);
 	assert.match(formatted, /! AI model config:/);
+	assert.match(formatted, /✗ AI model endpoint \(hai-proxy\): cannot connect to http:\/\/localhost:6655 \(ECONNREFUSED\)/);
+	assert.match(formatted, /Local proxy at http:\/\/localhost:6655 is not running/);
 });
