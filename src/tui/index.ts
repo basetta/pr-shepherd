@@ -182,6 +182,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		polling: false,
 	};
 	let detail: DetailSnapshot | undefined;
+	let activeDetailPrKey: string | undefined;
 	let statusMessage = "Ready. Use ↑/↓ to browse PRs, Enter to inspect findings, m to choose model, ? for help.";
 	let showHelpOverlay = false;
 	let promptState: InputPromptState | undefined;
@@ -275,6 +276,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	const filteredRows = (): PrSummaryRow[] => filterPrRows(rows, filterMode, searchQuery);
 
 	const selectedRow = (): PrSummaryRow | undefined => {
+		if (mode === "detail" && activeDetailPrKey) {
+			const pinned = rows.find((r) => r.ref.key === activeDetailPrKey);
+			if (pinned) return pinned;
+		}
 		const list = filteredRows();
 		if (list.length === 0) return undefined;
 		selectedPrIndex = Math.max(0, Math.min(selectedPrIndex, list.length - 1));
@@ -597,9 +602,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			}
 
 			// If the PR currently open in Detail view was closed/merged and removed, return cleanly to table
-			if (mode === "detail" && currentSelectedKey && !rows.some((r) => r.ref.key === currentSelectedKey)) {
+			if (mode === "detail" && activeDetailPrKey && !rows.some((r) => r.ref.key === activeDetailPrKey)) {
+				const closedKey = activeDetailPrKey;
+				activeDetailPrKey = undefined;
 				mode = "table";
-				statusMessage = `PR ${currentSelectedKey} was closed/merged and removed.`;
+				statusMessage = `PR ${closedKey} was closed/merged and removed.`;
 				void stopPrWatch();
 			}
 
@@ -1397,6 +1404,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 								if (allIdx >= 0) selectedPrIndex = allIdx;
 							}
 							mode = "detail";
+							activeDetailPrKey = ag.prKey;
 							detailTab = ag.status === "working" ? "transcript" : ag.status === "approval" ? "draft" : "findings";
 							selectedFindingIndex = 0;
 							findingScrollOffset = 0;
@@ -1464,6 +1472,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					}
 					if ((key.name === "return" || key.name === "enter" || key.name === "right" || str === "l") && current) {
 						mode = "detail";
+						activeDetailPrKey = current.ref.key;
 						const curDetail = detailFor(current);
 						const curApproval = pendingApprovalFor(current);
 						detailTab = curApproval && (curDetail?.findings.length ?? 0) === 0 ? "draft" : "findings";
@@ -1484,6 +1493,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				} else if (mode === "detail") {
 					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b") {
 						mode = "table";
+						activeDetailPrKey = undefined;
 						void stopPrWatch();
 						render();
 						return;
@@ -1706,6 +1716,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						if (allIdx >= 0) selectedPrIndex = allIdx;
 					}
 					mode = "detail";
+					activeDetailPrKey = current.ref.key;
 					detailTab = "changes";
 					textScrollOffset = 0;
 					void ensurePrWatch(current.ref.key);
@@ -1724,6 +1735,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						if (allIdx >= 0) selectedPrIndex = allIdx;
 					}
 					mode = "detail";
+					activeDetailPrKey = current.ref.key;
 					detailTab = "ci";
 					textScrollOffset = 0;
 					void ensurePrWatch(current.ref.key);
