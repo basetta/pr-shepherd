@@ -416,6 +416,7 @@ export class PrShepherd {
 			includeDrafts: options.config.includeDrafts,
 			postComments: () => postCommentsRef.current,
 			maxConcurrentReviews: options.config.maxConcurrentReviews,
+			maxOpenPrs: options.config.maxOpenPrs,
 			defaultModel: () => defaultModelRef.current,
 			defaultThinkingLevel: () => options.config.thinkingLevel,
 			appendSystem: options.config.appendSystem,

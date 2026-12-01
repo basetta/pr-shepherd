@@ -83,9 +83,21 @@ export interface WorktreeChangesResult {
 	readonly note?: string;
 }
 
+export const DEFAULT_MAX_OPEN_PRS = 200;
+
+export type GitHubPrState = "OPEN" | "CLOSED" | "MERGED" | "UNKNOWN";
+
 export interface GitHubAdapter {
 	resolveOwnerRepo(localRepoPath: string): Promise<string>;
-	listOpenPrs(localRepoPath: string): Promise<GitHubPrSummary[]>;
+	listOpenPrs(
+		localRepoPath: string,
+		options?: { readonly limit?: number; readonly signal?: AbortSignal },
+	): Promise<GitHubPrSummary[]>;
+	getPrState?(
+		localRepoPath: string,
+		prNumber: number,
+		options?: { readonly signal?: AbortSignal },
+	): Promise<GitHubPrState>;
 	ensureWorktree(options: {
 		readonly localRepoPath: string;
 		readonly ownerRepo: string;
@@ -188,7 +200,11 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 			return parsed.nameWithOwner;
 		},
 
-		async listOpenPrs(localRepoPath: string): Promise<GitHubPrSummary[]> {
+		async listOpenPrs(
+			localRepoPath: string,
+			options?: { readonly limit?: number; readonly signal?: AbortSignal },
+		): Promise<GitHubPrSummary[]> {
+			const limit = Math.max(1, Math.floor(options?.limit ?? DEFAULT_MAX_OPEN_PRS));
 			const { stdout } = await runCmd(
 				"gh",
 				[
@@ -197,7 +213,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					"--state",
 					"open",
 					"--limit",
-					"50",
+					String(limit),
 					"--json",
 					"number,title,author,url,baseRefName,headRefName,headRefOid,isDraft,updatedAt,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision",
 				],
@@ -238,6 +254,20 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					...(pr.reviewDecision ? { reviewDecision: pr.reviewDecision } : {}),
 				};
 			});
+		},
+
+		async getPrState(
+			localRepoPath: string,
+			prNumber: number,
+			_options?: { readonly signal?: AbortSignal },
+		): Promise<GitHubPrState> {
+			const { stdout } = await runCmd("gh", ["pr", "view", String(prNumber), "--json", "state"], localRepoPath);
+			const parsed = JSON.parse(stdout) as { state?: string };
+			const state = parsed.state?.toUpperCase();
+			if (state === "OPEN" || state === "CLOSED" || state === "MERGED") {
+				return state;
+			}
+			return "UNKNOWN";
 		},
 
 		async ensureWorktree({ localRepoPath, ownerRepo, prNumber, headSha, baseRef, worktreesDir }): Promise<string> {

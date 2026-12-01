@@ -22,9 +22,9 @@ Goal: Eliminate data-loss hazards, hung subprocesses, approval-gate bypasses, an
 - `test/shepherd.test.ts`
 
 ### Acceptance Criteria
-- [ ] `GitHubAdapter.listOpenPrs` uses a higher limit (default `200`, configurable) and `getPrState` verifies missing PRs whenever the open PR list hits the limit.
-- [ ] Unit/integration test proves a tracked PR omitted due to pagination limit is NOT removed when `getPrState` reports `"OPEN"`, and IS removed when `"CLOSED"` or `"MERGED"`.
-- [ ] `npm run typecheck && npm test` passes.
+- [x] `GitHubAdapter.listOpenPrs` uses a higher limit (default `200`, configurable) and `getPrState` verifies missing PRs whenever the open PR list hits the limit.
+- [x] Unit/integration test proves a tracked PR omitted due to pagination limit is NOT removed when `getPrState` reports `"OPEN"`, and IS removed when `"CLOSED"` or `"MERGED"`.
+- [x] `npm run typecheck && npm test` passes.
 
 ---
 

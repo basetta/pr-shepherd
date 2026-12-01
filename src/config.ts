@@ -32,6 +32,7 @@ export interface ShepherdConfigFile {
 	readonly approvalTtlMs?: number;
 	readonly includeDrafts?: boolean;
 	readonly maxConcurrentReviews?: number;
+	readonly maxOpenPrs?: number;
 	readonly notify?: boolean;
 	readonly model?: string;
 	readonly thinkingLevel?: ModelThinkingLevel;
@@ -51,6 +52,7 @@ export interface ShepherdConfig {
 	readonly approvalTtlMs: number;
 	readonly includeDrafts: boolean;
 	readonly maxConcurrentReviews?: number;
+	readonly maxOpenPrs?: number;
 	readonly notify?: boolean;
 	readonly model: ModelRef;
 	readonly explicitModel?: boolean;
@@ -390,6 +392,12 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		review?.max_concurrent_reviews,
 		review?.maxConcurrentReviews,
 	);
+	const maxOpenPrs = pickNumber(
+		raw.max_open_prs,
+		raw.maxOpenPrs,
+		poller?.max_open_prs,
+		poller?.maxOpenPrs,
+	);
 	const notify = pickBool(raw.notify);
 
 	// Support `model = "provider/id"`, `provider` + `model_id`, or `[model]` table (`provider`, `id`).
@@ -431,6 +439,7 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		...(approvalTtlMs !== undefined ? { approvalTtlMs } : {}),
 		...(includeDrafts !== undefined ? { includeDrafts } : {}),
 		...(maxConcurrentReviews !== undefined ? { maxConcurrentReviews } : {}),
+		...(maxOpenPrs !== undefined ? { maxOpenPrs } : {}),
 		...(notify !== undefined ? { notify } : {}),
 		...(model !== undefined ? { model } : {}),
 		...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
@@ -699,6 +708,10 @@ export function parseCliConfig(
 			? Math.floor(file.maxConcurrentReviews)
 			: 3,
 	);
+	let maxOpenPrs = parsePositiveInt(
+		env.PR_SHEPHERD_MAX_OPEN_PRS,
+		typeof file.maxOpenPrs === "number" && file.maxOpenPrs > 0 ? Math.floor(file.maxOpenPrs) : 200,
+	);
 	const envNotify = parseOptionalBool(env.PR_SHEPHERD_NOTIFY);
 	let notify = envNotify ?? Boolean(file.notify);
 	let piAgentDir: string | undefined =
@@ -752,6 +765,9 @@ export function parseCliConfig(
 		} else if (arg === "--max-concurrency") {
 			const next = argv[++i];
 			if (next) maxConcurrentReviews = parsePositiveInt(next, maxConcurrentReviews);
+		} else if (arg === "--max-open-prs") {
+			const next = argv[++i];
+			if (next) maxOpenPrs = parsePositiveInt(next, maxOpenPrs);
 		} else if (arg === "--notify") {
 			notify = true;
 		} else if (arg === "--pi-agent-dir") {
@@ -796,6 +812,7 @@ export function parseCliConfig(
 			approvalTtlMs,
 			includeDrafts,
 			maxConcurrentReviews,
+			maxOpenPrs,
 			notify,
 			model,
 			explicitModel,

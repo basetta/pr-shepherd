@@ -16,7 +16,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import { loadRepoGuidelines, type GitHubAdapter, type GitHubPrSummary } from "./git.ts";
+import { DEFAULT_MAX_OPEN_PRS, loadRepoGuidelines, type GitHubAdapter, type GitHubPrSummary } from "./git.ts";
 import {
 	approvalSignalKey,
 	makePrKey,
@@ -39,6 +39,7 @@ export interface PrShepherdExtensionOptions {
 	readonly includeDrafts: boolean;
 	readonly postComments?: () => boolean;
 	readonly maxConcurrentReviews?: number;
+	readonly maxOpenPrs?: number;
 	readonly defaultModel: () => ModelRef;
 	readonly defaultThinkingLevel?: () => ModelThinkingLevel | undefined;
 	readonly appendSystem?: string;
@@ -762,52 +763,81 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 				let lastError: string | undefined;
 				let deferredByConcurrency = false;
 				const maxConcurrent = options.maxConcurrentReviews ?? 3;
+				const maxOpenPrs = Math.max(1, Math.floor(options.maxOpenPrs ?? DEFAULT_MAX_OPEN_PRS));
 				let activeWorking = options.getWorkingCount ? await options.getWorkingCount(context).catch(() => 0) : 0;
 
 				for (const repo of repos) {
 					if (runtime.signal.aborted) return;
 					let openPrs: GitHubPrSummary[];
 					try {
-						openPrs = await options.adapter.listOpenPrs(repo.localPath);
+						openPrs = await options.adapter.listOpenPrs(repo.localPath, {
+							limit: maxOpenPrs,
+							signal: runtime.signal,
+						});
 					} catch (error) {
 						lastError = `${repo.ownerRepo}: ${error instanceof Error ? error.message : String(error)}`;
 						options.onEvent?.(`Poll error for ${lastError}`);
 						continue;
 					}
 
+					const possiblyTruncated = openPrs.length >= maxOpenPrs;
 					const activeOpenKeys = new Set<string>();
 					for (const pr of openPrs) {
 						if (pr.isDraft && !options.includeDrafts) continue;
 						activeOpenKeys.add(makePrKey(repo.ownerRepo, pr.number));
 					}
 
-					// Reconcile PRs that were closed, merged, or converted to draft (when drafts are excluded)
+					// Reconcile PRs that were closed, merged, or converted to draft (when drafts are excluded).
+					// If listOpenPrs hit its pagination limit, verify each missing PR individually via getPrState
+					// (or skip eviction if getPrState is unavailable) so active PRs past the limit are never dropped.
 					const preReg = await runtime.snapshot(ShepherdRegistryDoc, context);
 					const stalePrs = Object.values(preReg?.prs ?? {}).filter(
 						(tracked) => tracked.ownerRepo === repo.ownerRepo && !activeOpenKeys.has(tracked.key),
 					);
-					for (const stale of stalePrs) {
-						if (runtime.signal.aborted) return;
-						const staleConv = await runtime.conversation(stale.conversationId, context);
-						if (staleConv) {
-							await staleConv.abort(context).catch(() => {});
-						}
-						await runtime.commit(async (tx) => {
-							const reg = await tx.doc(ShepherdRegistryDoc);
-							const tracked = reg.prs[stale.key];
-							if (tracked && tracked.conversationId === stale.conversationId) {
-								delete reg.prs[stale.key];
+					if (possiblyTruncated && stalePrs.length > 0 && !options.adapter.getPrState) {
+						options.onEvent?.(
+							`Skipping stale PR cleanup for ${repo.ownerRepo}: open PR list hit limit (${maxOpenPrs}) and state verification is unavailable.`,
+						);
+					} else {
+						for (const stale of stalePrs) {
+							if (runtime.signal.aborted) return;
+							if (possiblyTruncated && options.adapter.getPrState) {
+								let actualState: "OPEN" | "CLOSED" | "MERGED" | "UNKNOWN" = "UNKNOWN";
+								try {
+									actualState = await options.adapter.getPrState(stale.localRepoPath, stale.number, {
+										signal: runtime.signal,
+									});
+								} catch (err) {
+									options.onEvent?.(
+										`Skipping removal of ${stale.key}: list hit limit (${maxOpenPrs}) and state check failed (${err instanceof Error ? err.message : String(err)})`,
+									);
+									continue;
+								}
+								if (actualState === "OPEN" || actualState === "UNKNOWN") {
+									continue;
+								}
 							}
-							const prDoc = await tx.doc(PrStateDoc, stale.conversationId);
-							prDoc.status = "closed";
-							return undefined;
-						}, context);
-						if (options.adapter.removeWorktree && stale.worktreePath) {
-							await options.adapter
-								.removeWorktree({ localRepoPath: stale.localRepoPath, worktreePath: stale.worktreePath })
-								.catch(() => {});
+							const staleConv = await runtime.conversation(stale.conversationId, context);
+							if (staleConv) {
+								await staleConv.abort(context).catch(() => {});
+							}
+							await runtime.commit(async (tx) => {
+								const reg = await tx.doc(ShepherdRegistryDoc);
+								const tracked = reg.prs[stale.key];
+								if (tracked && tracked.conversationId === stale.conversationId) {
+									delete reg.prs[stale.key];
+								}
+								const prDoc = await tx.doc(PrStateDoc, stale.conversationId);
+								prDoc.status = "closed";
+								return undefined;
+							}, context);
+							if (options.adapter.removeWorktree && stale.worktreePath) {
+								await options.adapter
+									.removeWorktree({ localRepoPath: stale.localRepoPath, worktreePath: stale.worktreePath })
+									.catch(() => {});
+							}
+							options.onEvent?.(`Removed closed/merged PR ${stale.key} (${stale.title})`);
 						}
-						options.onEvent?.(`Removed closed/merged PR ${stale.key} (${stale.title})`);
 					}
 
 					for (const pr of openPrs) {

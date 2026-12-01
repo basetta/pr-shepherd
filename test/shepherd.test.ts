@@ -2839,3 +2839,150 @@ test("config.toml full model config: [providers.*], thinking_level, enabled_mode
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("PR Shepherd poller: pagination limit protects open PRs from false eviction and verifies via getPrState", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-limit-"));
+	try {
+		const { repoPath, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		let listedPrs: GitHubPrSummary[] = [
+			{
+				number: 10,
+				title: "Older open PR",
+				author: "alice",
+				url: "https://github.com/acme/demo/pull/10",
+				baseRefName: "main",
+				headRefName: "feat/old",
+				headRefOid: prSha,
+				isDraft: false,
+				updatedAt: "2026-12-01T08:00:00Z",
+			},
+			{
+				number: 11,
+				title: "Second open PR",
+				author: "bob",
+				url: "https://github.com/acme/demo/pull/11",
+				baseRefName: "main",
+				headRefName: "feat/second",
+				headRefOid: prSha,
+				isDraft: false,
+				updatedAt: "2026-12-01T08:01:00Z",
+			},
+		];
+		const prStateByNumber = new Map<number, "OPEN" | "CLOSED" | "MERGED" | "UNKNOWN">([
+			[10, "OPEN"],
+			[11, "OPEN"],
+		]);
+		const removedWorktrees: string[] = [];
+
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs(_localRepoPath, opts) {
+				const limit = opts?.limit ?? 200;
+				return listedPrs.slice(0, limit);
+			},
+			async getPrState(_localRepoPath, prNumber) {
+				return prStateByNumber.get(prNumber) ?? "UNKNOWN";
+			},
+			async ensureWorktree({ prNumber }) {
+				return path.join(worktreesDir, `pr-${prNumber}`);
+			},
+			async getPrDiff({ baseRef, headSha }) {
+				return { mode: "full", range: `${baseRef}..${headSha}`, changedFiles: "M a.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "All green";
+			},
+			async postReview() {
+				return "Posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+			async removeWorktree({ worktreePath }) {
+				removedWorktrees.push(worktreePath);
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([
+			fauxAssistantMessage("Reviewed #10"),
+			fauxAssistantMessage("Reviewed #11"),
+			fauxAssistantMessage("Reviewed #12"),
+		]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					maxOpenPrs: 2,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 2);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			// Now a 3rd PR arrives; listOpenPrs(limit=2) returns [#12, #11] — truncating #10.
+			// Because getPrState(10) === "OPEN", #10 MUST remain tracked and its worktree untouched!
+			listedPrs = [
+				{
+					number: 12,
+					title: "Newest open PR",
+					author: "carol",
+					url: "https://github.com/acme/demo/pull/12",
+					baseRefName: "main",
+					headRefName: "feat/newest",
+					headRefOid: prSha,
+					isDraft: false,
+					updatedAt: "2026-12-01T08:05:00Z",
+				},
+				listedPrs[1]!,
+				listedPrs[0]!,
+			];
+			await shepherd.triggerPoll("truncated-still-open", BACKGROUND_CONTEXT);
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 3);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			const numbersAfterTrunc = (await shepherd.listPrs(BACKGROUND_CONTEXT))
+				.map((r) => r.ref.number)
+				.sort((a, b) => a - b);
+			assert.deepEqual(numbersAfterTrunc, [10, 11, 12]);
+			assert.equal(removedWorktrees.length, 0);
+
+			// Now PR #10 is actually MERGED -> getPrState(10) === "MERGED" -> MUST be evicted!
+			prStateByNumber.set(10, "MERGED");
+			await shepherd.triggerPoll("truncated-now-merged", BACKGROUND_CONTEXT);
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 2);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			const numbersAfterMerge = (await shepherd.listPrs(BACKGROUND_CONTEXT))
+				.map((r) => r.ref.number)
+				.sort((a, b) => a - b);
+			assert.deepEqual(numbersAfterMerge, [11, 12]);
+			assert.equal(removedWorktrees.length, 1);
+			assert.ok(removedWorktrees.some((p) => p.endsWith("pr-10")));
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
