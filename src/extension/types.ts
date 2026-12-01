@@ -10,12 +10,13 @@ export interface PrShepherdExtensionOptions {
 	readonly pollIntervalMs: number;
 	readonly approvalTtlMs: number;
 	readonly includeDrafts: boolean;
-	readonly postComments?: () => boolean;
+	readonly postComments?: (ownerRepo?: string) => boolean;
 	readonly maxConcurrentReviews?: number;
 	readonly maxOpenPrs?: number;
 	readonly filters?: PrFilterConfig;
-	readonly defaultModel: () => ModelRef;
-	readonly defaultThinkingLevel?: () => ModelThinkingLevel | undefined;
+	readonly filtersForRepo?: (ownerRepo: string) => PrFilterConfig | undefined;
+	readonly defaultModel: (ownerRepo?: string) => ModelRef;
+	readonly defaultThinkingLevel?: (ownerRepo?: string) => ModelThinkingLevel | undefined;
 	readonly appendSystem?: string;
 	readonly onEvent?: (message: string) => void;
 	readonly getWorkingCount?: (context: Context) => Promise<number>;

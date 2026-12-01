@@ -32,6 +32,34 @@ export interface PrFilterConfig {
 	readonly ignoreLabels?: readonly string[];
 }
 
+export interface RepoOverrideConfig {
+	readonly model?: ModelRef;
+	readonly thinkingLevel?: ModelThinkingLevel;
+	readonly postComments?: boolean;
+	readonly filters?: PrFilterConfig;
+}
+
+export function resolveRepoOverride(
+	overrides: Readonly<Record<string, RepoOverrideConfig>> | undefined,
+	ownerRepo: string | undefined,
+): RepoOverrideConfig | undefined {
+	if (!overrides || !ownerRepo) return undefined;
+	return overrides[ownerRepo.trim().toLowerCase()];
+}
+
+export function mergePrFilters(
+	base: PrFilterConfig | undefined,
+	override: PrFilterConfig | undefined,
+): PrFilterConfig | undefined {
+	if (!base && !override) return undefined;
+	if (!override) return base;
+	if (!base) return override;
+	return {
+		...base,
+		...override,
+	};
+}
+
 export interface ShepherdConfigFile {
 	readonly dbPath?: string;
 	readonly worktreesDir?: string;
@@ -42,6 +70,7 @@ export interface ShepherdConfigFile {
 	readonly maxConcurrentReviews?: number;
 	readonly maxOpenPrs?: number;
 	readonly filters?: PrFilterConfig;
+	readonly repoOverrides?: Record<string, RepoOverrideConfig>;
 	readonly notify?: boolean;
 	readonly model?: string;
 	readonly thinkingLevel?: ModelThinkingLevel;
@@ -71,6 +100,7 @@ export interface ShepherdConfig {
 	readonly maxConcurrentReviews?: number;
 	readonly maxOpenPrs?: number;
 	readonly filters?: PrFilterConfig;
+	readonly repoOverrides?: Readonly<Record<string, RepoOverrideConfig>>;
 	readonly notify?: boolean;
 	readonly model: ModelRef;
 	readonly explicitModel?: boolean;
@@ -345,6 +375,36 @@ function normalizeProvidersTable(rawProviders: unknown): Record<string, PiProvid
 	return Object.keys(result).length > 0 ? result : undefined;
 }
 
+function pickString(...vals: unknown[]): string | undefined {
+	for (const v of vals) {
+		if (typeof v === "string" && v.trim()) return v.trim();
+	}
+	return undefined;
+}
+
+function pickBool(...vals: unknown[]): boolean | undefined {
+	for (const v of vals) {
+		if (typeof v === "boolean") return v;
+	}
+	return undefined;
+}
+
+function pickNumber(...vals: unknown[]): number | undefined {
+	for (const v of vals) {
+		if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
+	}
+	return undefined;
+}
+
+function pickStringArray(...vals: unknown[]): readonly string[] | undefined {
+	for (const v of vals) {
+		if (Array.isArray(v)) {
+			return v.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+		}
+	}
+	return undefined;
+}
+
 function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile {
 	const storage =
 		raw.storage && typeof raw.storage === "object" && !Array.isArray(raw.storage)
@@ -366,33 +426,6 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		raw.filters && typeof raw.filters === "object" && !Array.isArray(raw.filters)
 			? (raw.filters as Record<string, unknown>)
 			: undefined;
-
-	const pickString = (...vals: unknown[]): string | undefined => {
-		for (const v of vals) {
-			if (typeof v === "string" && v.trim()) return v.trim();
-		}
-		return undefined;
-	};
-	const pickBool = (...vals: unknown[]): boolean | undefined => {
-		for (const v of vals) {
-			if (typeof v === "boolean") return v;
-		}
-		return undefined;
-	};
-	const pickNumber = (...vals: unknown[]): number | undefined => {
-		for (const v of vals) {
-			if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
-		}
-		return undefined;
-	};
-	const pickStringArray = (...vals: unknown[]): readonly string[] | undefined => {
-		for (const v of vals) {
-			if (Array.isArray(v)) {
-				return v.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
-			}
-		}
-		return undefined;
-	};
 
 	const dbPath = pickString(raw.db_path, raw.dbPath, storage?.db_path, storage?.dbPath);
 	const worktreesDir = pickString(raw.worktrees_dir, raw.worktreesDir, storage?.worktrees_dir, storage?.worktreesDir);
@@ -498,6 +531,7 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		modelTable?.enabledModels,
 	);
 	const providers = normalizeProvidersTable(raw.providers);
+	const repoOverrides = normalizeRepoOverridesTable(raw.repo);
 	const piAgentDir = pickString(raw.pi_agent_dir, raw.piAgentDir);
 	const repos = pickStringArray(raw.repos);
 
@@ -511,6 +545,7 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		...(maxConcurrentReviews !== undefined ? { maxConcurrentReviews } : {}),
 		...(maxOpenPrs !== undefined ? { maxOpenPrs } : {}),
 		...(filters !== undefined ? { filters } : {}),
+		...(repoOverrides !== undefined ? { repoOverrides } : {}),
 		...(notify !== undefined ? { notify } : {}),
 		...(model !== undefined ? { model } : {}),
 		...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
@@ -519,6 +554,107 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		...(piAgentDir !== undefined ? { piAgentDir } : {}),
 		...(repos !== undefined ? { repos } : {}),
 	};
+}
+
+function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideConfig> | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const result: Record<string, RepoOverrideConfig> = {};
+
+	const parseModelRef = (entry: Record<string, unknown>): ModelRef | undefined => {
+		const rawModel = pickString(typeof entry.model === "string" ? entry.model : undefined);
+		if (rawModel?.includes("/")) {
+			const slash = rawModel.indexOf("/");
+			return { provider: rawModel.slice(0, slash), modelId: rawModel.slice(slash + 1) };
+		}
+		const prov = pickString(entry.provider);
+		const mid = pickString(entry.model_id, entry.modelId);
+		if (prov && mid) return { provider: prov, modelId: mid };
+		return undefined;
+	};
+
+	const parseEntry = (ownerRepoKey: string, val: unknown): void => {
+		if (!val || typeof val !== "object" || Array.isArray(val)) return;
+		const entry = val as Record<string, unknown>;
+		const filtersTable =
+			entry.filters && typeof entry.filters === "object" && !Array.isArray(entry.filters)
+				? (entry.filters as Record<string, unknown>)
+				: undefined;
+
+		const model = parseModelRef(entry);
+		const rawThinking = pickString(entry.thinking_level, entry.thinkingLevel);
+		const thinkingLevel =
+			rawThinking && VALID_THINKING_LEVELS.has(rawThinking) ? (rawThinking as ModelThinkingLevel) : undefined;
+		const postComments = pickBool(entry.post_comments, entry.postComments);
+
+		const autoReview = pickBool(
+			filtersTable?.auto_review,
+			filtersTable?.autoReview,
+			entry.auto_review,
+			entry.autoReview,
+		);
+		const ignoreAuthors = pickStringArray(
+			filtersTable?.ignore_authors,
+			filtersTable?.ignoreAuthors,
+			entry.ignore_authors,
+			entry.ignoreAuthors,
+		);
+		const includeAuthors = pickStringArray(
+			filtersTable?.include_authors,
+			filtersTable?.includeAuthors,
+			entry.include_authors,
+			entry.includeAuthors,
+		);
+		const includeLabels = pickStringArray(
+			filtersTable?.include_labels,
+			filtersTable?.includeLabels,
+			entry.include_labels,
+			entry.includeLabels,
+		);
+		const ignoreLabels = pickStringArray(
+			filtersTable?.ignore_labels,
+			filtersTable?.ignoreLabels,
+			entry.ignore_labels,
+			entry.ignoreLabels,
+		);
+		const filters: PrFilterConfig | undefined =
+			autoReview !== undefined ||
+			ignoreAuthors !== undefined ||
+			includeAuthors !== undefined ||
+			includeLabels !== undefined ||
+			ignoreLabels !== undefined
+				? {
+						...(autoReview !== undefined ? { autoReview } : {}),
+						...(ignoreAuthors !== undefined ? { ignoreAuthors } : {}),
+						...(includeAuthors !== undefined ? { includeAuthors } : {}),
+						...(includeLabels !== undefined ? { includeLabels } : {}),
+						...(ignoreLabels !== undefined ? { ignoreLabels } : {}),
+					}
+				: undefined;
+
+		if (model !== undefined || thinkingLevel !== undefined || postComments !== undefined || filters !== undefined) {
+			result[ownerRepoKey.trim().toLowerCase()] = {
+				...(model !== undefined ? { model } : {}),
+				...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+				...(postComments !== undefined ? { postComments } : {}),
+				...(filters !== undefined ? { filters } : {}),
+			};
+		}
+	};
+
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+		if (k.includes("/")) {
+			// Quoted key syntax: [repo."owner/repo"]
+			parseEntry(k, v);
+		} else {
+			// Nested table syntax: [repo.owner.repo]
+			for (const [subKey, subVal] of Object.entries(v as Record<string, unknown>)) {
+				parseEntry(`${k}/${subKey}`, subVal);
+			}
+		}
+	}
+
+	return Object.keys(result).length > 0 ? result : undefined;
 }
 
 export function loadConfigFile(options?: {
@@ -951,6 +1087,7 @@ export function parseCliConfig(
 			maxConcurrentReviews,
 			maxOpenPrs,
 			...(filters ? { filters } : {}),
+			...(file.repoOverrides ? { repoOverrides: file.repoOverrides } : {}),
 			notify,
 			model,
 			explicitModel,

@@ -5,20 +5,22 @@ import path from "node:path";
 import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import {
 	collectAvailableModels,
 	createConfiguredModels,
 	detectModelFromEnv,
 	loadConfigFile,
 	loadShepherdRuntimeConfig,
+	mergePrFilters,
 	parseCliConfig,
+	resolveRepoOverride,
 	writeStarterConfig,
 } from "../src/config.ts";
 import { shouldAutoReviewPr } from "../src/extension.ts";
-import type { GitHubAdapter, } from "../src/git.ts";
+import type { GitHubAdapter } from "../src/git.ts";
 import { PrShepherd } from "../src/shepherd.ts";
-import { execFileAsync, waitUntil } from "./helpers.ts";
+import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
 
 test("Pi models.json loader: registers hai-proxy and hai-proxy-openai with mixed APIs and default model", async () => {
 	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-pi-config-"));
@@ -492,4 +494,170 @@ test("CLI binary executes directly via shebang and handles --help", async () => 
 	assert.match(stdout, /Usage:\s+pr-shepherd \[options\]/);
 	assert.match(stdout, /--init-config/);
 	assert.match(stdout, /--thinking <level>/);
+});
+
+test("config.toml parses [repo.\"owner/repo\"] overrides and merges per-repo filters", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-repo-overrides-"));
+	try {
+		const cfgPath = path.join(tmpDir, "config.toml");
+		await fs.writeFile(
+			cfgPath,
+			[
+				'model = "faux/base-model"',
+				'thinking_level = "low"',
+				"post_comments = true",
+				"",
+				"[filters]",
+				"auto_review = true",
+				'ignore_authors = ["dependabot[bot]"]',
+				"",
+				'[repo."Acme/Critical-API"]',
+				'model = "faux/opus-model"',
+				'thinking_level = "high"',
+				"post_comments = false",
+				'[repo."Acme/Critical-API".filters]',
+				'include_labels = ["needs-review"]',
+				"",
+				'[repo."acme/queued-repo"]',
+				"auto_review = false",
+			].join("\n"),
+			"utf8",
+		);
+
+		const loaded = loadConfigFile({ configPath: cfgPath, env: {} });
+		const crit = resolveRepoOverride(loaded.data.repoOverrides, "acme/critical-api");
+		assert.deepEqual(crit?.model, { provider: "faux", modelId: "opus-model" });
+		assert.equal(crit?.thinkingLevel, "high");
+		assert.equal(crit?.postComments, false);
+		assert.deepEqual(crit?.filters?.includeLabels, ["needs-review"]);
+
+		const queued = resolveRepoOverride(loaded.data.repoOverrides, "ACME/QUEUED-REPO");
+		assert.equal(queued?.filters?.autoReview, false);
+
+		const merged = mergePrFilters(loaded.data.filters, crit?.filters);
+		assert.equal(merged?.autoReview, true);
+		assert.deepEqual(merged?.ignoreAuthors, ["dependabot[bot]"]);
+		assert.deepEqual(merged?.includeLabels, ["needs-review"]);
+
+		// Integration check: two repos watched simultaneously with distinct per-repo overrides
+		const { repoPath: repoA, prSha: shaA } = await createTempGitRepo(path.join(tmpDir, "a"));
+		const { repoPath: repoB, prSha: shaB } = await createTempGitRepo(path.join(tmpDir, "b"));
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		let postedCount = 0;
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo(localPath) {
+				return path.resolve(localPath) === path.resolve(repoA) ? "acme/critical-api" : "acme/queued-repo";
+			},
+			async listOpenPrs(localPath) {
+				if (path.resolve(localPath) === path.resolve(repoA)) {
+					return [
+						{
+							number: 101,
+							title: "Critical API change",
+							author: "alice",
+							url: "https://github.com/acme/critical-api/pull/101",
+							baseRefName: "main",
+							headRefName: "feat/crit",
+							headRefOid: shaA,
+							isDraft: false,
+							updatedAt: "2026-12-01T12:00:00Z",
+							labels: ["needs-review"],
+						},
+					];
+				}
+				return [
+					{
+						number: 202,
+						title: "Queued repo change",
+						author: "bob",
+						url: "https://github.com/acme/queued-repo/pull/202",
+						baseRefName: "main",
+						headRefName: "feat/queued",
+						headRefOid: shaB,
+						isDraft: false,
+						updatedAt: "2026-12-01T12:00:00Z",
+					},
+				];
+			},
+			async ensureWorktree({ localRepoPath }) {
+				return localRepoPath;
+			},
+			async getPrDiff() {
+				return { mode: "full", range: "a..b", changedFiles: "auth.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "all green";
+			},
+			async postReview() {
+				postedCount += 1;
+				return "posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "base-model" }, { id: "opus-model" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+
+		// For repo A (post_comments = false), attempting post_github_review should be blocked by the hook
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"post_github_review",
+						{ event: "COMMENT", body: "Should be blocked for local-only repo" },
+						{ id: "call-post-blocked" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Kept findings local for critical-api."),
+		]);
+
+		const parsed = parseCliConfig(["--config", cfgPath, "--db", dbPath, "--worktrees", worktreesDir], {});
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					...parsed.config,
+					pollIntervalMs: 60 * 60 * 1000,
+					initialRepos: [repoA, repoB],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			await waitUntil(async () => {
+				const prs = await shepherd.listPrs(BACKGROUND_CONTEXT);
+				const critPr = prs.find((p) => p.ref.ownerRepo === "acme/critical-api");
+				const queuedPr = prs.find((p) => p.ref.ownerRepo === "acme/queued-repo");
+				return Boolean(critPr && !critPr.busy && queuedPr);
+			});
+
+			const prs = await shepherd.listPrs(BACKGROUND_CONTEXT);
+			const critPr = prs.find((p) => p.ref.ownerRepo === "acme/critical-api")!;
+			const queuedPr = prs.find((p) => p.ref.ownerRepo === "acme/queued-repo")!;
+
+			// Repo A received overridden model and blocked post_github_review (0 approvals, 0 posts)
+			assert.deepEqual(critPr.model, { provider: "faux", modelId: "opus-model" });
+			assert.equal(shepherd.getThinkingLevel("acme/critical-api"), "high");
+			assert.equal(shepherd.getPostComments("acme/critical-api"), false);
+			assert.equal(shepherd.getPostComments("acme/queued-repo"), true);
+			assert.equal(postedCount, 0);
+			assert.equal((await shepherd.listPendingApprovals(BACKGROUND_CONTEXT)).length, 0);
+
+			// Repo B was tracked as queued due to per-repo auto_review = false
+			assert.equal(queuedPr.state?.status, "queued");
+			assert.deepEqual(queuedPr.model, { provider: "faux", modelId: "base-model" });
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
 });

@@ -263,16 +263,19 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 							continue;
 						}
 
-						const filterDecision = shouldAutoReviewPr(pr, options.filters);
+						const effectiveFilters = options.filtersForRepo
+							? options.filtersForRepo(repo.ownerRepo)
+							: options.filters;
+						const filterDecision = shouldAutoReviewPr(pr, effectiveFilters);
 						if (!filterDecision.autoReview) {
 							if (!existing) {
 								await runtime.commit(async (tx) => {
 									const reg = await tx.doc(ShepherdRegistryDoc);
 									if (reg.prs[prKey]) return undefined;
 									const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
-									const thinkingLevel = options.defaultThinkingLevel?.();
+									const thinkingLevel = options.defaultThinkingLevel?.(repo.ownerRepo);
 									await configure(tx, created.id, {
-										model: reg.defaultModel ?? options.defaultModel(),
+										model: options.defaultModel(repo.ownerRepo),
 										...(thinkingLevel ? { thinkingLevel } : {}),
 										cwd: repo.localPath,
 									});
@@ -331,9 +334,9 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 							const tracked = reg.prs[prKey];
 							if (!tracked) {
 								const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
-								const thinkingLevel = options.defaultThinkingLevel?.();
+								const thinkingLevel = options.defaultThinkingLevel?.(repo.ownerRepo);
 								await configure(tx, created.id, {
-									model: reg.defaultModel ?? options.defaultModel(),
+									model: options.defaultModel(repo.ownerRepo),
 									...(thinkingLevel ? { thinkingLevel } : {}),
 									cwd: worktreePath,
 								});
@@ -387,7 +390,7 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 							headRef: pr.headRefName,
 							headSha: pr.headRefOid,
 							previousSha,
-							postComments: options.postComments ? options.postComments() : true,
+							postComments: options.postComments ? options.postComments(repo.ownerRepo) : true,
 						});
 
 						await conv.submit(

@@ -30,11 +30,14 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions): 
 	const extension = defineExtension({
 		name: "pr-shepherd",
 		sections: [
-			section("review_rubric", () => buildReviewRubric(options.postComments ? options.postComments() : true)),
+			section("review_rubric", async (input, context) => {
+				const state = await input.read.snapshot(PrStateDoc, input.conversationId, context);
+				return buildReviewRubric(options.postComments ? options.postComments(state?.ownerRepo) : true);
+			}),
 			section("style_guidelines", () => options.appendSystem || undefined),
 			section("pr_context", async (input, context) => {
 				const state = await input.read.snapshot(PrStateDoc, input.conversationId, context);
-				if (!state || !state.key) return undefined;
+				if (!state?.key) return undefined;
 				return await buildPrContextSection(state);
 			}),
 		],
@@ -53,7 +56,8 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions): 
 					}
 
 					if (call.name === "post_github_review") {
-						if (options.postComments && !options.postComments()) {
+						const pr = await api.snapshot(PrStateDoc, api.conversationId, context);
+						if (options.postComments && !options.postComments(pr?.ownerRepo)) {
 							return {
 								block:
 									"Posting GitHub PR review comments is disabled (postComments: false). Keep your findings local in record_findings and do not call post_github_review.",
@@ -64,7 +68,6 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions): 
 						const until = await api.memo(`approval.until.${key}`, api.now() + options.approvalTtlMs, context);
 
 						if (signalState === undefined) {
-							const pr = await api.snapshot(PrStateDoc, api.conversationId, context);
 							options.onEvent?.(
 								`Approval required to post review on ${pr?.key || api.conversationId} (run 'approvals' or 'approve ${pr?.number ?? ""}')`,
 							);

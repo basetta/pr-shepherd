@@ -23,7 +23,15 @@ import {
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { ConfigValueSource, ShepherdConfig, ShepherdConfigSources } from "./config.ts";
+import {
+	mergePrFilters,
+	resolveRepoOverride,
+	type ConfigValueSource,
+	type PrFilterConfig,
+	type RepoOverrideConfig,
+	type ShepherdConfig,
+	type ShepherdConfigSources,
+} from "./config.ts";
 import { buildReviewPrompt, createPrShepherdExtension } from "./extension.ts";
 import {
 	createCliGitHubAdapter,
@@ -443,12 +451,25 @@ export class PrShepherd {
 			pollIntervalMs: options.config.pollIntervalMs,
 			approvalTtlMs: options.config.approvalTtlMs,
 			includeDrafts: options.config.includeDrafts,
-			postComments: () => postCommentsRef.current,
+			postComments: (ownerRepo) => {
+				const ov = resolveRepoOverride(options.config.repoOverrides, ownerRepo);
+				return ov?.postComments !== undefined ? ov.postComments : postCommentsRef.current;
+			},
 			maxConcurrentReviews: options.config.maxConcurrentReviews,
 			maxOpenPrs: options.config.maxOpenPrs,
 			filters: options.config.filters,
-			defaultModel: () => defaultModelRef.current,
-			defaultThinkingLevel: () => thinkingLevelRef.current,
+			filtersForRepo: (ownerRepo) => {
+				const ov = resolveRepoOverride(options.config.repoOverrides, ownerRepo);
+				return mergePrFilters(options.config.filters, ov?.filters);
+			},
+			defaultModel: (ownerRepo) => {
+				const ov = resolveRepoOverride(options.config.repoOverrides, ownerRepo);
+				return ov?.model ?? defaultModelRef.current;
+			},
+			defaultThinkingLevel: (ownerRepo) => {
+				const ov = resolveRepoOverride(options.config.repoOverrides, ownerRepo);
+				return ov?.thinkingLevel ?? thinkingLevelRef.current;
+			},
 			appendSystem: options.config.appendSystem,
 			onEvent: options.onEvent,
 			getWorkingCount: async (ctx) => {
@@ -609,12 +630,23 @@ export class PrShepherd {
 		});
 	}
 
-	getDefaultModel(): ModelRef {
-		return this.#defaultModelRef.current;
+	getDefaultModel(ownerRepo?: string): ModelRef {
+		const ov = resolveRepoOverride(this.config.repoOverrides, ownerRepo);
+		return ov?.model ?? this.#defaultModelRef.current;
 	}
 
-	getThinkingLevel(): ModelThinkingLevel | undefined {
-		return this.#thinkingLevelRef.current;
+	getThinkingLevel(ownerRepo?: string): ModelThinkingLevel | undefined {
+		const ov = resolveRepoOverride(this.config.repoOverrides, ownerRepo);
+		return ov?.thinkingLevel ?? this.#thinkingLevelRef.current;
+	}
+
+	getFiltersForRepo(ownerRepo: string): PrFilterConfig | undefined {
+		const ov = resolveRepoOverride(this.config.repoOverrides, ownerRepo);
+		return mergePrFilters(this.config.filters, ov?.filters);
+	}
+
+	getRepoOverrides(): Readonly<Record<string, RepoOverrideConfig>> {
+		return this.config.repoOverrides ?? {};
 	}
 
 	async setThinkingLevel(
@@ -649,8 +681,9 @@ export class PrShepherd {
 		return { ...this.#configSources };
 	}
 
-	getPostComments(): boolean {
-		return this.#postCommentsRef.current;
+	getPostComments(ownerRepo?: string): boolean {
+		const ov = resolveRepoOverride(this.config.repoOverrides, ownerRepo);
+		return ov?.postComments !== undefined ? ov.postComments : this.#postCommentsRef.current;
 	}
 
 	async setPostComments(enabled: boolean, context: Context = BACKGROUND_CONTEXT): Promise<boolean> {
@@ -1067,7 +1100,7 @@ export class PrShepherd {
 			headRef: ref.headRef,
 			headSha: ref.headSha,
 			previousSha: state?.lastReviewedSha,
-			postComments: this.getPostComments(),
+			postComments: this.getPostComments(ref.ownerRepo),
 		});
 
 		await conv.submit(
@@ -1873,7 +1906,7 @@ export class PrShepherd {
 				`${findingInfo.id}. If this response actually addresses a different open finding (or resolves/dismisses multiple findings at once), mark EVERY addressed finding as \`resolved\` or \`dismissed\` in \`record_findings\` (moving \`userResponse\` to the right finding and clearing it with \`userResponse: ""\` on ${findingInfo.id} if ${findingInfo.id} itself was not addressed), and leave unaddressed findings \`open\`.`,
 			"- If the human is asking a clarifying question (e.g. 'what does X mean?'), put your direct, self-contained answer in `agentResponse` on that finding via `record_findings` (not just 'explanation provided') so it is displayed right under their question in the Findings pane, in addition to answering in your reply.",
 			"- If the human is asking to fix, implement, or verify something in the code, make the edits directly in the PR worktree using `edit`, `write`, and `bash`, run relevant builds/tests/linters to verify, update all affected findings via `record_findings` (including a concise `agentResponse`), and call `push_pr_changes` (which pauses for human approval before pushing to the PR branch).",
-			this.getPostComments()
+			this.getPostComments(ref.ownerRepo)
 				? "- If the human is only answering a review question or clarifying scope without requesting code changes, update the addressed finding(s) via `record_findings` (including `agentResponse`) and revise your review draft via `post_github_review` if needed."
 				: "- If the human is only answering a review question or clarifying scope without requesting code changes, update the addressed finding(s) via `record_findings` (including `agentResponse`). GitHub PR commenting is disabled (`postComments: false`) — do NOT call `post_github_review`.",
 		].join("\n");

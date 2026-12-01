@@ -97,6 +97,15 @@ ignore_authors = ["dependabot[bot]", "renovate[bot]"]
 # include_labels = []
 ignore_labels = ["wip", "do-not-review"]
 
+# Optional: per-repository overrides (model, thinking_level, post_comments, filters)
+[repo."acme/critical-api"]
+model = "anthropic/claude-opus-4-6"
+thinking_level = "high"
+post_comments = false
+[repo."acme/critical-api".filters]
+auto_review = true
+include_labels = ["needs-review"]
+
 # Optional: define custom OpenAI/Anthropic/Gemini-compatible providers directly in config.toml
 [providers.my-proxy]
 base_url = "https://llm-proxy.example.com/v1"

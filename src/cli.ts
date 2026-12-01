@@ -270,6 +270,20 @@ async function runRepl(options: {
 							console.log(
 								`  thinkingLevel:        ${curThinking ?? "(default)"}  ${DIM}[source: ${sources.thinkingLevel}]${RESET}`,
 							);
+							const repoOverrides = shepherd.getRepoOverrides();
+							const overrideKeys = Object.keys(repoOverrides);
+							if (overrideKeys.length > 0) {
+								console.log(`  repoOverrides:`);
+								for (const repoKey of overrideKeys) {
+									const ov = repoOverrides[repoKey]!;
+									const bits: string[] = [];
+									if (ov.model) bits.push(`model=${ov.model.provider}/${ov.model.modelId}`);
+									if (ov.thinkingLevel) bits.push(`thinking=${ov.thinkingLevel}`);
+									if (ov.postComments !== undefined) bits.push(`postComments=${ov.postComments}`);
+									if (ov.filters) bits.push(`filters=${JSON.stringify(ov.filters)}`);
+									console.log(`    ${CYAN}${repoKey}${RESET}: ${bits.join(", ")}`);
+								}
+							}
 							if (shepherd.config.enabledModels && shepherd.config.enabledModels.length > 0) {
 								console.log(`  enabledModels:        ${shepherd.config.enabledModels.join(", ")}`);
 							}
