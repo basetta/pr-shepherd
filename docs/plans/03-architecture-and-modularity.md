@@ -19,9 +19,9 @@ Create `src/extension/` with focused modules and keep `src/extension.ts` as a th
 - `src/extension.ts` — re-exports from `./extension/index.ts`
 
 ### Acceptance Criteria
-- [ ] Zero behavioral regressions; public exports of `src/extension.ts` remain identical.
-- [ ] Each sub-module is focused and <450 lines.
-- [ ] `npm run typecheck && npm test` passes.
+- [x] Zero behavioral regressions; public exports of `src/extension.ts` remain identical.
+- [x] Each sub-module is focused and <450 lines.
+- [x] `npm run typecheck && npm test` passes.
 
 ---
 

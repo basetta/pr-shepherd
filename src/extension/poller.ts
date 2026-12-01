@@ -1,0 +1,432 @@
+import { configure, defineTask, type ConversationId } from "@earendil-works/pi-durable";
+import { DEFAULT_MAX_OPEN_PRS, type GitHubPrSummary } from "../git.ts";
+import {
+	makePrKey,
+	PollNowSignal,
+	pollSignalKey,
+	PrStateDoc,
+	ShepherdRegistryDoc,
+	type PrLifecycleStatus,
+	type PrState,
+	type TrackedPrRef,
+	type WatchedRepo,
+} from "../state.ts";
+import { shouldAutoReviewPr } from "./filters.ts";
+import { buildReviewPrompt } from "./prompts.ts";
+import type { PollerCheckpoint, PollerInput, PrShepherdExtensionOptions } from "./types.ts";
+
+function initPrDoc(
+	prDoc: PrState,
+	repo: WatchedRepo,
+	prKey: string,
+	pr: GitHubPrSummary,
+	worktreePath: string,
+	status: PrLifecycleStatus,
+): void {
+	prDoc.key = prKey;
+	prDoc.ownerRepo = repo.ownerRepo;
+	prDoc.localRepoPath = repo.localPath;
+	prDoc.number = pr.number;
+	prDoc.title = pr.title;
+	prDoc.author = pr.author;
+	prDoc.url = pr.url;
+	prDoc.baseRef = pr.baseRefName;
+	prDoc.headRef = pr.headRefName;
+	prDoc.headSha = pr.headRefOid;
+	prDoc.worktreePath = worktreePath;
+	prDoc.status = status;
+	if (pr.mergeable !== undefined) prDoc.mergeable = pr.mergeable;
+	if (pr.mergeStateStatus !== undefined) prDoc.mergeStateStatus = pr.mergeStateStatus;
+	if (pr.reviewDecision !== undefined) prDoc.reviewDecision = pr.reviewDecision;
+	if (pr.commentCount !== undefined) prDoc.commentCount = pr.commentCount;
+	prDoc.hasUnreadComments = false;
+}
+
+function createTrackedRef(
+	repo: WatchedRepo,
+	prKey: string,
+	conversationId: ConversationId,
+	pr: GitHubPrSummary,
+	worktreePath: string,
+	nextFailedNames: string[] | undefined,
+	nextLabels: string[] | undefined,
+): TrackedPrRef {
+	return {
+		key: prKey,
+		ownerRepo: repo.ownerRepo,
+		localRepoPath: repo.localPath,
+		number: pr.number,
+		conversationId,
+		title: pr.title,
+		author: pr.author,
+		url: pr.url,
+		baseRef: pr.baseRefName,
+		headRef: pr.headRefName,
+		headSha: pr.headRefOid,
+		isDraft: pr.isDraft,
+		worktreePath,
+		updatedAt: pr.updatedAt,
+		...(pr.ciOverall !== undefined ? { ciOverall: pr.ciOverall } : {}),
+		...(pr.ciFailedCount !== undefined ? { ciFailedCount: pr.ciFailedCount } : {}),
+		...(nextFailedNames !== undefined ? { ciFailedNames: nextFailedNames } : {}),
+		...(pr.mergeable !== undefined ? { mergeable: pr.mergeable } : {}),
+		...(pr.mergeStateStatus !== undefined ? { mergeStateStatus: pr.mergeStateStatus } : {}),
+		...(pr.reviewDecision !== undefined ? { reviewDecision: pr.reviewDecision } : {}),
+		...(nextLabels !== undefined ? { labels: nextLabels } : {}),
+		...(pr.commentCount !== undefined
+			? { commentCount: pr.commentCount, lastSeenCommentCount: pr.commentCount, hasUnreadComments: false }
+			: {}),
+	};
+}
+
+function applyCommonMetadata(
+	tracked: TrackedPrRef,
+	prDoc: PrState,
+	pr: GitHubPrSummary,
+	nextFailedNames: string[] | undefined,
+	nextLabels: string[] | undefined,
+): void {
+	tracked.title = pr.title;
+	tracked.baseRef = pr.baseRefName;
+	tracked.headRef = pr.headRefName;
+	tracked.headSha = pr.headRefOid;
+	tracked.isDraft = pr.isDraft;
+	tracked.updatedAt = pr.updatedAt;
+	tracked.url = pr.url;
+	if (pr.ciOverall !== undefined) tracked.ciOverall = pr.ciOverall;
+	if (pr.ciFailedCount !== undefined) tracked.ciFailedCount = pr.ciFailedCount;
+	if (nextFailedNames !== undefined) tracked.ciFailedNames = nextFailedNames;
+	if (pr.mergeable !== undefined) tracked.mergeable = pr.mergeable;
+	if (pr.mergeStateStatus !== undefined) tracked.mergeStateStatus = pr.mergeStateStatus;
+	if (pr.reviewDecision !== undefined) tracked.reviewDecision = pr.reviewDecision;
+	if (nextLabels !== undefined) tracked.labels = nextLabels;
+	else delete tracked.labels;
+
+	prDoc.title = pr.title;
+	prDoc.baseRef = pr.baseRefName;
+	prDoc.headRef = pr.headRefName;
+	prDoc.headSha = pr.headRefOid;
+	prDoc.url = pr.url;
+	if (pr.mergeable !== undefined) prDoc.mergeable = pr.mergeable;
+	if (pr.mergeStateStatus !== undefined) prDoc.mergeStateStatus = pr.mergeStateStatus;
+	if (pr.reviewDecision !== undefined) prDoc.reviewDecision = pr.reviewDecision;
+	if (pr.commentCount !== undefined) prDoc.commentCount = pr.commentCount;
+}
+
+export function createPollerTask(options: PrShepherdExtensionOptions) {
+	return defineTask<PollerInput, PollerCheckpoint, null>({
+		name: "pr-shepherd.poller",
+		version: 1,
+		initial: () => ({ phase: "poll" }),
+		phases: {
+			poll: async (_task, runtime, context) => {
+				const registryState = await runtime.snapshot(ShepherdRegistryDoc, context);
+				const repos = Object.values(registryState?.repos ?? {});
+				let lastError: string | undefined;
+				let deferredByConcurrency = false;
+				const maxConcurrent = options.maxConcurrentReviews ?? 3;
+				const maxOpenPrs = Math.max(1, Math.floor(options.maxOpenPrs ?? DEFAULT_MAX_OPEN_PRS));
+				let activeWorking = options.getWorkingCount ? await options.getWorkingCount(context).catch(() => 0) : 0;
+
+				for (const repo of repos) {
+					if (runtime.signal.aborted) return;
+					let openPrs: GitHubPrSummary[];
+					try {
+						openPrs = await options.adapter.listOpenPrs(repo.localPath, { limit: maxOpenPrs, signal: runtime.signal });
+					} catch (error) {
+						lastError = `${repo.ownerRepo}: ${error instanceof Error ? error.message : String(error)}`;
+						options.onEvent?.(`Poll error for ${lastError}`);
+						continue;
+					}
+
+					const possiblyTruncated = openPrs.length >= maxOpenPrs;
+					const activeOpenKeys = new Set<string>();
+					for (const pr of openPrs) {
+						if (pr.isDraft && !options.includeDrafts) continue;
+						activeOpenKeys.add(makePrKey(repo.ownerRepo, pr.number));
+					}
+
+					const preReg = await runtime.snapshot(ShepherdRegistryDoc, context);
+					const stalePrs = Object.values(preReg?.prs ?? {}).filter(
+						(tracked) => tracked.ownerRepo === repo.ownerRepo && !activeOpenKeys.has(tracked.key),
+					);
+					if (possiblyTruncated && stalePrs.length > 0 && !options.adapter.getPrState) {
+						options.onEvent?.(
+							`Skipping stale PR cleanup for ${repo.ownerRepo}: open PR list hit limit (${maxOpenPrs}) and state verification is unavailable.`,
+						);
+					} else {
+						for (const stale of stalePrs) {
+							if (runtime.signal.aborted) return;
+							if (possiblyTruncated && options.adapter.getPrState) {
+								let actualState: "OPEN" | "CLOSED" | "MERGED" | "UNKNOWN" = "UNKNOWN";
+								try {
+									actualState = await options.adapter.getPrState(stale.localRepoPath, stale.number, {
+										signal: runtime.signal,
+									});
+								} catch (err) {
+									options.onEvent?.(
+										`Skipping removal of ${stale.key}: list hit limit (${maxOpenPrs}) and state check failed (${err instanceof Error ? err.message : String(err)})`,
+									);
+									continue;
+								}
+								if (actualState === "OPEN" || actualState === "UNKNOWN") continue;
+							}
+							const staleConv = await runtime.conversation(stale.conversationId, context);
+							if (staleConv) await staleConv.abort(context).catch(() => {});
+							await runtime.commit(async (tx) => {
+								const reg = await tx.doc(ShepherdRegistryDoc);
+								const tracked = reg.prs[stale.key];
+								if (tracked && tracked.conversationId === stale.conversationId) delete reg.prs[stale.key];
+								const prDoc = await tx.doc(PrStateDoc, stale.conversationId);
+								prDoc.status = "closed";
+								return undefined;
+							}, context);
+							if (options.adapter.removeWorktree && stale.worktreePath) {
+								await options.adapter
+									.removeWorktree({ localRepoPath: stale.localRepoPath, worktreePath: stale.worktreePath })
+									.catch(() => {});
+							}
+							options.onEvent?.(`Removed closed/merged PR ${stale.key} (${stale.title})`);
+						}
+					}
+
+					for (const pr of openPrs) {
+						if (runtime.signal.aborted) return;
+						if (pr.isDraft && !options.includeDrafts) continue;
+
+						const prKey = makePrKey(repo.ownerRepo, pr.number);
+						const currentReg = await runtime.snapshot(ShepherdRegistryDoc, context);
+						const existing = currentReg?.prs[prKey];
+						const nextLabels = pr.labels && pr.labels.length > 0 ? [...pr.labels] : undefined;
+						const nextFailedNames = pr.ciFailedNames ? [...pr.ciFailedNames] : undefined;
+
+						const syncMetadataIfChanged = async (target: TrackedPrRef | undefined): Promise<void> => {
+							if (!target) return;
+							const ciChanged =
+								target.ciOverall !== pr.ciOverall ||
+								target.ciFailedCount !== pr.ciFailedCount ||
+								JSON.stringify(target.ciFailedNames ?? []) !== JSON.stringify(nextFailedNames ?? []);
+							const mergeChanged =
+								target.mergeable !== pr.mergeable ||
+								target.mergeStateStatus !== pr.mergeStateStatus ||
+								target.reviewDecision !== pr.reviewDecision;
+							const labelsChanged = JSON.stringify(target.labels ?? []) !== JSON.stringify(nextLabels ?? []);
+							const prevCommentCount = target.commentCount;
+							const commentCountChanged = pr.commentCount !== undefined && pr.commentCount !== prevCommentCount;
+							const newCommentDelta =
+								pr.commentCount !== undefined && prevCommentCount !== undefined && pr.commentCount > prevCommentCount
+									? pr.commentCount - prevCommentCount
+									: 0;
+							const metadataChanged =
+								target.title !== pr.title ||
+								target.baseRef !== pr.baseRefName ||
+								target.headRef !== pr.headRefName ||
+								target.headSha !== pr.headRefOid ||
+								target.isDraft !== pr.isDraft ||
+								target.updatedAt !== pr.updatedAt ||
+								target.url !== pr.url ||
+								ciChanged ||
+								mergeChanged ||
+								labelsChanged ||
+								commentCountChanged;
+							if (!metadataChanged) return;
+							const ciFlippedToFail = target.ciOverall !== "fail" && pr.ciOverall === "fail";
+							const ciFlippedToPass = target.ciOverall === "pending" && pr.ciOverall === "pass";
+							await runtime.commit(async (tx) => {
+								const reg = await tx.doc(ShepherdRegistryDoc);
+								const tracked = reg.prs[prKey];
+								if (!tracked) return undefined;
+								const prDoc = await tx.doc(PrStateDoc, tracked.conversationId);
+								applyCommonMetadata(tracked, prDoc, pr, nextFailedNames, nextLabels);
+								if (pr.commentCount !== undefined) {
+									if (tracked.commentCount === undefined) tracked.lastSeenCommentCount = pr.commentCount;
+									tracked.commentCount = pr.commentCount;
+									if (newCommentDelta > 0) {
+										tracked.hasUnreadComments = true;
+										prDoc.hasUnreadComments = true;
+									}
+								}
+								return undefined;
+							}, context);
+							if (ciFlippedToFail) {
+								options.onEvent?.(`CI failed on ${prKey}: ${(nextFailedNames ?? []).join(", ") || "check failed"}`);
+							} else if (ciFlippedToPass) {
+								options.onEvent?.(`CI passed on ${prKey}`);
+							}
+							if (newCommentDelta > 0) {
+								options.onEvent?.(`New GitHub comment(s) on ${prKey} (+${newCommentDelta}, total ${pr.commentCount})`);
+							}
+						};
+
+						if (existing && existing.lastSubmittedSha === pr.headRefOid) {
+							await syncMetadataIfChanged(existing);
+							continue;
+						}
+
+						const filterDecision = shouldAutoReviewPr(pr, options.filters);
+						if (!filterDecision.autoReview) {
+							if (!existing) {
+								await runtime.commit(async (tx) => {
+									const reg = await tx.doc(ShepherdRegistryDoc);
+									if (reg.prs[prKey]) return undefined;
+									const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+									const thinkingLevel = options.defaultThinkingLevel?.();
+									await configure(tx, created.id, {
+										model: reg.defaultModel ?? options.defaultModel(),
+										...(thinkingLevel ? { thinkingLevel } : {}),
+										cwd: repo.localPath,
+									});
+									const prDoc = await tx.doc(PrStateDoc, created.id);
+									initPrDoc(prDoc, repo, prKey, pr, "", "queued");
+									reg.prs[prKey] = createTrackedRef(repo, prKey, created.id, pr, "", nextFailedNames, nextLabels);
+									return undefined;
+								}, context);
+								options.onEvent?.(
+									`Tracked ${prKey} as queued (${filterDecision.reason ?? "filtered"}); press r or run review to start`,
+								);
+							} else {
+								const shaMoved = existing.headSha !== pr.headRefOid;
+								await syncMetadataIfChanged(existing);
+								if (shaMoved) {
+									await runtime.commit(async (tx) => {
+										const prDoc = await tx.doc(PrStateDoc, existing.conversationId);
+										prDoc.status = "queued";
+										return undefined;
+									}, context);
+									options.onEvent?.(
+										`Updated queued PR ${prKey} @ ${pr.headRefOid.slice(0, 8)} (${filterDecision.reason ?? "filtered"})`,
+									);
+								}
+							}
+							continue;
+						}
+
+						if (maxConcurrent > 0 && activeWorking >= maxConcurrent) {
+							deferredByConcurrency = true;
+							continue;
+						}
+
+						let worktreePath: string;
+						try {
+							worktreePath = await options.adapter.ensureWorktree({
+								localRepoPath: repo.localPath,
+								ownerRepo: repo.ownerRepo,
+								prNumber: pr.number,
+								headSha: pr.headRefOid,
+								baseRef: pr.baseRefName,
+								worktreesDir: options.worktreesDir,
+								signal: runtime.signal,
+							});
+						} catch (error) {
+							lastError = `${prKey}: ${error instanceof Error ? error.message : String(error)}`;
+							options.onEvent?.(`Worktree setup failed for ${lastError}`);
+							continue;
+						}
+
+						let conversationId: ConversationId | undefined;
+						let previousSha: string | undefined;
+
+						await runtime.commit(async (tx) => {
+							const reg = await tx.doc(ShepherdRegistryDoc);
+							const tracked = reg.prs[prKey];
+							if (!tracked) {
+								const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+								const thinkingLevel = options.defaultThinkingLevel?.();
+								await configure(tx, created.id, {
+									model: reg.defaultModel ?? options.defaultModel(),
+									...(thinkingLevel ? { thinkingLevel } : {}),
+									cwd: worktreePath,
+								});
+								const prDoc = await tx.doc(PrStateDoc, created.id);
+								initPrDoc(prDoc, repo, prKey, pr, worktreePath, "reviewing");
+								reg.prs[prKey] = createTrackedRef(repo, prKey, created.id, pr, worktreePath, nextFailedNames, nextLabels);
+								conversationId = created.id;
+							} else {
+								conversationId = tracked.conversationId;
+								await configure(tx, conversationId, { cwd: worktreePath });
+								const prDoc = await tx.doc(PrStateDoc, conversationId);
+								previousSha = prDoc.lastReviewedSha;
+								applyCommonMetadata(tracked, prDoc, pr, nextFailedNames, nextLabels);
+								tracked.worktreePath = worktreePath;
+								prDoc.worktreePath = worktreePath;
+								prDoc.status = "reviewing";
+								if (pr.commentCount !== undefined) {
+									tracked.commentCount = pr.commentCount;
+									tracked.lastSeenCommentCount = pr.commentCount;
+								}
+								tracked.hasUnreadComments = false;
+								prDoc.hasUnreadComments = false;
+							}
+							return undefined;
+						}, context);
+
+						if (!conversationId) continue;
+
+						if (existing && options.dismissStaleApproval) {
+							const dismissed = await options
+								.dismissStaleApproval(
+									conversationId,
+									`Superseded: PR HEAD moved to ${pr.headRefOid.slice(0, 8)}. Re-reviewing latest commit.`,
+									context,
+								)
+								.catch(() => false);
+							if (dismissed) {
+								options.onEvent?.(`Dismissed stale approval on ${prKey} for new commit ${pr.headRefOid.slice(0, 8)}`);
+							}
+						}
+
+						const conv = await runtime.conversation(conversationId, context);
+						if (!conv) continue;
+
+						const prompt = buildReviewPrompt({
+							ownerRepo: repo.ownerRepo,
+							number: pr.number,
+							title: pr.title,
+							author: pr.author,
+							baseRef: pr.baseRefName,
+							headRef: pr.headRefName,
+							headSha: pr.headRefOid,
+							previousSha,
+							postComments: options.postComments ? options.postComments() : true,
+						});
+
+						await conv.submit(
+							{ type: "input", content: prompt, requestId: `review:${prKey}:${pr.headRefOid}`, whenBusy: "followUp" },
+							context,
+						);
+
+						await runtime.commit(async (tx) => {
+							const reg = await tx.doc(ShepherdRegistryDoc);
+							const tracked = reg.prs[prKey];
+							if (tracked) tracked.lastSubmittedSha = pr.headRefOid;
+							return undefined;
+						}, context);
+
+						activeWorking += 1;
+						options.onEvent?.(`Queued review for ${prKey} @ ${pr.headRefOid.slice(0, 8)} (${pr.title})`);
+					}
+				}
+
+				const nextSleepMs = deferredByConcurrency
+					? Math.min(options.pollIntervalMs, 15_000)
+					: options.pollIntervalMs;
+
+				await runtime.commit(async (tx) => {
+					const reg = await tx.doc(ShepherdRegistryDoc);
+					reg.pollCycle += 1;
+					reg.lastPollAt = runtime.now();
+					reg.lastPollError = lastError;
+					return {
+						status: "sleeping",
+						until: runtime.now() + nextSleepMs,
+						signals: [PollNowSignal.key(pollSignalKey(reg.pollCycle))],
+						checkpoint: { phase: "poll" },
+					};
+				}, context);
+			},
+		},
+		abort: async (_task, runtime, context) => {
+			await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
+		},
+	});
+}
