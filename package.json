@@ -1,0 +1,23 @@
+{
+  "name": "pr-shepherd",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Stateful local PR review shepherd built on @earendil-works/pi-durable",
+  "scripts": {
+    "start": "node src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "^1.7.0",
+    "@earendil-works/pi-ai": "^1.7.0",
+    "@earendil-works/pi-durable": "^1.7.0",
+    "@earendil-works/pi-schema": "^1.7.0",
+    "smol-toml": "^1.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0"
+  }
+}

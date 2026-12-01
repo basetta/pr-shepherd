@@ -1,0 +1,1071 @@
+import { execFile, spawn } from "node:child_process";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import type {
+	CiCheckBucket,
+	CiOverallStatus,
+	InlineReviewComment,
+	MergeMethod,
+	PrCiCheck,
+	PrCiStatus,
+	ReviewEvent,
+} from "./state.ts";
+
+const execFileAsync = promisify(execFile);
+
+export async function openExternalUrl(url: string): Promise<void> {
+	if (!/^https?:\/\//i.test(url)) {
+		throw new Error(`Refusing to open non-HTTP(S) URL: ${url}`);
+	}
+	if (process.platform === "darwin") {
+		await execFileAsync("open", [url]);
+	} else if (process.platform === "win32") {
+		await execFileAsync("cmd", ["/c", "start", "", url]);
+	} else {
+		await execFileAsync("xdg-open", [url]);
+	}
+}
+
+export interface GitHubPrSummary {
+	readonly number: number;
+	readonly title: string;
+	readonly author: string;
+	readonly url: string;
+	readonly baseRefName: string;
+	readonly headRefName: string;
+	readonly headRefOid: string;
+	readonly isDraft: boolean;
+	readonly updatedAt: string;
+	readonly ciOverall?: CiOverallStatus;
+	readonly ciFailedCount?: number;
+	readonly ciFailedNames?: readonly string[];
+	readonly mergeable?: string;
+	readonly mergeStateStatus?: string;
+	readonly reviewDecision?: string;
+}
+
+export interface RebasePrResult {
+	readonly status: "rebased" | "up_to_date" | "conflict";
+	readonly headSha: string;
+	readonly output: string;
+	readonly pushed?: boolean;
+	readonly conflictFiles?: readonly string[];
+}
+
+export interface PrDiffResult {
+	readonly mode: "full" | "incremental";
+	readonly range: string;
+	readonly changedFiles: string;
+	readonly diff: string;
+	readonly truncated: boolean;
+}
+
+export interface PushPrChangesResult {
+	readonly pushedSha: string;
+	readonly committed: boolean;
+	readonly forcePushed?: boolean;
+	readonly output: string;
+}
+
+export interface WorktreeChangesResult {
+	readonly worktreePath: string;
+	readonly baseHeadSha: string;
+	readonly currentHeadSha: string;
+	readonly hasChanges: boolean;
+	readonly localCommits: readonly { readonly sha: string; readonly subject: string }[];
+	readonly statusShort: string;
+	readonly diffStat: string;
+	readonly diff: string;
+	readonly untrackedFiles: readonly string[];
+	readonly truncated: boolean;
+	readonly source: "worktree" | "pushed_commit" | "none";
+	readonly note?: string;
+}
+
+export interface GitHubAdapter {
+	resolveOwnerRepo(localRepoPath: string): Promise<string>;
+	listOpenPrs(localRepoPath: string): Promise<GitHubPrSummary[]>;
+	ensureWorktree(options: {
+		readonly localRepoPath: string;
+		readonly ownerRepo: string;
+		readonly prNumber: number;
+		readonly headSha: string;
+		readonly baseRef: string;
+		readonly worktreesDir: string;
+	}): Promise<string>;
+	getPrDiff(options: {
+		readonly worktreePath: string;
+		readonly baseRef: string;
+		readonly headSha: string;
+		readonly sinceSha?: string;
+		readonly maxBytes?: number;
+	}): Promise<PrDiffResult>;
+	getPrChecksAndComments(localRepoPath: string, prNumber: number): Promise<string>;
+	getPrCiStatus?(
+		localRepoPath: string,
+		prNumber: number,
+		options?: { readonly includeLogs?: boolean },
+	): Promise<PrCiStatus>;
+	postReview(options: {
+		readonly localRepoPath: string;
+		readonly ownerRepo?: string;
+		readonly prNumber: number;
+		readonly headSha?: string;
+		readonly event: ReviewEvent;
+		readonly body: string;
+		readonly comments?: readonly InlineReviewComment[];
+	}): Promise<string>;
+	pushPrChanges(options: {
+		readonly worktreePath: string;
+		readonly headRef: string;
+		readonly baseHeadSha: string;
+		readonly commitMessage: string;
+		readonly forceWithLease?: boolean;
+	}): Promise<PushPrChangesResult>;
+	closePr?(options: {
+		readonly localRepoPath: string;
+		readonly prNumber: number;
+		readonly comment?: string;
+		readonly deleteBranch?: boolean;
+	}): Promise<string>;
+	mergePr?(options: {
+		readonly localRepoPath: string;
+		readonly prNumber: number;
+		readonly method: MergeMethod;
+		readonly auto?: boolean;
+		readonly deleteBranch?: boolean;
+	}): Promise<string>;
+	rebasePrBranch?(options: {
+		readonly worktreePath: string;
+		readonly baseRef: string;
+		readonly headRef: string;
+		readonly expectedHeadSha: string;
+		readonly push?: boolean;
+	}): Promise<RebasePrResult>;
+	resetWorktree?(options: {
+		readonly worktreePath: string;
+		readonly targetSha: string;
+	}): Promise<void>;
+	removeWorktree?(options: {
+		readonly localRepoPath: string;
+		readonly worktreePath: string;
+	}): Promise<void>;
+}
+
+async function runCmd(
+	file: string,
+	args: readonly string[],
+	cwd: string,
+	options?: { readonly maxBuffer?: number; readonly allowExitCodes?: readonly number[] },
+): Promise<{ readonly stdout: string; readonly stderr: string; readonly exitCode: number }> {
+	try {
+		const { stdout, stderr } = await execFileAsync(file, [...args], {
+			cwd,
+			maxBuffer: options?.maxBuffer ?? 16 * 1024 * 1024,
+			encoding: "utf8",
+		});
+		return { stdout, stderr, exitCode: 0 };
+	} catch (error) {
+		const err = error as NodeJS.ErrnoException & { code?: number | string; stdout?: string; stderr?: string };
+		const exitCode = typeof err.code === "number" ? err.code : 1;
+		if (options?.allowExitCodes?.includes(exitCode)) {
+			return { stdout: err.stdout ?? "", stderr: err.stderr ?? "", exitCode };
+		}
+		const details = [err.stderr?.trim(), err.stdout?.trim(), err.message].filter(Boolean).join("\n");
+		throw new Error(`${file} ${args.join(" ")} failed (exit ${exitCode}): ${details}`);
+	}
+}
+
+export function createCliGitHubAdapter(): GitHubAdapter {
+	return {
+		async resolveOwnerRepo(localRepoPath: string): Promise<string> {
+			const { stdout } = await runCmd("gh", ["repo", "view", "--json", "nameWithOwner"], localRepoPath);
+			const parsed = JSON.parse(stdout) as { nameWithOwner?: string };
+			if (!parsed.nameWithOwner) {
+				throw new Error(`Could not resolve GitHub owner/repo for ${localRepoPath}`);
+			}
+			return parsed.nameWithOwner;
+		},
+
+		async listOpenPrs(localRepoPath: string): Promise<GitHubPrSummary[]> {
+			const { stdout } = await runCmd(
+				"gh",
+				[
+					"pr",
+					"list",
+					"--state",
+					"open",
+					"--limit",
+					"50",
+					"--json",
+					"number,title,author,url,baseRefName,headRefName,headRefOid,isDraft,updatedAt,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision",
+				],
+				localRepoPath,
+			);
+			const raw = JSON.parse(stdout) as Array<{
+				number: number;
+				title: string;
+				author?: { login?: string };
+				url: string;
+				baseRefName: string;
+				headRefName: string;
+				headRefOid: string;
+				isDraft: boolean;
+				updatedAt: string;
+				statusCheckRollup?: unknown[];
+				mergeable?: string;
+				mergeStateStatus?: string;
+				reviewDecision?: string;
+			}>;
+			return raw.map((pr) => {
+				const rollup = summarizeStatusCheckRollup(pr.statusCheckRollup);
+				return {
+					number: pr.number,
+					title: pr.title,
+					author: pr.author?.login ?? "unknown",
+					url: pr.url,
+					baseRefName: pr.baseRefName,
+					headRefName: pr.headRefName,
+					headRefOid: pr.headRefOid,
+					isDraft: Boolean(pr.isDraft),
+					updatedAt: pr.updatedAt,
+					ciOverall: rollup.ciOverall,
+					ciFailedCount: rollup.ciFailedCount,
+					ciFailedNames: rollup.ciFailedNames,
+					...(pr.mergeable ? { mergeable: pr.mergeable } : {}),
+					...(pr.mergeStateStatus ? { mergeStateStatus: pr.mergeStateStatus } : {}),
+					...(pr.reviewDecision ? { reviewDecision: pr.reviewDecision } : {}),
+				};
+			});
+		},
+
+		async ensureWorktree({ localRepoPath, ownerRepo, prNumber, headSha, baseRef, worktreesDir }): Promise<string> {
+			await fs.mkdir(worktreesDir, { recursive: true });
+			const safeRepo = ownerRepo.replace(/[^a-zA-Z0-9._-]/g, "_");
+			const worktreePath = path.join(worktreesDir, `${safeRepo}-pr-${prNumber}`);
+
+			// Fetch the PR head and base branch without touching the user's checked-out branch.
+			// Use `+` / `--force` so force-pushed or rebased PR branches update cleanly.
+			const prRef = `refs/remotes/pr-shepherd/pr-${prNumber}`;
+			await runCmd("git", ["fetch", "--no-tags", "--force", "origin", `+pull/${prNumber}/head:${prRef}`], localRepoPath);
+			await runCmd("git", ["fetch", "--no-tags", "origin", baseRef], localRepoPath, {
+				allowExitCodes: [0, 128],
+			});
+
+			const targetCommit = await resolvePreferredCommit(localRepoPath, headSha, prRef);
+
+			const exists = await pathExists(path.join(worktreePath, ".git"));
+			if (!exists) {
+				await fs.rm(worktreePath, { recursive: true, force: true });
+				await runCmd("git", ["worktree", "add", "--detach", worktreePath, targetCommit], localRepoPath);
+			} else {
+				// Preserve any unpushed local worktree edits in a safety stash before switching commits.
+				const dirty = await runCmd("git", ["status", "--porcelain"], worktreePath, { allowExitCodes: [0, 128] });
+				if (dirty.stdout.trim().length > 0) {
+					await runCmd(
+						"git",
+						["stash", "push", "-u", "-m", `pr-shepherd-backup-pr-${prNumber}-${Date.now()}`],
+						worktreePath,
+						{ allowExitCodes: [0, 1] },
+					);
+				}
+				await runCmd("git", ["checkout", "--detach", "--force", targetCommit], worktreePath);
+				await runCmd("git", ["clean", "-fd"], worktreePath);
+			}
+
+			return worktreePath;
+		},
+
+		async getPrDiff({ worktreePath, baseRef, headSha, sinceSha, maxBytes = 80_000 }): Promise<PrDiffResult> {
+			const hasSince = Boolean(sinceSha && sinceSha !== headSha && (await commitExists(worktreePath, sinceSha)));
+			const mode = hasSince ? "incremental" : "full";
+			const range = hasSince ? `${sinceSha}..${headSha}` : `origin/${baseRef}...${headSha}`;
+
+			const statRes = await runCmd("git", ["diff", "--stat", range], worktreePath, { allowExitCodes: [0, 128] });
+			const effectiveRange = statRes.exitCode === 0 ? range : `${baseRef}...HEAD`;
+			const changedFiles =
+				statRes.exitCode === 0
+					? statRes.stdout.trim()
+					: (await runCmd("git", ["diff", "--stat", effectiveRange], worktreePath)).stdout.trim();
+
+			const diffRes = await runCmd("git", ["diff", "--unified=3", effectiveRange], worktreePath);
+			const truncated = Buffer.byteLength(diffRes.stdout, "utf8") > maxBytes;
+			const diff = truncated
+				? `${diffRes.stdout.slice(0, maxBytes)}\n\n... [diff truncated at ${maxBytes} bytes; use read / grep_files to inspect specific files]`
+				: diffRes.stdout;
+
+			return { mode, range: effectiveRange, changedFiles, diff, truncated };
+		},
+
+		async getPrCiStatus(
+			localRepoPath: string,
+			prNumber: number,
+			options?: { readonly includeLogs?: boolean },
+		): Promise<PrCiStatus> {
+			const includeLogs = options?.includeLogs ?? true;
+			const fetchedAt = Date.now();
+			const res = await runCmd(
+				"gh",
+				["pr", "checks", String(prNumber), "--json", "name,state,bucket,workflow,link,description"],
+				localRepoPath,
+				{ allowExitCodes: [0, 1, 8] },
+			);
+
+			let rawChecks: Array<{
+				name?: string;
+				state?: string;
+				bucket?: string;
+				workflow?: string;
+				link?: string;
+				description?: string;
+			}> = [];
+			const trimmedOut = res.stdout.trim();
+			if (trimmedOut) {
+				try {
+					const parsed = JSON.parse(trimmedOut);
+					if (Array.isArray(parsed)) rawChecks = parsed;
+				} catch {
+					return {
+						overall: "unknown",
+						total: 0,
+						passed: 0,
+						failed: 0,
+						pending: 0,
+						checks: [],
+						fetchedAt,
+						error: res.stderr.trim() || trimmedOut.slice(0, 300),
+					};
+				}
+			}
+
+			const checks: PrCiCheck[] = rawChecks.map((c) => {
+				const bucket = normalizeCheckBucket(c.bucket, c.state);
+				const ids = parseActionsRunAndJob(c.link);
+				return {
+					name: c.name?.trim() || "(unnamed check)",
+					bucket,
+					state: c.state ?? bucket,
+					...(c.workflow ? { workflow: c.workflow } : {}),
+					...(c.link ? { link: c.link } : {}),
+					...(c.description ? { description: c.description } : {}),
+					...(ids.runId ? { runId: ids.runId } : {}),
+					...(ids.jobId ? { jobId: ids.jobId } : {}),
+				};
+			});
+
+			// Fetch failure logs for up to 5 failing GitHub Actions checks in parallel
+			if (includeLogs) {
+				const failingChecks = checks.filter((c) => c.bucket === "fail").slice(0, 5);
+				await Promise.all(
+					failingChecks.map(async (check) => {
+						if (!check.jobId && !check.runId) {
+							if (check.description) {
+								check.failureLog = check.description;
+							}
+							return;
+						}
+						const args = check.jobId
+							? ["run", "view", "--job", check.jobId, "--log-failed"]
+							: ["run", "view", check.runId!, "--log-failed"];
+						const logRes = await runCmd("gh", args, localRepoPath, {
+							allowExitCodes: [0, 1],
+							maxBuffer: 16 * 1024 * 1024,
+						});
+						const rawLog = (logRes.stdout || logRes.stderr || "").trim();
+						if (rawLog) {
+							check.failureLog = extractFailureLogSnippet(rawLog);
+						} else if (check.description) {
+							check.failureLog = check.description;
+						}
+					}),
+				);
+			}
+
+			// Sort failing checks first, then pending, then passing/other
+			const order: Record<CiCheckBucket, number> = {
+				fail: 0,
+				cancel: 1,
+				pending: 2,
+				unknown: 3,
+				pass: 4,
+				skipping: 5,
+			};
+			checks.sort((a, b) => order[a.bucket] - order[b.bucket] || a.name.localeCompare(b.name));
+
+			const passed = checks.filter((c) => c.bucket === "pass").length;
+			const failed = checks.filter((c) => c.bucket === "fail").length;
+			const pending = checks.filter((c) => c.bucket === "pending").length;
+			const overall: CiOverallStatus =
+				checks.length === 0
+					? "none"
+					: failed > 0
+						? "fail"
+						: pending > 0
+							? "pending"
+							: passed > 0
+								? "pass"
+								: "unknown";
+
+			return {
+				overall,
+				total: checks.length,
+				passed,
+				failed,
+				pending,
+				checks,
+				fetchedAt,
+			};
+		},
+
+		async getPrChecksAndComments(localRepoPath: string, prNumber: number): Promise<string> {
+			const [checksRes, viewRes, ciStatus] = await Promise.all([
+				runCmd("gh", ["pr", "checks", String(prNumber)], localRepoPath, { allowExitCodes: [0, 1, 8] }),
+				runCmd("gh", ["pr", "view", String(prNumber), "--json", "body,comments,reviews,mergeable,reviewDecision"], localRepoPath),
+				this.getPrCiStatus!(localRepoPath, prNumber, { includeLogs: true }).catch(() => undefined),
+			]);
+
+			const view = JSON.parse(viewRes.stdout) as {
+				body?: string;
+				mergeable?: string;
+				reviewDecision?: string;
+				comments?: Array<{ author?: { login?: string }; body?: string; createdAt?: string }>;
+				reviews?: Array<{ author?: { login?: string }; state?: string; body?: string; submittedAt?: string }>;
+			};
+
+			const lines: string[] = [];
+			lines.push(`Mergeable: ${view.mergeable ?? "unknown"} | Review decision: ${view.reviewDecision || "none"}`);
+			if (view.body?.trim()) {
+				lines.push(`\nPR Description:\n${view.body.trim().slice(0, 4000)}`);
+			}
+			lines.push(`\nCI Checks:\n${checksRes.stdout.trim() || checksRes.stderr.trim() || "(no checks reported)"}`);
+
+			const failedChecks = (ciStatus?.checks ?? []).filter((c) => c.bucket === "fail");
+			if (failedChecks.length > 0) {
+				lines.push("\nFailing CI Check Logs:");
+				for (const fc of failedChecks.slice(0, 4)) {
+					const wf = fc.workflow ? ` (${fc.workflow})` : "";
+					lines.push(`\n### FAIL: ${fc.name}${wf}`);
+					if (fc.link) lines.push(`URL: ${fc.link}`);
+					if (fc.failureLog) {
+						lines.push(fc.failureLog.slice(0, 4000));
+					} else if (fc.description) {
+						lines.push(fc.description);
+					} else {
+						lines.push("(No failure log output returned by GitHub.)");
+					}
+				}
+			}
+
+			const recentComments = (view.comments ?? []).slice(-10);
+			if (recentComments.length > 0) {
+				lines.push("\nRecent Conversation Comments:");
+				for (const c of recentComments) {
+					lines.push(`- @${c.author?.login ?? "unknown"} (${c.createdAt ?? ""}): ${(c.body ?? "").trim().slice(0, 600)}`);
+				}
+			}
+
+			const recentReviews = (view.reviews ?? []).slice(-10);
+			if (recentReviews.length > 0) {
+				lines.push("\nRecent Reviews:");
+				for (const r of recentReviews) {
+					lines.push(`- @${r.author?.login ?? "unknown"} [${r.state ?? ""}]: ${(r.body ?? "").trim().slice(0, 600)}`);
+				}
+			}
+
+			return lines.join("\n");
+		},
+
+		async postReview({ localRepoPath, ownerRepo, prNumber, headSha, event, body, comments }): Promise<string> {
+			if (comments && comments.length > 0 && ownerRepo) {
+				const payload = {
+					...(headSha ? { commit_id: headSha } : {}),
+					event,
+					body,
+					comments: comments.map((c) => ({
+						path: c.path,
+						line: c.line,
+						side: "RIGHT",
+						body: c.body,
+					})),
+				};
+				await runCmdWithStdin(
+					"gh",
+					["api", "--method", "POST", `repos/${ownerRepo}/pulls/${prNumber}/reviews`, "--input", "-"],
+					localRepoPath,
+					JSON.stringify(payload),
+				);
+				return `Posted ${event} review with ${comments.length} inline comment(s) to PR #${prNumber}`;
+			}
+			const flag = event === "APPROVE" ? "--approve" : event === "REQUEST_CHANGES" ? "--request-changes" : "--comment";
+			const args = ["pr", "review", String(prNumber), flag];
+			if (body.trim().length > 0 || event !== "APPROVE") {
+				args.push("--body", body);
+			}
+			const { stdout, stderr } = await runCmd("gh", args, localRepoPath);
+			return (stdout || stderr || `Posted ${event} review to PR #${prNumber}`).trim();
+		},
+
+		async pushPrChanges({ worktreePath, headRef, baseHeadSha, commitMessage, forceWithLease }): Promise<PushPrChangesResult> {
+			const statusRes = await runCmd("git", ["status", "--porcelain"], worktreePath);
+			let committed = false;
+			if (statusRes.stdout.trim().length > 0) {
+				await runCmd("git", ["add", "-A"], worktreePath);
+				await runCmd("git", ["commit", "-m", commitMessage], worktreePath);
+				committed = true;
+			}
+
+			const headRes = await runCmd("git", ["rev-parse", "HEAD"], worktreePath);
+			const pushedSha = headRes.stdout.trim();
+			if (!committed && pushedSha === baseHeadSha) {
+				throw new Error("No local file changes or new commits found in the worktree to push.");
+			}
+
+			let needsForceWithLease = Boolean(forceWithLease);
+			if (!needsForceWithLease && baseHeadSha && pushedSha !== baseHeadSha) {
+				const ancestorRes = await runCmd("git", ["merge-base", "--is-ancestor", baseHeadSha, "HEAD"], worktreePath, {
+					allowExitCodes: [0, 1, 128],
+				});
+				if (ancestorRes.exitCode === 1) {
+					needsForceWithLease = true;
+				}
+			}
+
+			const pushArgs = needsForceWithLease
+				? baseHeadSha
+					? [
+							"push",
+							`--force-with-lease=refs/heads/${headRef}:${baseHeadSha}`,
+							"origin",
+							`HEAD:refs/heads/${headRef}`,
+						]
+					: ["push", "--force-with-lease", "origin", `HEAD:refs/heads/${headRef}`]
+				: ["push", "origin", `HEAD:refs/heads/${headRef}`];
+
+			const pushRes = await runCmd("git", pushArgs, worktreePath);
+			const output = (
+				pushRes.stdout ||
+				pushRes.stderr ||
+				`Pushed ${pushedSha.slice(0, 8)} to origin/${headRef}${needsForceWithLease ? " (force-with-lease)" : ""}`
+			).trim();
+			return {
+				pushedSha,
+				committed,
+				forcePushed: needsForceWithLease,
+				output,
+			};
+		},
+
+		async closePr({ localRepoPath, prNumber, comment, deleteBranch }): Promise<string> {
+			const args = ["pr", "close", String(prNumber)];
+			if (comment && comment.trim().length > 0) {
+				args.push("--comment", comment.trim());
+			}
+			if (deleteBranch) {
+				args.push("--delete-branch");
+			}
+			const { stdout, stderr } = await runCmd("gh", args, localRepoPath);
+			return (stdout || stderr || `Closed PR #${prNumber}`).trim();
+		},
+
+		async mergePr({ localRepoPath, prNumber, method, auto, deleteBranch }): Promise<string> {
+			const methodFlag = method === "rebase" ? "--rebase" : method === "merge" ? "--merge" : "--squash";
+			const args = ["pr", "merge", String(prNumber), methodFlag];
+			if (auto) args.push("--auto");
+			if (deleteBranch) args.push("--delete-branch");
+			const { stdout, stderr } = await runCmd("gh", args, localRepoPath);
+			return (stdout || stderr || `Merged PR #${prNumber} (${method}${auto ? ", auto" : ""})`).trim();
+		},
+
+		async rebasePrBranch({ worktreePath, baseRef, headRef, expectedHeadSha, push = true }): Promise<RebasePrResult> {
+			await runCmd("git", ["fetch", "--no-tags", "origin", baseRef, headRef], worktreePath);
+			const remoteHeadRes = await runCmd("git", ["rev-parse", `origin/${headRef}`], worktreePath);
+			const remoteHeadSha = remoteHeadRes.stdout.trim();
+			const baseRes = await runCmd("git", ["rev-parse", `origin/${baseRef}`], worktreePath);
+			const baseSha = baseRes.stdout.trim();
+
+			const dirty = await runCmd("git", ["status", "--porcelain"], worktreePath, { allowExitCodes: [0, 128] });
+			if (dirty.stdout.trim().length > 0) {
+				throw new Error("Worktree has uncommitted changes. Commit/push or reset ('X') before rebasing.");
+			}
+
+			let startSha = remoteHeadSha;
+			if (!push) {
+				// Preserve local unpushed commits created by the agent when doing a local rebase.
+				const currentHeadRes = await runCmd("git", ["rev-parse", "HEAD"], worktreePath, { allowExitCodes: [0, 128] });
+				const currentHeadSha = currentHeadRes.stdout.trim();
+				if (currentHeadSha && currentHeadSha !== remoteHeadSha) {
+					const hasRemoteAsAncestor = await runCmd(
+						"git",
+						["merge-base", "--is-ancestor", remoteHeadSha, currentHeadSha],
+						worktreePath,
+						{ allowExitCodes: [0, 1, 128] },
+					);
+					if (hasRemoteAsAncestor.exitCode === 0) {
+						startSha = currentHeadSha;
+					} else {
+						await runCmd("git", ["checkout", "--detach", "--force", remoteHeadSha], worktreePath);
+					}
+				} else {
+					await runCmd("git", ["checkout", "--detach", "--force", remoteHeadSha], worktreePath);
+				}
+			} else {
+				await runCmd("git", ["checkout", "--detach", "--force", remoteHeadSha], worktreePath);
+			}
+
+			// Check if already rebased on top of baseSha
+			const isAncestor = await runCmd("git", ["merge-base", "--is-ancestor", baseSha, startSha], worktreePath, {
+				allowExitCodes: [0, 1],
+			});
+			if (isAncestor.exitCode === 0) {
+				return {
+					status: "up_to_date",
+					headSha: startSha,
+					pushed: false,
+					output: `Branch ${headRef} is already up to date with origin/${baseRef} (${baseSha.slice(0, 8)}).`,
+				};
+			}
+
+			const rebaseRes = await runCmd("git", ["rebase", `origin/${baseRef}`], worktreePath, {
+				allowExitCodes: [0, 1, 128],
+			});
+			if (rebaseRes.exitCode !== 0) {
+				const conflictRes = await runCmd("git", ["diff", "--name-only", "--diff-filter=U"], worktreePath, {
+					allowExitCodes: [0, 1],
+				});
+				const conflictFiles = conflictRes.stdout
+					.split(/\r?\n/)
+					.map((l) => l.trim())
+					.filter(Boolean);
+				await runCmd("git", ["rebase", "--abort"], worktreePath, { allowExitCodes: [0, 1, 128] });
+				return {
+					status: "conflict",
+					headSha: startSha,
+					pushed: false,
+					conflictFiles,
+					output:
+						rebaseRes.stderr.trim() ||
+						rebaseRes.stdout.trim() ||
+						`Rebase onto origin/${baseRef} hit merge conflicts.`,
+				};
+			}
+
+			const newHeadSha = (await runCmd("git", ["rev-parse", "HEAD"], worktreePath)).stdout.trim();
+			if (!push) {
+				return {
+					status: "rebased",
+					headSha: newHeadSha,
+					pushed: false,
+					output: `Rebased ${headRef} locally onto origin/${baseRef} (${startSha.slice(0, 8)} -> ${newHeadSha.slice(0, 8)}).`,
+				};
+			}
+
+			const leaseSha = remoteHeadSha || expectedHeadSha;
+			const pushRes = await runCmd(
+				"git",
+				["push", `--force-with-lease=refs/heads/${headRef}:${leaseSha}`, "origin", `HEAD:refs/heads/${headRef}`],
+				worktreePath,
+			);
+			const out =
+				(pushRes.stdout || pushRes.stderr).trim() ||
+				`Rebased ${headRef} onto origin/${baseRef} (${leaseSha.slice(0, 8)} -> ${newHeadSha.slice(0, 8)}).`;
+			return {
+				status: "rebased",
+				headSha: newHeadSha,
+				pushed: true,
+				output: out,
+			};
+		},
+
+		async resetWorktree({ worktreePath, targetSha }): Promise<void> {
+			if (!(await pathExists(worktreePath))) {
+				throw new Error(`Worktree not found at ${worktreePath}`);
+			}
+			await runCmd("git", ["rebase", "--abort"], worktreePath, { allowExitCodes: [0, 1, 128] });
+			await runCmd("git", ["checkout", "--detach", "--force", targetSha], worktreePath);
+			await runCmd("git", ["clean", "-fd"], worktreePath);
+		},
+
+		async removeWorktree({ localRepoPath, worktreePath }): Promise<void> {
+			if (!worktreePath) return;
+			// Only remove paths that look like dedicated worktrees (never delete the main local repo!)
+			if (path.resolve(localRepoPath) === path.resolve(worktreePath)) return;
+			await runCmd("git", ["worktree", "remove", "--force", worktreePath], localRepoPath, {
+				allowExitCodes: [0, 1, 128],
+			}).catch(() => {});
+			await fs.rm(worktreePath, { recursive: true, force: true }).catch(() => {});
+			await runCmd("git", ["worktree", "prune"], localRepoPath, { allowExitCodes: [0, 1, 128] }).catch(() => {});
+		},
+	};
+}
+
+async function runCmdWithStdin(file: string, args: readonly string[], cwd: string, stdinText: string): Promise<string> {
+	return await new Promise<string>((resolve, reject) => {
+		const child = spawn(file, [...args], { cwd, stdio: ["pipe", "pipe", "pipe"] });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.setEncoding("utf8");
+		child.stderr.setEncoding("utf8");
+		child.stdout.on("data", (d) => {
+			stdout += d;
+		});
+		child.stderr.on("data", (d) => {
+			stderr += d;
+		});
+		child.on("error", reject);
+		child.on("close", (code) => {
+			if (code === 0) {
+				resolve(stdout);
+			} else {
+				const details = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n");
+				reject(new Error(`${file} ${args.join(" ")} failed (exit ${code ?? 1}): ${details}`));
+			}
+		});
+		child.stdin.end(stdinText);
+	});
+}
+
+const REPO_GUIDELINE_FILES = [".pr-shepherd.md", "AGENTS.md", "CLAUDE.md", ".github/AGENTS.md"] as const;
+
+/** Load repo-local review / coding guidelines from the PR worktree (capped to keep context compact). */
+export async function loadRepoGuidelines(worktreePath: string, maxChars = 6000): Promise<string | undefined> {
+	if (!worktreePath) return undefined;
+	const sections: string[] = [];
+	let total = 0;
+	for (const rel of REPO_GUIDELINE_FILES) {
+		const full = path.join(worktreePath, rel);
+		try {
+			const text = (await fs.readFile(full, "utf8")).trim();
+			if (!text) continue;
+			const remaining = maxChars - total;
+			if (remaining <= 200) break;
+			const clipped = text.length > remaining ? `${text.slice(0, remaining - 30)}\n... [truncated]` : text;
+			sections.push(`### ${rel}\n${clipped}`);
+			total += clipped.length;
+		} catch {
+			// File doesn't exist in this repo — skip
+		}
+	}
+	return sections.length > 0 ? sections.join("\n\n") : undefined;
+}
+
+export async function inspectWorktreeChanges(options: {
+	readonly worktreePath: string;
+	readonly baseHeadSha: string;
+	readonly lastPushedSha?: string;
+	readonly maxBytes?: number;
+}): Promise<WorktreeChangesResult> {
+	const { worktreePath, baseHeadSha, lastPushedSha, maxBytes = 120_000 } = options;
+
+	if (!(await pathExists(worktreePath))) {
+		return {
+			worktreePath,
+			baseHeadSha,
+			currentHeadSha: "",
+			hasChanges: false,
+			localCommits: [],
+			statusShort: "",
+			diffStat: "",
+			diff: "",
+			untrackedFiles: [],
+			truncated: false,
+			source: "none",
+			note: `Worktree directory not found at ${worktreePath}.`,
+		};
+	}
+
+	const [headRes, statusRes, untrackedRes, hasBaseCommit] = await Promise.all([
+		runCmd("git", ["rev-parse", "HEAD"], worktreePath, { allowExitCodes: [0, 128] }),
+		runCmd("git", ["status", "--short"], worktreePath, { allowExitCodes: [0, 128] }),
+		runCmd("git", ["ls-files", "--others", "--exclude-standard"], worktreePath, { allowExitCodes: [0, 128] }),
+		commitExists(worktreePath, baseHeadSha),
+	]);
+
+	const currentHeadSha = headRes.stdout.trim();
+	const statusShort = statusRes.stdout.trimEnd();
+	const untrackedFiles = untrackedRes.stdout
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter(Boolean);
+
+	const localCommits: Array<{ sha: string; subject: string }> = [];
+	if (hasBaseCommit && currentHeadSha && currentHeadSha !== baseHeadSha) {
+		const logRes = await runCmd("git", ["log", "--format=%H%x09%s", `${baseHeadSha}..HEAD`], worktreePath, {
+			allowExitCodes: [0, 128],
+		});
+		if (logRes.exitCode === 0) {
+			for (const line of logRes.stdout.split(/\r?\n/)) {
+				if (!line.trim()) continue;
+				const tab = line.indexOf("\t");
+				if (tab >= 0) {
+					localCommits.push({ sha: line.slice(0, tab), subject: line.slice(tab + 1) });
+				}
+			}
+		}
+	}
+
+	const compareBase = hasBaseCommit ? baseHeadSha : "HEAD";
+	const [statRes, diffRes] = await Promise.all([
+		runCmd("git", ["diff", "--stat", compareBase], worktreePath, { allowExitCodes: [0, 128] }),
+		runCmd("git", ["diff", "--unified=3", compareBase], worktreePath, { allowExitCodes: [0, 128] }),
+	]);
+
+	let diffStat = statRes.exitCode === 0 ? statRes.stdout.trimEnd() : "";
+	let combinedDiff = diffRes.exitCode === 0 ? diffRes.stdout : "";
+
+	if (untrackedFiles.length > 0) {
+		const untrackedDiffParts: string[] = [];
+		const untrackedStatLines: string[] = [];
+		for (const relPath of untrackedFiles.slice(0, 20)) {
+			const fullPath = path.join(worktreePath, relPath);
+			try {
+				const buf = await fs.readFile(fullPath);
+				if (buf.includes(0)) {
+					untrackedStatLines.push(` ${relPath} | Bin (new untracked file)`);
+					untrackedDiffParts.push(
+						`diff --git a/${relPath} b/${relPath}\nnew file mode 100644\nBinary file ${relPath} added\n`,
+					);
+				} else {
+					const text = buf.toString("utf8");
+					const fileLines = text.length === 0 ? [] : text.replace(/\n$/, "").split("\n");
+					untrackedStatLines.push(` ${relPath} | ${fileLines.length} ${"+".repeat(Math.min(20, fileLines.length))} (new file)`);
+					const body = fileLines.map((l) => `+${l}`).join("\n");
+					untrackedDiffParts.push(
+						`diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${fileLines.length} @@\n${body}\n`,
+					);
+				}
+			} catch {
+				untrackedStatLines.push(` ${relPath} | (unreadable new file)`);
+			}
+		}
+		if (untrackedFiles.length > 20) {
+			untrackedStatLines.push(` ... and ${untrackedFiles.length - 20} more untracked file(s)`);
+		}
+		if (untrackedStatLines.length > 0) {
+			diffStat = [diffStat, ...untrackedStatLines].filter(Boolean).join("\n");
+		}
+		if (untrackedDiffParts.length > 0) {
+			combinedDiff = [combinedDiff.trimEnd(), ...untrackedDiffParts].filter(Boolean).join("\n");
+		}
+	}
+
+	const hasLocalChanges =
+		localCommits.length > 0 || combinedDiff.trim().length > 0 || statusShort.length > 0 || untrackedFiles.length > 0;
+
+	if (hasLocalChanges) {
+		const truncated = Buffer.byteLength(combinedDiff, "utf8") > maxBytes;
+		const diff = truncated
+			? `${combinedDiff.slice(0, maxBytes)}\n\n... [diff truncated at ${maxBytes} bytes]`
+			: combinedDiff;
+		return {
+			worktreePath,
+			baseHeadSha,
+			currentHeadSha,
+			hasChanges: true,
+			localCommits,
+			statusShort,
+			diffStat,
+			diff,
+			untrackedFiles,
+			truncated,
+			source: "worktree",
+		};
+	}
+
+	if (lastPushedSha && (await commitExists(worktreePath, lastPushedSha))) {
+		const [showStat, showPatch] = await Promise.all([
+			runCmd("git", ["show", "--stat", "--format=commit %h %s", "--no-patch", lastPushedSha], worktreePath, {
+				allowExitCodes: [0, 128],
+			}),
+			runCmd("git", ["show", "--unified=3", "--format=", lastPushedSha], worktreePath, {
+				allowExitCodes: [0, 128],
+			}),
+		]);
+		const patch = showPatch.exitCode === 0 ? showPatch.stdout : "";
+		const truncated = Buffer.byteLength(patch, "utf8") > maxBytes;
+		const diff = truncated ? `${patch.slice(0, maxBytes)}\n\n... [diff truncated at ${maxBytes} bytes]` : patch;
+		return {
+			worktreePath,
+			baseHeadSha,
+			currentHeadSha,
+			hasChanges: patch.trim().length > 0,
+			localCommits: [],
+			statusShort: "",
+			diffStat: showStat.exitCode === 0 ? showStat.stdout.trimEnd() : "",
+			diff,
+			untrackedFiles: [],
+			truncated,
+			source: patch.trim().length > 0 ? "pushed_commit" : "none",
+			note: `Working tree is clean. Showing latest commit pushed by agent (${lastPushedSha.slice(0, 8)}).`,
+		};
+	}
+
+	return {
+		worktreePath,
+		baseHeadSha,
+		currentHeadSha,
+		hasChanges: false,
+		localCommits: [],
+		statusShort: "",
+		diffStat: "",
+		diff: "",
+		untrackedFiles: [],
+		truncated: false,
+		source: "none",
+		note: "No local edits or agent commits in this PR worktree.",
+	};
+}
+
+export function summarizeStatusCheckRollup(rollup: unknown): {
+	readonly ciOverall: CiOverallStatus;
+	readonly ciFailedCount: number;
+	readonly ciFailedNames: string[];
+} {
+	if (!Array.isArray(rollup) || rollup.length === 0) {
+		return { ciOverall: "none", ciFailedCount: 0, ciFailedNames: [] };
+	}
+
+	let passed = 0;
+	let pending = 0;
+	const failedNames: string[] = [];
+
+	for (const item of rollup) {
+		if (!item || typeof item !== "object") continue;
+		const rec = item as Record<string, unknown>;
+		const name =
+			(typeof rec.name === "string" && rec.name) ||
+			(typeof rec.context === "string" && rec.context) ||
+			"check";
+		const status = typeof rec.status === "string" ? rec.status.toUpperCase() : "";
+		const conclusion = typeof rec.conclusion === "string" ? rec.conclusion.toUpperCase() : "";
+		const state = typeof rec.state === "string" ? rec.state.toUpperCase() : "";
+
+		if (
+			conclusion === "FAILURE" ||
+			conclusion === "TIMED_OUT" ||
+			conclusion === "ACTION_REQUIRED" ||
+			conclusion === "STARTUP_FAILURE" ||
+			state === "FAILURE" ||
+			state === "ERROR"
+		) {
+			failedNames.push(name);
+		} else if (
+			(status && status !== "COMPLETED") ||
+			state === "PENDING" ||
+			state === "EXPECTED"
+		) {
+			pending += 1;
+		} else if (
+			conclusion === "SUCCESS" ||
+			conclusion === "NEUTRAL" ||
+			conclusion === "SKIPPED" ||
+			state === "SUCCESS"
+		) {
+			passed += 1;
+		}
+	}
+
+	const ciOverall: CiOverallStatus =
+		failedNames.length > 0
+			? "fail"
+			: pending > 0
+				? "pending"
+				: passed > 0
+					? "pass"
+					: "unknown";
+	return {
+		ciOverall,
+		ciFailedCount: failedNames.length,
+		ciFailedNames: failedNames,
+	};
+}
+
+export function parseActionsRunAndJob(link: string | undefined): {
+	readonly runId?: string;
+	readonly jobId?: string;
+} {
+	if (!link) return {};
+	const withJob = link.match(/\/actions\/runs\/(\d+)\/job\/(\d+)/);
+	if (withJob) {
+		return { runId: withJob[1], jobId: withJob[2] };
+	}
+	const runOnly = link.match(/\/actions\/runs\/(\d+)/);
+	if (runOnly) {
+		return { runId: runOnly[1] };
+	}
+	return {};
+}
+
+export function extractFailureLogSnippet(rawLog: string, maxLines = 70, maxChars = 6000): string {
+	// Strip ANSI escapes and normalize gh run view `<job>\t<step>\t<timestamp> ` prefixes
+	const cleanedLines = rawLog
+		.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "")
+		.split(/\r?\n/)
+		.map((line) => {
+			// gh run view --log-failed prefixes lines with `job\tstep\t2026-11-30T...Z `
+			const tabParts = line.split("\t");
+			const body = tabParts.length >= 3 ? tabParts.slice(2).join("\t") : line;
+			return body.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, "").trimEnd();
+		})
+		.filter((l) => l.trim().length > 0);
+
+	if (cleanedLines.length === 0) return "";
+
+	// Prefer the window around error markers if the log is long, else keep the tail
+	let selected: string[];
+	if (cleanedLines.length <= maxLines) {
+		selected = cleanedLines;
+	} else {
+		const errorRe = /(##\[error\]|\b(FAIL|FAILED|ERROR|Error:|AssertionError|panic:|fatal:|exit code [1-9]|Process completed with exit code [1-9]|Cannot find|SyntaxError|TypeError)\b)/;
+		const hitIndices: number[] = [];
+		for (let i = 0; i < cleanedLines.length; i++) {
+			if (errorRe.test(cleanedLines[i]!)) hitIndices.push(i);
+		}
+		if (hitIndices.length > 0) {
+			// Focus on the last cluster of error lines plus surrounding context
+			const lastHit = hitIndices[hitIndices.length - 1]!;
+			const firstRelevant = hitIndices.find((idx) => lastHit - idx <= maxLines - 10) ?? lastHit;
+			const start = Math.max(0, firstRelevant - 6);
+			const end = Math.min(cleanedLines.length, start + maxLines);
+			selected = cleanedLines.slice(start, end);
+		} else {
+			selected = cleanedLines.slice(-maxLines);
+		}
+	}
+
+	const joined = selected.join("\n");
+	return joined.length > maxChars ? `${joined.slice(0, maxChars - 20)}\n... [truncated]` : joined;
+}
+
+function normalizeCheckBucket(bucket: string | undefined, state: string | undefined): CiCheckBucket {
+	const b = (bucket ?? "").toLowerCase();
+	if (b === "pass" || b === "fail" || b === "pending" || b === "skipping" || b === "cancel") {
+		return b;
+	}
+	const s = (state ?? "").toUpperCase();
+	if (s === "FAILURE" || s === "ERROR" || s === "TIMED_OUT" || s === "ACTION_REQUIRED") return "fail";
+	if (s === "SUCCESS" || s === "NEUTRAL") return "pass";
+	if (s === "PENDING" || s === "IN_PROGRESS" || s === "QUEUED" || s === "EXPECTED") return "pending";
+	if (s === "SKIPPED") return "skipping";
+	if (s === "CANCELLED") return "cancel";
+	return "unknown";
+}
+
+async function resolvePreferredCommit(localRepoPath: string, headSha: string, fallbackRef: string): Promise<string> {
+	if (await commitExists(localRepoPath, headSha)) return headSha;
+	return fallbackRef;
+}
+
+async function commitExists(cwd: string, ref: string): Promise<boolean> {
+	const res = await runCmd("git", ["cat-file", "-e", `${ref}^{commit}`], cwd, { allowExitCodes: [0, 1, 128] });
+	return res.exitCode === 0;
+}
+
+async function pathExists(target: string): Promise<boolean> {
+	try {
+		await fs.access(target);
+		return true;
+	} catch {
+		return false;
+	}
+}

@@ -1,0 +1,186 @@
+# PR Shepherd
+
+A stateful, local AI pull-request review and fix shepherd built on [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable) and Node.js SQLite.
+
+Each open pull request gets its own persistent conversation thread and isolated git worktree. Conversations, findings, pending approvals, and model selections survive crashes and restarts in `.pr-shepherd/shepherd.sqlite`.
+
+## Features
+
+- **Durable per-PR conversations**: Reviews persist across force-pushes and new commits — the agent reviews incremental diffs, avoids re-raising resolved findings, and resumes cleanly after restarts.
+- **Human-gated external actions**: Posting GitHub reviews (`post_github_review`, including inline line-level comments) and pushing commits (`push_pr_changes`, including `--force-with-lease` after rebases) park on durable approval gates until you approve, edit in `$EDITOR`, or reject with feedback. Direct `git push` via `bash` is blocked.
+- **Structured Findings & Q&A**: Track findings (`critical`, `major`, `minor`, `question`) with inline `Your reply:` / `Agent reply:` threads directly in the Findings pane. Answering one finding evaluates all open findings/questions on the PR and can resolve/dismiss any addressed item.
+- **Isolated PR worktrees**: Each tracked PR runs in its own worktree under `.pr-shepherd/worktrees/`, automatically stashing dirty edits before checkout updates and cleaning up worktrees when PRs close or merge.
+- **CI inspection & fixing**: Polls PR check rollups, fetches failing GitHub Actions job logs, and lets you hand failing CI logs directly to the PR agent.
+- **Rebase & merge lifecycle**: Rebase PRs onto `main`/`master` (or any target branch) with `--force-with-lease`, hand merge conflicts to the agent (`rebase_pr` + `push_pr_changes`), merge (`squash` / `rebase` / `merge`, `--auto`, `--delete-branch`), or close PRs directly from the TUI or REPL.
+- **Repo guidelines injection**: Automatically loads `.pr-shepherd.md`, `AGENTS.md`, `CLAUDE.md`, and `.github/AGENTS.md` from each PR's worktree into the reviewer context.
+- **Multi-provider models & cost tracking**: Loads custom proxy providers and OAuth/API credentials from `~/.pi/agent/` (`models.json`, `settings.json`, `auth.json`) as well as standard provider env vars, with per-PR and global model switching plus usage/cost tracking.
+
+## Prerequisites
+
+- **Node.js 24+** (uses native TypeScript execution and `node:sqlite`)
+- **Git** and authenticated **GitHub CLI (`gh`)** (`gh auth status`)
+- **LLM credentials** via `~/.pi/agent/` (`settings.json` / `models.json` / `auth.json`) or an environment variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`)
+
+## Quick Start
+
+```bash
+npm install
+
+# Start interactive TUI watching one or more local git repositories
+npm start -- --repo /path/to/your/repo
+
+# Watch multiple repos with a custom concurrency limit and bell notifications
+npm start -- --repo /path/to/repo-a --repo /path/to/repo-b --max-concurrency 3 --notify
+
+# Start directly in line-based command REPL instead of TUI
+npm start -- --repl
+```
+
+Once running, watched repositories are stored durably in `.pr-shepherd/shepherd.sqlite` — subsequent runs (`npm start`) automatically resume watching them.
+
+## Configuration (`config.toml`)
+
+PR Shepherd automatically loads a TOML configuration file from **`$XDG_CONFIG_HOME/pr-shepherd/config.toml`** (defaulting to `~/.config/pr-shepherd/config.toml` when `XDG_CONFIG_HOME` is unset), or from an explicit `--config <path>` / `PR_SHEPHERD_CONFIG`.
+
+Generate a starter config file at `$XDG_CONFIG_HOME/pr-shepherd/config.toml`:
+
+```bash
+npm start -- --init-config
+```
+
+Example `config.toml`:
+
+```toml
+# SQLite database and isolated PR worktrees location (supports ~/ and relative paths)
+db_path = "~/.local/share/pr-shepherd/shepherd.sqlite"
+worktrees_dir = "~/.local/share/pr-shepherd/worktrees"
+
+# Set to false for local-only reviews (disables post_github_review drafts/comments)
+post_comments = true
+
+poll_interval_ms = 60000
+approval_ttl_ms = 86400000
+include_drafts = false
+max_concurrent_reviews = 3
+notify = false
+# model = "hai-proxy/anthropic--claude-4.6-sonnet"
+
+repos = [
+  "/path/to/local/git/repo",
+]
+```
+
+You can also toggle GitHub PR commenting live at any time via `C` in the TUI or `config comments on|off` in the REPL (persisted in SQLite). Precedence is **CLI flags > Environment variables > `config.toml` > Defaults**. If you customize `db_path` without setting `worktrees_dir`, worktrees are placed in a `worktrees/` folder next to your SQLite DB.
+
+## CLI Options & Environment Variables
+
+| Flag | Environment Variable | Default | Description |
+|---|---|---|---|
+| `--config, -c <path>` | `PR_SHEPHERD_CONFIG` | `$XDG_CONFIG_HOME/pr-shepherd/config.toml` | Path to TOML config file |
+| `--init-config [path]` | — | `$XDG_CONFIG_HOME/pr-shepherd/config.toml` | Write a starter TOML config file (add `--force` to overwrite) |
+| `--repo, -r <path>` | — | — | Local git repo path to watch (repeatable) |
+| `--db <path>` | `PR_SHEPHERD_DB` | `.pr-shepherd/shepherd.sqlite` | SQLite database path |
+| `--worktrees <dir>` | `PR_SHEPHERD_WORKTREES_DIR` | `.pr-shepherd/worktrees` | Directory for isolated PR git worktrees |
+| `--no-comment` / `--comment` | `PR_SHEPHERD_POST_COMMENTS` (`0`/`1`) | `true` | Disable or enable GitHub PR review commenting (`post_github_review`) |
+| `--poll-ms <ms>` | `PR_SHEPHERD_POLL_MS` | `60000` | GitHub PR polling interval in ms |
+| `--max-concurrency <n>` | `PR_SHEPHERD_MAX_CONCURRENCY` | `3` | Max concurrent active PR reviews |
+| `--include-drafts` | `PR_SHEPHERD_INCLUDE_DRAFTS=1` | `false` | Also track and review draft PRs |
+| `--notify` | `PR_SHEPHERD_NOTIFY=1` | `false` | Ring terminal bell when new approvals arrive |
+| `--model <provider>/<id>` | `PR_SHEPHERD_PROVIDER` / `PR_SHEPHERD_MODEL` | auto-detected | Override default model |
+| `--pi-agent-dir <dir>` | `PI_CODING_AGENT_DIR` | `~/.pi/agent` | Directory containing Pi `settings.json` / `models.json` / `auth.json` |
+| `--repl` | — | `false` | Launch in text REPL mode instead of TUI |
+| — | `PR_SHEPHERD_APPROVAL_TTL_MS` | `86400000` (24h) | Timeout for parked review/push approvals |
+
+## Interactive TUI
+
+The TUI opens to a live PR table and switches into a 5-tab PR inspector (`Enter`):
+
+1. **`1:Findings`** — Structured findings list + scrollable detail box with `Your reply:` and `Agent reply:`
+2. **`2:Approval`** — Parked GitHub review (including inline comments) or git push / force-push preview (`e` edits in `$EDITOR`)
+3. **`3:Live`** — Streaming agent thinking, active tool calls, and compact conversation transcript
+4. **`4:Changes`** — Unpushed agent commits and colorized worktree `git diff`
+5. **`5:CI`** — Check statuses and failing GitHub Actions job logs (`w` sends failures to the agent)
+
+### Keybindings
+
+| Keys | Action |
+|---|---|
+| `↑` / `↓` (or `j` / `k`) | Navigate PR table, findings list, or scroll views |
+| `Enter` / `→` | Inspect selected PR (in Findings tab: reply / ask question on selected finding) |
+| `Esc` / `←` / `b` | Back to PR table (or clear search / close modal) |
+| `Tab` / `1`–`5` | Switch inspector tabs (`Findings` / `Approval` / `Live` / `Changes` / `CI`) |
+| `PgUp` / `PgDn` (`u` / `Space`, `[` / `]`) | Scroll finding detail/reply, approval draft, diff, CI logs, events, or transcript |
+| `d` | Cycle finding status (`open` → `dismissed` → `resolved`) |
+| `a` / `e` / `x` | Approve parked review/push (or approve PR on GitHub) / Edit parked approval in `$EDITOR` / Reject with feedback |
+| `U` / `G` / `c` | Rebase PR onto `main`/`master` (with confirmation prompt) / Merge PR / Close PR |
+| `K` / `X` | Abort active agent run or parked approval / Discard uncommitted worktree edits |
+| `D` / `i` | Jump directly to Changes diff / Refresh & view CI checks |
+| `s` / `f` / `r` / `o` | Steer agent / Fork isolated question / Re-run review / Open PR in browser |
+| `g` / `L` / `N` / `C` | Agents & Cost dashboard / Event log drawer / Toggle bell / Toggle GitHub PR commenting |
+| `v` / `/` | Cycle filter (`all` → `attention` → `active` → `ci-fail` → `ready` → `bots`) / Live search |
+| `+` / `-` / `p` | Add watched repo / Remove watched repo / Poll now |
+| `m` / `M` | Pick model (`m`: global default, `M`: selected PR only) |
+| `:` / `?` / `q` | Switch to REPL / Help overlay / Quit cleanly |
+
+## REPL Commands
+
+Press `:` in the TUI or start with `--repl` to run commands directly:
+
+```text
+ui / tui                                    Open interactive TUI
+repos | add-repo <path> | remove-repo <id>  Manage watched local repos
+list | show <pr> | watch <pr> | open <pr>   Inspect tracked PRs
+poll | review <pr> | abort <pr> | reset <pr> Control polling, runs, and worktrees
+answer <pr> <findingId> <reply>             Answer/ask about a finding
+steer <pr> <msg> | fork <pr> <question>     Guide agent or run side investigation
+diff <pr> | ci <pr> | fix-ci <pr>           Inspect agent changes & CI logs
+approvals | approve <id> | reject <id> [fb] Decide parked review/push approvals
+approve-pr <pr> [comment]                   Directly approve PR on GitHub
+rebase <pr> [branch] [--agent-on-conflict]  Rebase PR onto base/main/master & force-push with lease
+merge <pr> [--squash|--rebase|--merge] [--auto] [--delete-branch]
+close <pr> [comment] [--delete-branch]      Close PR on GitHub
+models [filter] | model [pr] <prov>/<id>    View or switch models
+config [comments on|off|init]               Show config, toggle PR commenting, or write config.toml
+agents | events [n] | tasks | usage | quit  Diagnostics & session summary
+```
+
+## Discovering Which Repos to Monitor
+
+Use `gh search prs` to find repositories with open PRs needing your attention:
+
+```bash
+# Repos with open PRs waiting for your review
+gh search prs --state=open --review-requested=@me --limit 100 --json repository \
+  --jq 'group_by(.repository.nameWithOwner) | map({repo: .[0].repository.nameWithOwner, count: length}) | sort_by(-.count)'
+
+# Exclude bot PRs (human PRs only)
+gh search prs --state=open --review-requested=@me --limit 100 --json repository,author \
+  --jq '[.[] | select(.author.is_bot == false)] | group_by(.repository.nameWithOwner) | map({repo: .[0].repository.nameWithOwner, count: length}) | sort_by(-.count)'
+
+# Open PRs authored by you
+gh search prs --state=open --author=@me --limit 50 --json repository,number,title \
+  --jq '.[] | "\(.repository.nameWithOwner)#\(.number)  \(.title)"'
+```
+
+## Project Structure
+
+```text
+src/
+  cli.ts        Entry point, CLI startup, and command REPL
+  tui.ts        Full-screen terminal UI (PR table, 5-tab inspector, agents & event panes)
+  shepherd.ts   Durable harness orchestration, PR lifecycle actions, approvals, usage stats
+  extension.ts  Pi Durable extension: reviewer tools, approval hooks, and poller task
+  git.ts        Git & GitHub CLI adapter (worktrees, diffs, CI logs, reviews, rebase, merge)
+  state.ts      Durable document schemas and approval/poller signal tokens
+  config.ts     CLI/env parsing and multi-provider model catalog discovery
+  pi-models.ts  Loader for ~/.pi/agent/models.json, settings.json, auth.json, and pricing fallback
+test/
+  shepherd.test.ts  End-to-end durable workflow and real-git integration tests
+```
+
+## Development
+
+```bash
+npm run typecheck
+npm test
+```

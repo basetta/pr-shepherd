@@ -1,0 +1,1006 @@
+import readline from "node:readline/promises";
+import { stdin as input, stdout as output } from "node:process";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { AssistantMessage, Models } from "@earendil-works/pi-ai";
+import type { ConversationView, LiveState, ModelRef } from "@earendil-works/pi-durable";
+import {
+	collectAvailableModels,
+	createConfiguredModels,
+	defaultUserConfigPath,
+	parseCliConfig,
+	writeStarterConfig,
+} from "./config.ts";
+import type { LoadedPiConfig } from "./pi-models.ts";
+import { extractAssistantText, PrShepherd } from "./shepherd.ts";
+import type { MergeMethod } from "./state.ts";
+import { runInteractiveTui, type EventLogEntry } from "./tui.ts";
+
+const DIM = "\x1b[2m";
+const BOLD = "\x1b[1m";
+const CYAN = "\x1b[36m";
+const GREEN = "\x1b[32m";
+const YELLOW = "\x1b[33m";
+const RED = "\x1b[31m";
+const RESET = "\x1b[0m";
+
+async function main(): Promise<void> {
+	const argv = process.argv.slice(2);
+	const forceRepl = argv.includes("--repl");
+	const initConfigIdx = argv.indexOf("--init-config");
+	const piDirIdx = argv.indexOf("--pi-agent-dir");
+	const explicitPiDir = piDirIdx >= 0 ? argv[piDirIdx + 1] : undefined;
+
+	const { models, piConfig } = createConfiguredModels({ piAgentDir: explicitPiDir });
+	const { config, detection } = parseCliConfig(argv, process.env, piConfig, models);
+
+	if (initConfigIdx >= 0) {
+		const maybePath = argv[initConfigIdx + 1];
+		const target =
+			maybePath && !maybePath.startsWith("-") ? maybePath : defaultUserConfigPath(process.env);
+		const written = writeStarterConfig(target, config, { force: argv.includes("--force") });
+		console.log(`${GREEN}Wrote PR Shepherd TOML config to ${written}${RESET}`);
+		console.log(`${DIM}Edit db_path, post_comments (true/false), repos, etc., then run 'npm start'.${RESET}`);
+		return;
+	}
+
+	const eventListeners = new Set<(msg: string) => void>();
+	const eventHistory: EventLogEntry[] = [];
+	const subscribeEvents = (listener: (msg: string) => void) => {
+		eventListeners.add(listener);
+		return () => {
+			eventListeners.delete(listener);
+		};
+	};
+
+	const emitEvent = (msg: string) => {
+		eventHistory.push({ at: Date.now(), message: msg });
+		if (eventHistory.length > 200) {
+			eventHistory.splice(0, eventHistory.length - 200);
+		}
+		for (const listener of eventListeners) {
+			listener(msg);
+		}
+	};
+
+	const shepherd = await PrShepherd.open(
+		{
+			config,
+			models,
+			onEvent: emitEvent,
+		},
+		BACKGROUND_CONTEXT,
+	);
+	let activeModel: ModelRef = shepherd.getDefaultModel();
+
+	let closing = false;
+	const shutdown = async () => {
+		if (closing) return;
+		closing = true;
+		console.log(`\n${DIM}Closing harness (in-flight work and approvals are durably saved in SQLite)...${RESET}`);
+		await shepherd.close(BACKGROUND_CONTEXT);
+		process.exit(0);
+	};
+
+	let startInTui = Boolean(!forceRepl && input.isTTY && output.isTTY);
+
+	while (true) {
+		if (startInTui) {
+			const action = await runInteractiveTui({
+				shepherd,
+				models,
+				piConfig,
+				currentModel: () => activeModel,
+				onModelChanged: (next) => {
+					activeModel = next;
+				},
+				subscribeEvents,
+				getEventHistory: () => eventHistory,
+				initialNotify: config.notify,
+			});
+			if (action === "quit") {
+				await shutdown();
+				return;
+			}
+			startInTui = false;
+		} else {
+			const action = await runRepl({
+				shepherd,
+				models,
+				piConfig,
+				dbPath: config.dbPath,
+				pollIntervalMs: config.pollIntervalMs,
+				detectionSource: detection.source,
+				configured: detection.configured,
+				thinkingLevel: config.thinkingLevel,
+				currentModel: () => activeModel,
+				onModelChanged: (next) => {
+					activeModel = next;
+				},
+				subscribeEvents,
+				getEventHistory: () => eventHistory,
+			});
+			if (action === "tui" && input.isTTY && output.isTTY) {
+				startInTui = true;
+				continue;
+			}
+			await shutdown();
+			return;
+		}
+	}
+}
+
+async function runRepl(options: {
+	readonly shepherd: PrShepherd;
+	readonly models: Models;
+	readonly piConfig: LoadedPiConfig;
+	readonly dbPath: string;
+	readonly pollIntervalMs: number;
+	readonly detectionSource: string;
+	readonly configured: boolean;
+	readonly thinkingLevel?: string;
+	readonly currentModel: () => ModelRef;
+	readonly onModelChanged: (model: ModelRef) => void;
+	readonly subscribeEvents: (listener: (msg: string) => void) => () => void;
+	readonly getEventHistory: () => readonly EventLogEntry[];
+}): Promise<"quit" | "tui"> {
+	const { shepherd, models, piConfig } = options;
+	let rl: readline.Interface | undefined;
+
+	const unsub = options.subscribeEvents((msg) => {
+		const line = `${DIM}[${new Date().toLocaleTimeString()}]${RESET} ${CYAN}${msg}${RESET}`;
+		if (rl) {
+			output.write(`\r\x1b[K${line}\n`);
+			rl.prompt(true);
+		} else {
+			console.log(line);
+		}
+	});
+
+	const model = options.currentModel();
+	console.log(`${BOLD}PR Shepherd${RESET} ${DIM}(@earendil-works/pi-durable)${RESET}`);
+	if (shepherd.config.configPath) {
+		console.log(`  Config:  ${shepherd.config.configPath}`);
+	}
+	console.log(`  DB:      ${options.dbPath}`);
+	console.log(
+		`  PR cmt:  ${shepherd.getPostComments() ? `${GREEN}enabled${RESET} ${DIM}(approval-gated)${RESET}` : `${YELLOW}disabled${RESET} ${DIM}(local-only reviews)${RESET}`}`,
+	);
+	console.log(
+		`  Model:   ${model.provider}/${model.modelId}${options.thinkingLevel ? ` (thinking:${options.thinkingLevel})` : ""} ${DIM}(from ${options.detectionSource})${RESET}`,
+	);
+	if (piConfig.loadedProviders.length > 0) {
+		console.log(`  Proxies: ${piConfig.loadedProviders.join(", ")} ${DIM}(from ${piConfig.modelsPath})${RESET}`);
+	}
+	if (piConfig.authProviders.length > 0) {
+		console.log(`  Auth:    ${piConfig.authProviders.join(", ")} ${DIM}(from ${piConfig.authPath})${RESET}`);
+	}
+	if (piConfig.appendSystem) {
+		console.log(`  Style:   ${DIM}loaded APPEND_SYSTEM.md from ${piConfig.agentDir}${RESET}`);
+	}
+	console.log(`  Poll:    every ${Math.round(options.pollIntervalMs / 1000)}s`);
+	if (!options.configured) {
+		console.log(`${YELLOW}  Warning: No provider API key or ~/.pi/agent/models.json detected.${RESET}`);
+	}
+
+	const repos = await shepherd.listRepos(BACKGROUND_CONTEXT);
+	if (repos.length === 0) {
+		console.log(`${DIM}  No repos watched yet. Run: add-repo /path/to/local/git/repo${RESET}`);
+	} else {
+		console.log(`  Repos:   ${repos.map((r) => `${r.ownerRepo} (${r.localPath})`).join(", ")}`);
+	}
+	console.log(`${DIM}Type 'help' for commands, or 'ui' for the interactive PR table.${RESET}\n`);
+
+	rl = readline.createInterface({ input, output, prompt: `${BOLD}shepherd>${RESET} ` });
+	let result: "quit" | "tui" = "quit";
+
+	const onSigint = () => {
+		result = "quit";
+		rl?.close();
+	};
+	process.once("SIGINT", onSigint);
+
+	rl.prompt();
+	try {
+		for await (const rawLine of rl) {
+			const line = rawLine.trim();
+			if (!line) {
+				rl.prompt();
+				continue;
+			}
+			const [cmd, ...rest] = tokenize(line);
+			try {
+				switch (cmd) {
+					case "help":
+					case "?":
+						printHelp();
+						break;
+					case "config": {
+						const sub = rest[0]?.toLowerCase();
+						if (!sub || sub === "show") {
+							const curModel = options.currentModel();
+							console.log(`${BOLD}Active Configuration:${RESET}`);
+							console.log(`  configPath:           ${shepherd.config.configPath ?? "(none — using CLI/env/defaults)"}`);
+							console.log(`  dbPath:               ${shepherd.config.dbPath}`);
+							console.log(`  worktreesDir:         ${shepherd.config.worktreesDir}`);
+							console.log(
+								`  postComments:         ${shepherd.getPostComments() ? `${GREEN}true${RESET} (approval-gated GitHub reviews)` : `${YELLOW}false${RESET} (local-only reviews)`}`,
+							);
+							console.log(`  pollIntervalMs:       ${shepherd.config.pollIntervalMs}`);
+							console.log(`  maxConcurrentReviews: ${shepherd.config.maxConcurrentReviews ?? 3}`);
+							console.log(`  includeDrafts:        ${shepherd.config.includeDrafts}`);
+							console.log(`  notify:               ${Boolean(shepherd.config.notify)}`);
+							console.log(`  model:                ${curModel.provider}/${curModel.modelId}`);
+							break;
+						}
+						if (sub === "comments" || sub === "comment") {
+							const val = rest[1]?.toLowerCase();
+							if (val === "on" || val === "true" || val === "1" || val === "enable") {
+								await shepherd.setPostComments(true, BACKGROUND_CONTEXT);
+								console.log(`${GREEN}GitHub PR commenting enabled (post_github_review requires approval).${RESET}`);
+							} else if (val === "off" || val === "false" || val === "0" || val === "disable") {
+								await shepherd.setPostComments(false, BACKGROUND_CONTEXT);
+								console.log(`${YELLOW}GitHub PR commenting disabled (local-only reviews).${RESET}`);
+							} else {
+								console.log("Usage: config comments on|off");
+							}
+							break;
+						}
+						if (sub === "init") {
+							const flags = rest.slice(1);
+							const force = flags.includes("--force");
+							const target = flags.find((t) => !t.startsWith("-")) ?? defaultUserConfigPath(process.env);
+							const watched = await shepherd.listRepos(BACKGROUND_CONTEXT);
+							const curModel = options.currentModel();
+							const written = writeStarterConfig(
+								target,
+								{
+									...shepherd.config,
+									postComments: shepherd.getPostComments(),
+									model: curModel,
+									initialRepos: watched.map((r) => r.localPath),
+								},
+								{ force },
+							);
+							console.log(`${GREEN}Saved TOML config to ${written}${RESET}`);
+							break;
+						}
+						console.log("Usage: config [show] | config comments on|off | config init [path] [--force]");
+						break;
+					}
+					case "ui":
+					case "tui":
+						if (!input.isTTY || !output.isTTY) {
+							console.log("Interactive TUI requires a TTY terminal.");
+							break;
+						}
+						result = "tui";
+						rl.close();
+						return result;
+					case "repos": {
+						const list = await shepherd.listRepos(BACKGROUND_CONTEXT);
+						if (list.length === 0) {
+							console.log("No watched repos. Add one with: add-repo /path/to/repo");
+						} else {
+							for (const r of list) console.log(`  ${BOLD}${r.ownerRepo}${RESET} -> ${r.localPath}`);
+						}
+						break;
+					}
+					case "add-repo": {
+						const repoPath = rest.join(" ").trim();
+						if (!repoPath) {
+							console.log("Usage: add-repo <local-git-repo-path>");
+							break;
+						}
+						const added = await shepherd.addRepo(repoPath, BACKGROUND_CONTEXT);
+						console.log(`${GREEN}Watching ${added.ownerRepo}${RESET} (${added.localPath})`);
+						const wakeResult = await shepherd.triggerPoll("repo-added", BACKGROUND_CONTEXT);
+						console.log(`${DIM}Poller wake: ${wakeResult}${RESET}`);
+						break;
+					}
+					case "remove-repo":
+					case "rm-repo": {
+						const target = rest.join(" ").trim();
+						if (!target) {
+							console.log("Usage: remove-repo <owner/repo|local-path>");
+							break;
+						}
+						const removed = await shepherd.removeRepo(target, BACKGROUND_CONTEXT);
+						console.log(`${YELLOW}Stopped watching ${removed.ownerRepo}${RESET} (${removed.localPath})`);
+						break;
+					}
+					case "events":
+					case "log": {
+						const limit = Math.max(1, Number.parseInt(rest[0] ?? "30", 10) || 30);
+						const hist = options.getEventHistory().slice(-limit);
+						if (hist.length === 0) {
+							console.log("No events recorded yet.");
+						} else {
+							for (const ev of hist) {
+								console.log(`  ${DIM}[${new Date(ev.at).toLocaleTimeString()}]${RESET} ${CYAN}${ev.message}${RESET}`);
+							}
+						}
+						break;
+					}
+					case "poll": {
+						const pollRes = await shepherd.triggerPoll("manual-cli", BACKGROUND_CONTEXT);
+						console.log(`Triggered poll (${pollRes}).`);
+						break;
+					}
+					case "agents":
+					case "working":
+					case "status": {
+						const overview = await shepherd.getAgentsOverview(BACKGROUND_CONTEXT);
+						const filterArg = (rest[0] ?? "").toLowerCase();
+						const onlyRunning = filterArg === "running" || cmd === "working";
+						const shown = onlyRunning ? overview.agents.filter((a) => a.status === "working") : overview.agents;
+						const now = Date.now();
+						const sess = overview.sessionUsage;
+						const defModel = options.currentModel();
+
+						console.log(
+							`${BOLD}Working:${RESET} ${overview.workingCount > 0 ? `${CYAN}${BOLD}${overview.workingCount}${RESET}` : "0"}  |  ${BOLD}Approvals:${RESET} ${overview.awaitingApprovalCount}  |  ${BOLD}Poller:${RESET} ${overview.polling ? `${CYAN}polling${RESET}` : "sleeping"}  |  ${BOLD}Session cost:${RESET} ${GREEN}${BOLD}${formatCostUsd(sess.totalCost)}${RESET} ${DIM}(${sess.totalTokens.toLocaleString()} tok)${RESET}`,
+						);
+						if (shown.length === 0) {
+							console.log(
+								`  ${DIM}${onlyRunning ? "No agents currently running. Run 'agents' to view all agents & costs." : "No agents tracked yet."}${RESET}`,
+							);
+						} else {
+							for (const agent of shown) {
+								const m = agent.model ?? defModel;
+								const elapsed = agent.startedAt !== undefined ? ` ${formatDurationMs(now - agent.startedAt)}` : "";
+								const stateBadge =
+									agent.status === "working"
+										? `${CYAN}${BOLD}WORKING${elapsed}${RESET}`
+										: agent.status === "approval"
+											? `${YELLOW}${agent.approvalKind === "push" ? "PUSH APPR" : "APPROVAL"}${RESET}`
+											: `${DIM}IDLE${RESET}`;
+								console.log(
+									`  - ${BOLD}${agent.prKey ?? agent.label}${RESET}  [${stateBadge}]  model:${CYAN}${m.provider}/${m.modelId}${RESET}  cost:${GREEN}${formatCostUsd(agent.usage.totalCost)}${RESET} ${DIM}(${agent.usage.totalTokens.toLocaleString()} tok)${RESET}  ${agent.activity}`,
+								);
+								if (agent.detail) {
+									console.log(`      ${DIM}↳ ${agent.detail}${RESET}`);
+								}
+							}
+						}
+						if (sess.byModel.length > 0) {
+							const breakdown = sess.byModel
+								.map((m) => `${m.model}: ${formatCostUsd(m.cost)} (${m.totalTokens.toLocaleString()} tok)`)
+								.join("  |  ");
+							console.log(`  ${DIM}By model: ${breakdown}${RESET}`);
+						}
+						break;
+					}
+					case "list":
+					case "ls":
+					case "prs": {
+						const [rows, activity] = await Promise.all([
+							shepherd.listPrs(BACKGROUND_CONTEXT),
+							shepherd.getAgentActivity(BACKGROUND_CONTEXT),
+						]);
+						const now = Date.now();
+						console.log(
+							`${DIM}Working agents: ${activity.workingCount} | Awaiting approval: ${activity.awaitingApprovalCount}${activity.polling ? " | Poller: running" : ""}${RESET}`,
+						);
+						if (rows.length === 0) {
+							console.log("No PRs tracked yet. Add a repo and run 'poll'.");
+						} else {
+							for (const row of rows) {
+								const openFindings = row.state?.findings.filter((f) => f.status === "open").length ?? 0;
+								const elapsed = row.busy && row.startedAt !== undefined ? ` ${formatDurationMs(now - row.startedAt)}` : "";
+								const isApproved = Boolean(
+									row.state?.postedReviews.some((r) => r.sha === row.ref.headSha && r.event === "APPROVE"),
+								);
+								const badge = row.busy
+									? `${CYAN}WORKING${elapsed}${row.activity ? ` · ${row.activity}` : ""}${RESET}`
+									: row.awaitingApproval
+										? `${YELLOW}${row.approvalKind === "push" ? "AWAITING PUSH APPROVAL" : "AWAITING APPROVAL"}${RESET}`
+										: isApproved
+											? `${GREEN}${BOLD}APPROVED${RESET}`
+											: `${GREEN}${(row.state?.status ?? "idle").toUpperCase()}${RESET}`;
+								const ciOverall = row.ref.ciOverall ?? row.state?.ciStatus?.overall;
+								const ciBadge =
+									ciOverall === "fail"
+										? ` ${RED}[CI:FAIL${row.ref.ciFailedCount ? `:${row.ref.ciFailedCount}` : ""}]${RESET}`
+										: ciOverall === "pending"
+											? ` ${YELLOW}[CI:PEND]${RESET}`
+											: ciOverall === "pass"
+												? ` ${GREEN}[CI:OK]${RESET}`
+												: "";
+								console.log(
+									`  ${BOLD}#${row.ref.number}${RESET} ${row.ref.ownerRepo}  [${badge}]${ciBadge}  sha:${row.ref.headSha.slice(0, 7)}  findings:${openFindings}  ${row.ref.title}`,
+								);
+								if (row.busy && row.activityDetail) {
+									console.log(`      ${DIM}↳ ${row.activityDetail}${RESET}`);
+								}
+							}
+						}
+						break;
+					}
+					case "open":
+					case "browse": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: open <pr-number|owner/repo#number>");
+							break;
+						}
+						const { ref, url } = await shepherd.openPr(id, BACKGROUND_CONTEXT);
+						console.log(`${GREEN}Opened ${ref.key}:${RESET} ${url}`);
+						break;
+					}
+					case "close":
+					case "close-pr": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: close <pr-number|owner/repo#number> [--delete-branch] [comment]");
+							break;
+						}
+						const tail = rest.slice(1);
+						const deleteBranch = tail.includes("--delete-branch");
+						const comment = tail.filter((t) => t !== "--delete-branch").join(" ").trim() || undefined;
+						const { ref, output: resOut } = await shepherd.closePr(
+							id,
+							{ ...(comment ? { comment } : {}), ...(deleteBranch ? { deleteBranch } : {}) },
+							BACKGROUND_CONTEXT,
+						);
+						console.log(
+							`${YELLOW}Closed ${ref.key} on GitHub and removed from tracking.${RESET}${resOut ? ` ${DIM}(${resOut})${RESET}` : ""}`,
+						);
+						break;
+					}
+					case "merge":
+					case "merge-pr": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: merge <pr> [--squash|--rebase|--merge] [--auto] [--delete-branch]");
+							break;
+						}
+						const flags = rest.slice(1);
+						const method: MergeMethod = flags.includes("--rebase")
+							? "rebase"
+							: flags.includes("--merge")
+								? "merge"
+								: "squash";
+						const auto = flags.includes("--auto");
+						const deleteBranch = flags.includes("--delete-branch");
+						const res = await shepherd.mergePr(id, { method, auto, deleteBranch }, BACKGROUND_CONTEXT);
+						console.log(
+							`${GREEN}${res.mergedImmediately ? "Merged" : "Enabled auto-merge on"} ${res.ref.key} (${method}).${RESET}${res.output ? ` ${DIM}(${res.output})${RESET}` : ""}`,
+						);
+						break;
+					}
+					case "rebase": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: rebase <pr> [target-branch] [--agent-on-conflict]");
+							break;
+						}
+						const tail = rest.slice(1);
+						const askAgentOnConflict = tail.includes("--agent-on-conflict");
+						const targetBranch = tail
+							.find((t) => !t.startsWith("-"))
+							?.replace(/^origin\//, "")
+							.trim();
+						const res = await shepherd.rebasePr(
+							id,
+							{ ...(targetBranch ? { targetBranch } : {}), askAgentOnConflict },
+							BACKGROUND_CONTEXT,
+						);
+						if (res.result.status === "rebased") {
+							console.log(
+								`${GREEN}Rebased ${res.ref.key} onto origin/${res.targetBase} -> ${res.result.headSha.slice(0, 8)} (pushed with lease).${RESET}`,
+							);
+						} else if (res.result.status === "up_to_date") {
+							console.log(`${DIM}${res.result.output}${RESET}`);
+						} else {
+							console.log(
+								`${YELLOW}Rebase conflict on ${res.ref.key} (onto origin/${res.targetBase}):${RESET} ${res.result.conflictFiles?.join(", ") || res.result.output}${res.handedToAgent ? " (handed to agent)" : ""}`,
+							);
+						}
+						break;
+					}
+					case "abort": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: abort <pr>");
+							break;
+						}
+						const ref = await shepherd.abortPr(id, BACKGROUND_CONTEXT);
+						console.log(`${YELLOW}Aborted active run/approval on ${ref.key}.${RESET}`);
+						break;
+					}
+					case "reset": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: reset <pr>");
+							break;
+						}
+						const ref = await shepherd.resetPrWorktree(id, BACKGROUND_CONTEXT);
+						console.log(`${YELLOW}Discarded uncommitted worktree edits on ${ref.key}.${RESET}`);
+						break;
+					}
+					case "ci":
+					case "checks": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: ci <pr-number|owner/repo#number>");
+							break;
+						}
+						const { ref, ciStatus } = await shepherd.getPrCiStatus(
+							id,
+							{ refresh: true, includeLogs: true },
+							BACKGROUND_CONTEXT,
+						);
+						const overallStr =
+							ciStatus.overall === "fail"
+								? `${RED}${BOLD}FAIL (${ciStatus.failed} failed / ${ciStatus.passed} passed / ${ciStatus.pending} pending)${RESET}`
+								: ciStatus.overall === "pending"
+									? `${YELLOW}${BOLD}PENDING (${ciStatus.pending} running / ${ciStatus.passed} passed)${RESET}`
+									: ciStatus.overall === "pass"
+										? `${GREEN}${BOLD}PASS (${ciStatus.passed}/${ciStatus.total})${RESET}`
+										: `${DIM}${ciStatus.overall}${RESET}`;
+						console.log(`\n${BOLD}${ref.key} CI:${RESET} ${overallStr}`);
+						if (ciStatus.error) console.log(`${YELLOW}${ciStatus.error}${RESET}`);
+						for (const check of ciStatus.checks) {
+							const tag =
+								check.bucket === "fail"
+									? `${RED}${BOLD}✗ FAIL${RESET}`
+									: check.bucket === "pass"
+										? `${GREEN}✓ PASS${RESET}`
+										: check.bucket === "pending"
+											? `${YELLOW}⋯ PEND${RESET}`
+											: `${DIM}· ${check.bucket.toUpperCase()}${RESET}`;
+							const wf = check.workflow ? ` ${DIM}(${check.workflow})${RESET}` : "";
+							console.log(`  ${tag}  ${BOLD}${check.name}${RESET}${wf}`);
+							if (check.bucket === "fail") {
+								if (check.description) console.log(`    ${YELLOW}${check.description}${RESET}`);
+								if (check.link) console.log(`    ${DIM}${check.link}${RESET}`);
+								if (check.failureLog) {
+									console.log(`    ${RED}${BOLD}Failure log:${RESET}`);
+									for (const l of check.failureLog.split("\n")) {
+										console.log(`      ${l}`);
+									}
+								}
+							}
+						}
+						console.log("");
+						break;
+					}
+					case "fix-ci": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: fix-ci <pr-number|owner/repo#number>");
+							break;
+						}
+						const res = await shepherd.investigateCiFailure(id, BACKGROUND_CONTEXT);
+						console.log(`${GREEN}Sent failing CI logs to agent on ${res.ref.key} (${res.mode}).${RESET}`);
+						break;
+					}
+					case "diff":
+					case "changes": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: diff <pr-number|owner/repo#number>");
+							break;
+						}
+						const { ref, changes } = await shepherd.getAgentChanges(id, BACKGROUND_CONTEXT);
+						const headerTag =
+							changes.source === "worktree"
+								? `${GREEN}${BOLD}UNPUSHED AGENT CHANGES${RESET}`
+								: changes.source === "pushed_commit"
+									? `${CYAN}${BOLD}LATEST AGENT-PUSHED COMMIT${RESET}`
+									: `${DIM}NO AGENT CHANGES${RESET}`;
+						console.log(`\n${BOLD}${ref.key}${RESET}  [${headerTag}]`);
+						console.log(`${DIM}Worktree: ${changes.worktreePath}${RESET}`);
+						if (changes.note) console.log(`${DIM}${changes.note}${RESET}`);
+						if (changes.localCommits.length > 0) {
+							console.log(`\n${YELLOW}${BOLD}Local unpushed commits:${RESET}`);
+							for (const c of changes.localCommits) {
+								console.log(`  ${YELLOW}${c.sha.slice(0, 8)}${RESET} ${c.subject}`);
+							}
+						}
+						if (changes.diffStat) {
+							console.log(`\n${BOLD}Summary:${RESET}\n${changes.diffStat}`);
+						}
+						if (changes.hasChanges && changes.diff.trim().length > 0) {
+							console.log("");
+							for (const rawLine of changes.diff.split("\n")) {
+								if (rawLine.startsWith("diff --git ") || rawLine.startsWith("new file ")) {
+									console.log(`${YELLOW}${BOLD}${rawLine}${RESET}`);
+								} else if (rawLine.startsWith("+++ ") || rawLine.startsWith("--- ")) {
+									console.log(`${BOLD}${rawLine}${RESET}`);
+								} else if (rawLine.startsWith("@@ ")) {
+									console.log(`${CYAN}${rawLine}${RESET}`);
+								} else if (rawLine.startsWith("+")) {
+									console.log(`${GREEN}${rawLine}${RESET}`);
+								} else if (rawLine.startsWith("-")) {
+									console.log(`${RED}${rawLine}${RESET}`);
+								} else {
+									console.log(rawLine);
+								}
+							}
+						}
+						console.log("");
+						break;
+					}
+					case "review": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: review <pr-number|owner/repo#number>");
+							break;
+						}
+						const ref = await shepherd.reviewPrNow(id, BACKGROUND_CONTEXT);
+						console.log(`Submitted review run for ${ref.key} @ ${ref.headSha.slice(0, 8)}.`);
+						break;
+					}
+					case "show": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: show <pr-number|owner/repo#number>");
+							break;
+						}
+						const details = await shepherd.getPrDetails(id, BACKGROUND_CONTEXT);
+						console.log(`\n${BOLD}${details.ref.key}: ${details.ref.title}${RESET}`);
+						console.log(
+							`URL: ${details.ref.url} | HEAD: ${details.ref.headSha.slice(0, 8)} | Reviewed: ${details.state?.lastReviewedSha?.slice(0, 8) ?? "none"}`,
+						);
+						console.log(`Worktree: ${details.ref.worktreePath}`);
+						if (details.model) {
+							console.log(`Model: ${details.model.provider}/${details.model.modelId}`);
+						}
+						if (details.state?.summary) {
+							console.log(`\n${BOLD}Summary:${RESET}\n${details.state.summary}`);
+						}
+						if (details.state && details.state.findings.length > 0) {
+							console.log(`\n${BOLD}Findings:${RESET}`);
+							for (const f of details.state.findings) {
+								const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
+								console.log(
+									`  - [${f.status}][${f.severity}] ${BOLD}${f.id}${RESET}: ${f.title}${loc}\n    ${DIM}${f.details}${RESET}`,
+								);
+								if (f.userResponse) {
+									console.log(`    ${GREEN}Your answer:${RESET} ${f.userResponse}`);
+								}
+							}
+						}
+						if (details.state?.pushedCommits && details.state.pushedCommits.length > 0) {
+							console.log(`\n${BOLD}Pushed Fix Commits:${RESET}`);
+							for (const c of details.state.pushedCommits) {
+								console.log(`  - ${GREEN}${c.sha.slice(0, 8)}${RESET} ${c.commitMessage}`);
+							}
+						}
+						if (details.pendingApproval) {
+							const header =
+								details.pendingApproval.kind === "push"
+									? `Pending Git Push Approval (origin/${details.pendingApproval.headRef ?? details.ref.headRef}):`
+									: `Pending GitHub Review Approval [${details.pendingApproval.event}]:`;
+							console.log(`\n${YELLOW}${BOLD}${header}${RESET}`);
+							console.log(details.pendingApproval.body);
+							console.log(`${DIM}Run 'approve ${details.ref.number}' or 'reject ${details.ref.number} <reason>'${RESET}`);
+						}
+						if (details.recentMessages.length > 0) {
+							console.log(`\n${BOLD}Recent Transcript (last 6):${RESET}`);
+							for (const m of details.recentMessages.slice(-6)) {
+								const preview = m.text.length > 300 ? `${m.text.slice(0, 300)}...` : m.text;
+								console.log(`  ${DIM}${m.role}:${RESET} ${preview}`);
+							}
+						}
+						console.log("");
+						break;
+					}
+					case "answer": {
+						const prId = rest[0];
+						const findingId = rest[1];
+						const reply = rest.slice(2).join(" ").trim();
+						if (!prId || !findingId || !reply) {
+							console.log("Usage: answer <pr-number> <finding-id> <your answer>");
+							break;
+						}
+						const res = await shepherd.answerFinding(prId, findingId, reply, BACKGROUND_CONTEXT);
+						console.log(`${GREEN}Answered ${res.findingId} on ${res.ref.key} — agent started working (${res.delivery}).${RESET}`);
+						break;
+					}
+					case "steer": {
+						const id = rest[0];
+						const msg = rest.slice(1).join(" ").trim();
+						if (!id || !msg) {
+							console.log("Usage: steer <pr-number> <instruction or follow-up>");
+							break;
+						}
+						const { ref, mode } = await shepherd.steerPr(id, msg, BACKGROUND_CONTEXT);
+						console.log(`${GREEN}Sent (${mode}) to ${ref.key}.${RESET}`);
+						break;
+					}
+					case "fork": {
+						const id = rest[0];
+						const question = rest.slice(1).join(" ").trim();
+						if (!id || !question) {
+							console.log("Usage: fork <pr-number> <side-investigation question>");
+							break;
+						}
+						console.log(`${DIM}Forking PR conversation and waiting for side-investigation answer...${RESET}`);
+						const res = await shepherd.forkPr(id, question, BACKGROUND_CONTEXT);
+						console.log(`\n${BOLD}Fork ${res.forkConversationId} (from ${res.ref.key}):${RESET}\n${res.answer}\n`);
+						break;
+					}
+					case "watch": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: watch <pr-number>");
+							break;
+						}
+						await watchConversationInteractive(shepherd, id, rl);
+						break;
+					}
+					case "approvals": {
+						const pending = await shepherd.listPendingApprovals(BACKGROUND_CONTEXT);
+						if (pending.length === 0) {
+							console.log("No pending review or git push approvals.");
+						} else {
+							for (const a of pending) {
+								const kindLabel =
+									a.kind === "push" ? (a.forceWithLease ? "FORCE PUSH (--force-with-lease)" : "PUSH") : a.event;
+								console.log(`\n${YELLOW}${BOLD}[${a.prKey}] Task ${a.taskId} — ${kindLabel}${RESET} (${a.prTitle})`);
+								console.log(a.body);
+								console.log(`${DIM}Approve: approve ${a.prNumber}   |   Reject: reject ${a.prNumber} <feedback>${RESET}`);
+							}
+							console.log("");
+						}
+						break;
+					}
+					case "approve": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: approve <pr-number|task-id>");
+							break;
+						}
+						const { approval, result: sigRes } = await shepherd.decideApproval(id, { allow: true }, BACKGROUND_CONTEXT);
+						const what = approval.kind === "push" ? "git push" : `${approval.event} review`;
+						console.log(`${GREEN}Approved ${what} for ${approval.prKey} (signal: ${sigRes}).${RESET}`);
+						break;
+					}
+					case "approve-pr": {
+						const id = rest[0];
+						const body = rest.slice(1).join(" ").trim();
+						if (!id) {
+							console.log("Usage: approve-pr <pr-number|owner/repo#number> [comment]");
+							break;
+						}
+						const { ref, output: resOut } = await shepherd.approvePr(id, body, BACKGROUND_CONTEXT);
+						console.log(`${GREEN}Approved ${ref.key} on GitHub.${RESET}${resOut ? ` ${DIM}(${resOut})${RESET}` : ""}`);
+						break;
+					}
+					case "reject": {
+						const id = rest[0];
+						const note = rest.slice(1).join(" ").trim() || undefined;
+						if (!id) {
+							console.log("Usage: reject <pr-number|task-id> [feedback for the agent]");
+							break;
+						}
+						const { approval, result: sigRes } = await shepherd.decideApproval(
+							id,
+							{ allow: false, note },
+							BACKGROUND_CONTEXT,
+						);
+						const what = approval.kind === "push" ? "git push" : "review";
+						console.log(`${RED}Rejected ${what} for ${approval.prKey} (signal: ${sigRes}).${RESET}`);
+						break;
+					}
+					case "models": {
+						const filter = rest.join(" ").trim().toLowerCase();
+						const cur = options.currentModel();
+						const available = await collectAvailableModels(models, piConfig, cur);
+						const matched = filter
+							? available.filter((m) => `${m.provider}/${m.modelId} ${m.tag}`.toLowerCase().includes(filter))
+							: available;
+						if (matched.length === 0) {
+							console.log(`No available models${filter ? ` matching "${filter}"` : ""}.`);
+						} else {
+							console.log(`  ${BOLD}Available models (${matched.length}):${RESET}`);
+							for (const m of matched) {
+								const isCur = m.provider === cur.provider && m.modelId === cur.modelId;
+								const mark = isCur ? `${GREEN}*${RESET}` : " ";
+								const reasoning = m.reasoning ? " · reasoning" : "";
+								console.log(`  ${mark} ${m.provider}/${m.modelId} ${DIM}[${m.tag}${reasoning}]${RESET}`);
+							}
+						}
+						break;
+					}
+					case "model": {
+						if (rest.length === 0) {
+							const cur = options.currentModel();
+							console.log(`  ${BOLD}Default model:${RESET} ${cur.provider}/${cur.modelId}`);
+							const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+							const overrides = rows.filter(
+								(r) => r.model && (r.model.provider !== cur.provider || r.model.modelId !== cur.modelId),
+							);
+							if (overrides.length > 0) {
+								console.log(`  ${BOLD}Per-PR overrides:${RESET}`);
+								for (const r of overrides) {
+									console.log(`    - ${r.ref.key}: ${r.model!.provider}/${r.model!.modelId}`);
+								}
+							}
+							console.log(
+								`${DIM}Usage: model <provider>/<modelId>  |  model <pr> <provider>/<modelId>  |  models [filter]${RESET}`,
+							);
+							break;
+						}
+
+						const isPerPr = rest.length >= 2 && rest[1]!.includes("/");
+						const targetPr = isPerPr ? rest[0] : undefined;
+						const spec = isPerPr ? rest[1]! : rest[0]!;
+						if (!spec.includes("/")) {
+							console.log("Usage: model <provider>/<modelId>  or  model <pr> <provider>/<modelId>");
+							break;
+						}
+						const slash = spec.indexOf("/");
+						const nextModel = { provider: spec.slice(0, slash), modelId: spec.slice(slash + 1) };
+						if (!models.getModel(nextModel.provider, nextModel.modelId)) {
+							console.log(
+								`${YELLOW}Warning: ${nextModel.provider}/${nextModel.modelId} was not found in the loaded model catalog. Run 'models' to list available models.${RESET}`,
+							);
+							break;
+						}
+						if (targetPr) {
+							const ref = await shepherd.setPrModel(targetPr, nextModel, BACKGROUND_CONTEXT);
+							console.log(`${GREEN}Updated model for ${ref.key} to ${nextModel.provider}/${nextModel.modelId}.${RESET}`);
+						} else {
+							await shepherd.setModel(nextModel, BACKGROUND_CONTEXT);
+							options.onModelChanged(nextModel);
+							console.log(
+								`${GREEN}Updated default model to ${nextModel.provider}/${nextModel.modelId} (saved & applied to all PRs).${RESET}`,
+							);
+						}
+						break;
+					}
+					case "tasks": {
+						const inspection = await shepherd.harness.inspect(BACKGROUND_CONTEXT);
+						if (inspection.tasks.length === 0) {
+							console.log("No live tasks.");
+						} else {
+							for (const t of inspection.tasks) {
+								const r = t.record;
+								const extra =
+									r.state.status === "sleeping"
+										? `signals=[${(r.state.signals ?? []).map((s) => `${s.signal}:${s.key}`).join(",")}]` +
+											(r.state.until ? ` until=${new Date(r.state.until).toLocaleTimeString()}` : "")
+										: r.state.status;
+								console.log(`  task=${r.id} kind=${r.kind} conv=${r.conversationId} bg=${r.background} ${extra}`);
+							}
+						}
+						break;
+					}
+					case "usage": {
+						const usage = await shepherd.usage(BACKGROUND_CONTEXT);
+						console.log(JSON.stringify(usage, null, 2));
+						break;
+					}
+					case "quit":
+					case "exit":
+						result = "quit";
+						rl.close();
+						return result;
+					default:
+						console.log(`Unknown command "${cmd}". Type 'help' to list commands.`);
+				}
+			} catch (error) {
+				console.log(`${RED}Error: ${error instanceof Error ? error.message : String(error)}${RESET}`);
+			}
+			rl.prompt();
+		}
+	} finally {
+		process.off("SIGINT", onSigint);
+		unsub();
+		rl.close();
+	}
+
+	return result;
+}
+
+async function watchConversationInteractive(
+	shepherd: PrShepherd,
+	identifier: string,
+	rl: readline.Interface,
+): Promise<void> {
+	const { ref, watch } = await shepherd.watchPr(identifier, BACKGROUND_CONTEXT);
+	console.log(`${BOLD}Watching ${ref.key}${RESET} ${DIM}(press Enter to stop watching)${RESET}`);
+
+	let lastSummary = "";
+	const renderView = (view: ConversationView) => {
+		const live = view.docs["pi.live"] as LiveState | undefined;
+		const parts: string[] = [];
+		if (live?.run) {
+			parts.push(`run(turns=${live.run.turns})`);
+		} else {
+			parts.push("idle");
+		}
+		if (live?.tools && live.tools.length > 0) {
+			parts.push(`tools=[${live.tools.map((t) => `${t.name}:${t.status}`).join(", ")}]`);
+		}
+		const partial = live?.generation?.message as AssistantMessage | undefined;
+		const partialText = partial ? extractAssistantText(partial) : "";
+		if (partialText) {
+			parts.push(`streaming=${JSON.stringify(partialText.slice(-120))}`);
+		}
+		if (live?.runFailure) {
+			parts.push(`failure=${live.runFailure.reason}${live.runFailure.detail ? `(${live.runFailure.detail})` : ""}`);
+		}
+		const line = parts.join(" | ");
+		if (line !== lastSummary) {
+			lastSummary = line;
+			console.log(`  ${DIM}[watch]${RESET} ${line}`);
+		}
+	};
+
+	renderView(watch.value);
+	watch.start(async (call) => {
+		if (call.kind === "value") renderView(call.value);
+	});
+
+	await rl.question("");
+	await watch.stop();
+	console.log(`${DIM}Stopped watching ${ref.key}.${RESET}`);
+}
+
+function formatCostUsd(cost: number): string {
+	if (!Number.isFinite(cost) || cost <= 0) return "$0.0000";
+	return cost < 1 ? `$${cost.toFixed(4)}` : `$${cost.toFixed(2)}`;
+}
+
+function formatDurationMs(elapsedMs: number): string {
+	const sec = Math.max(0, Math.floor(elapsedMs / 1000));
+	if (sec < 60) return `${sec}s`;
+	const min = Math.floor(sec / 60);
+	const remSec = sec % 60;
+	if (min < 60) return `${min}m${String(remSec).padStart(2, "0")}s`;
+	const hr = Math.floor(min / 60);
+	const remMin = min % 60;
+	return `${hr}h${String(remMin).padStart(2, "0")}m`;
+}
+
+function tokenize(line: string): string[] {
+	return line.split(/\s+/).filter(Boolean);
+}
+
+function printHelp(): void {
+	console.log(`
+${BOLD}Commands:${RESET}
+  ui / tui                       Open the interactive PR table & findings inspector
+  agents / status                Show how many agents are working right now and what they're doing
+  repos                          List watched local git repositories
+  add-repo <path>                Watch a local git repository and poll its open PRs
+  remove-repo <repo|path>        Stop watching a repository
+  poll                           Wake the sleeping poller task immediately
+  events [count]                 Show recent shepherd event log entries
+  list                           Show all tracked PRs, working status, findings, and pending approvals
+  open <pr>                      Open a pull request on GitHub in your default browser
+  rebase <pr> [branch] [--agent-on-conflict] Rebase PR onto base/main/master & force-push with lease
+  merge <pr> [--squash|--rebase|--merge] [--auto] [--delete-branch] Merge PR on GitHub
+  close <pr> [comment]           Close a pull request on GitHub (add --delete-branch to delete branch)
+  abort <pr>                     Abort an active agent run or parked approval on a PR
+  reset <pr>                     Discard uncommitted local edits in a PR worktree
+  diff / changes <pr>            Show code changes / git diff made by the agent in the PR worktree
+  ci / checks <pr>               Show CI status and failing job log excerpts for a PR
+  fix-ci <pr>                    Send failing CI logs to the PR agent to diagnose and fix
+  review <pr>                    Manually submit a review run for a PR
+  show <pr>                      Show findings, summary, pending approval, pushed commits, and transcript
+  answer <pr> <id> <reply>       Answer a finding/question so the agent starts working on it immediately
+  watch <pr>                     Attach live view stream to a PR conversation
+  steer <pr> <message>           Steer a running agent or ask a follow-up question
+  fork <pr> <question>           Fork a PR thread for an isolated deep-dive question
+  approvals                      List all parked GitHub review or git push approvals
+  approve <pr|taskId>            Signal approval to publish the parked review or push commits
+  approve-pr <pr> [comment]      Directly approve a PR on GitHub (even when no draft is parked)
+  reject <pr|taskId> [feedback]  Reject the parked review/push and send feedback to the agent
+  models [filter]                List available models (proxy, OAuth, and env-keyed providers)
+  model [pr] <provider>/<id>     Show or switch model globally (persisted) or for a single PR
+  config [comments on|off|init]  Show config, toggle GitHub PR commenting, or write starter config.toml
+  tasks                          Inspect live durable tasks (poller, runs, parked approvals)
+  usage                          Show session token & cost totals
+  quit                           Gracefully close harness (state persists in SQLite)
+`);
+}
+
+main().catch((err) => {
+	console.error(err);
+	process.exit(1);
+});

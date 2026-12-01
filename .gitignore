@@ -1,0 +1,6 @@
+node_modules/
+.pr-shepherd/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
