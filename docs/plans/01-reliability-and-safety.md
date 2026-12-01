@@ -48,10 +48,10 @@ Goal: Eliminate data-loss hazards, hung subprocesses, approval-gate bypasses, an
 - `test/shepherd.test.ts`
 
 ### Acceptance Criteria
-- [ ] `runCmd` enforces timeouts and honors `AbortSignal`, formatting clear timeout errors.
-- [ ] All `git` and `gh` calls in `createCliGitHubAdapter` have explicit timeouts.
-- [ ] Unit test verifies timeout and abort handling on `runCmd` (exported for testability).
-- [ ] `npm run typecheck && npm test` passes.
+- [x] `runCmd` enforces timeouts and honors `AbortSignal`, formatting clear timeout errors.
+- [x] All `git` and `gh` calls in `createCliGitHubAdapter` have explicit timeouts.
+- [x] Unit test verifies timeout and abort handling on `runCmd` (exported for testability).
+- [x] `npm run typecheck && npm test` passes.
 
 ---
 

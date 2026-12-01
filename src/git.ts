@@ -84,6 +84,9 @@ export interface WorktreeChangesResult {
 }
 
 export const DEFAULT_MAX_OPEN_PRS = 200;
+export const DEFAULT_GH_TIMEOUT_MS = 30_000;
+export const DEFAULT_GIT_LOCAL_TIMEOUT_MS = 30_000;
+export const DEFAULT_GIT_NETWORK_TIMEOUT_MS = 120_000;
 
 export type GitHubPrState = "OPEN" | "CLOSED" | "MERGED" | "UNKNOWN";
 
@@ -105,6 +108,7 @@ export interface GitHubAdapter {
 		readonly headSha: string;
 		readonly baseRef: string;
 		readonly worktreesDir: string;
+		readonly signal?: AbortSignal;
 	}): Promise<string>;
 	getPrDiff(options: {
 		readonly worktreePath: string;
@@ -165,21 +169,57 @@ export interface GitHubAdapter {
 	}): Promise<void>;
 }
 
-async function runCmd(
+function defaultTimeoutForCommand(file: string, args: readonly string[]): number {
+	if (file === "gh") return DEFAULT_GH_TIMEOUT_MS;
+	if (file === "git") {
+		const sub = args.find((a) => !a.startsWith("-"));
+		if (sub && ["fetch", "push", "pull", "clone", "rebase", "worktree"].includes(sub)) {
+			return DEFAULT_GIT_NETWORK_TIMEOUT_MS;
+		}
+		return DEFAULT_GIT_LOCAL_TIMEOUT_MS;
+	}
+	return DEFAULT_GIT_LOCAL_TIMEOUT_MS;
+}
+
+export async function runCmd(
 	file: string,
 	args: readonly string[],
 	cwd: string,
-	options?: { readonly maxBuffer?: number; readonly allowExitCodes?: readonly number[] },
+	options?: {
+		readonly maxBuffer?: number;
+		readonly allowExitCodes?: readonly number[];
+		readonly timeoutMs?: number;
+		readonly signal?: AbortSignal;
+	},
 ): Promise<{ readonly stdout: string; readonly stderr: string; readonly exitCode: number }> {
+	const timeoutMs = options?.timeoutMs ?? defaultTimeoutForCommand(file, args);
+	if (options?.signal?.aborted) {
+		throw new Error(`${file} ${args.join(" ")} aborted`);
+	}
 	try {
 		const { stdout, stderr } = await execFileAsync(file, [...args], {
 			cwd,
 			maxBuffer: options?.maxBuffer ?? 16 * 1024 * 1024,
 			encoding: "utf8",
+			timeout: timeoutMs,
+			...(options?.signal ? { signal: options.signal } : {}),
 		});
 		return { stdout, stderr, exitCode: 0 };
 	} catch (error) {
-		const err = error as NodeJS.ErrnoException & { code?: number | string; stdout?: string; stderr?: string };
+		const err = error as NodeJS.ErrnoException & {
+			code?: number | string;
+			killed?: boolean;
+			signal?: string | null;
+			stdout?: string;
+			stderr?: string;
+		};
+		if (options?.signal?.aborted || err.name === "AbortError" || err.code === "ABORT_ERR") {
+			throw new Error(`${file} ${args.join(" ")} aborted`);
+		}
+		if (err.code === "ETIMEDOUT" || (err.killed && err.signal === "SIGTERM")) {
+			const secs = Math.max(1, Math.round(timeoutMs / 1000));
+			throw new Error(`${file} ${args.join(" ")} timed out after ${secs}s`);
+		}
 		const exitCode = typeof err.code === "number" ? err.code : 1;
 		if (options?.allowExitCodes?.includes(exitCode)) {
 			return { stdout: err.stdout ?? "", stderr: err.stderr ?? "", exitCode };
@@ -218,6 +258,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					"number,title,author,url,baseRefName,headRefName,headRefOid,isDraft,updatedAt,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision",
 				],
 				localRepoPath,
+				{ signal: options?.signal },
 			);
 			const raw = JSON.parse(stdout) as Array<{
 				number: number;
@@ -259,9 +300,11 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 		async getPrState(
 			localRepoPath: string,
 			prNumber: number,
-			_options?: { readonly signal?: AbortSignal },
+			options?: { readonly signal?: AbortSignal },
 		): Promise<GitHubPrState> {
-			const { stdout } = await runCmd("gh", ["pr", "view", String(prNumber), "--json", "state"], localRepoPath);
+			const { stdout } = await runCmd("gh", ["pr", "view", String(prNumber), "--json", "state"], localRepoPath, {
+				signal: options?.signal,
+			});
 			const parsed = JSON.parse(stdout) as { state?: string };
 			const state = parsed.state?.toUpperCase();
 			if (state === "OPEN" || state === "CLOSED" || state === "MERGED") {
@@ -270,7 +313,15 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 			return "UNKNOWN";
 		},
 
-		async ensureWorktree({ localRepoPath, ownerRepo, prNumber, headSha, baseRef, worktreesDir }): Promise<string> {
+		async ensureWorktree({
+			localRepoPath,
+			ownerRepo,
+			prNumber,
+			headSha,
+			baseRef,
+			worktreesDir,
+			signal,
+		}): Promise<string> {
 			await fs.mkdir(worktreesDir, { recursive: true });
 			const safeRepo = ownerRepo.replace(/[^a-zA-Z0-9._-]/g, "_");
 			const worktreePath = path.join(worktreesDir, `${safeRepo}-pr-${prNumber}`);
@@ -278,9 +329,12 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 			// Fetch the PR head and base branch without touching the user's checked-out branch.
 			// Use `+` / `--force` so force-pushed or rebased PR branches update cleanly.
 			const prRef = `refs/remotes/pr-shepherd/pr-${prNumber}`;
-			await runCmd("git", ["fetch", "--no-tags", "--force", "origin", `+pull/${prNumber}/head:${prRef}`], localRepoPath);
+			await runCmd("git", ["fetch", "--no-tags", "--force", "origin", `+pull/${prNumber}/head:${prRef}`], localRepoPath, {
+				signal,
+			});
 			await runCmd("git", ["fetch", "--no-tags", "origin", baseRef], localRepoPath, {
 				allowExitCodes: [0, 128],
+				signal,
 			});
 
 			const targetCommit = await resolvePreferredCommit(localRepoPath, headSha, prRef);
@@ -729,11 +783,53 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 	};
 }
 
-async function runCmdWithStdin(file: string, args: readonly string[], cwd: string, stdinText: string): Promise<string> {
+async function runCmdWithStdin(
+	file: string,
+	args: readonly string[],
+	cwd: string,
+	stdinText: string,
+	options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
+): Promise<string> {
+	const timeoutMs = options?.timeoutMs ?? defaultTimeoutForCommand(file, args);
+	if (options?.signal?.aborted) {
+		throw new Error(`${file} ${args.join(" ")} aborted`);
+	}
 	return await new Promise<string>((resolve, reject) => {
 		const child = spawn(file, [...args], { cwd, stdio: ["pipe", "pipe", "pipe"] });
 		let stdout = "";
 		let stderr = "";
+		let settled = false;
+		let timedOut = false;
+		let aborted = false;
+
+		const cleanup = () => {
+			clearTimeout(timer);
+			if (options?.signal) {
+				options.signal.removeEventListener("abort", onAbort);
+			}
+		};
+		const finish = (err?: Error) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			if (err) reject(err);
+			else resolve(stdout);
+		};
+		const onAbort = () => {
+			aborted = true;
+			child.kill("SIGTERM");
+			finish(new Error(`${file} ${args.join(" ")} aborted`));
+		};
+		if (options?.signal) {
+			options.signal.addEventListener("abort", onAbort, { once: true });
+		}
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill("SIGTERM");
+			const secs = Math.max(1, Math.round(timeoutMs / 1000));
+			finish(new Error(`${file} ${args.join(" ")} timed out after ${secs}s`));
+		}, timeoutMs);
+
 		child.stdout.setEncoding("utf8");
 		child.stderr.setEncoding("utf8");
 		child.stdout.on("data", (d) => {
@@ -742,13 +838,14 @@ async function runCmdWithStdin(file: string, args: readonly string[], cwd: strin
 		child.stderr.on("data", (d) => {
 			stderr += d;
 		});
-		child.on("error", reject);
+		child.on("error", (err) => finish(err));
 		child.on("close", (code) => {
+			if (timedOut || aborted) return;
 			if (code === 0) {
-				resolve(stdout);
+				finish();
 			} else {
 				const details = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n");
-				reject(new Error(`${file} ${args.join(" ")} failed (exit ${code ?? 1}): ${details}`));
+				finish(new Error(`${file} ${args.join(" ")} failed (exit ${code ?? 1}): ${details}`));
 			}
 		});
 		child.stdin.end(stdinText);

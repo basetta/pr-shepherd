@@ -923,6 +923,7 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 								headSha: pr.headRefOid,
 								baseRef: pr.baseRefName,
 								worktreesDir: options.worktreesDir,
+								signal: runtime.signal,
 							});
 						} catch (error) {
 							lastError = `${prKey}: ${error instanceof Error ? error.message : String(error)}`;

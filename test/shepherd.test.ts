@@ -26,6 +26,7 @@ import {
 	extractFailureLogSnippet,
 	loadRepoGuidelines,
 	parseActionsRunAndJob,
+	runCmd,
 	summarizeStatusCheckRollup,
 	type GitHubAdapter,
 	type GitHubPrSummary,
@@ -2985,4 +2986,41 @@ test("PR Shepherd poller: pagination limit protects open PRs from false eviction
 	} finally {
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
+});
+
+test("runCmd enforces subprocess timeouts and honors AbortSignal", async () => {
+	// 1) Normal fast command succeeds
+	const ok = await runCmd(process.execPath, ["-e", "console.log('hello')"], process.cwd(), { timeoutMs: 5_000 });
+	assert.equal(ok.exitCode, 0);
+	assert.equal(ok.stdout.trim(), "hello");
+
+	// 2) Timeout kills stalled subprocess and reports clear timeout message (even with allowExitCodes)
+	await assert.rejects(
+		() =>
+			runCmd(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], process.cwd(), {
+				timeoutMs: 120,
+				allowExitCodes: [0, 1],
+			}),
+		/timed out after \d+s/,
+	);
+
+	// 3) Pre-aborted signal immediately aborts without spawning
+	const preAborted = new AbortController();
+	preAborted.abort();
+	await assert.rejects(
+		() => runCmd(process.execPath, ["-e", "console.log('never')"], process.cwd(), { signal: preAborted.signal }),
+		/aborted/,
+	);
+
+	// 4) In-flight abort terminates running subprocess
+	const inflight = new AbortController();
+	setTimeout(() => inflight.abort(), 80);
+	await assert.rejects(
+		() =>
+			runCmd(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], process.cwd(), {
+				timeoutMs: 10_000,
+				signal: inflight.signal,
+			}),
+		/aborted/,
+	);
 });
