@@ -26,7 +26,7 @@ interface PiModelsFile {
 	providers?: Record<string, PiProviderConfig>;
 }
 
-interface PiProviderConfig {
+export interface PiProviderConfig {
 	baseUrl?: string;
 	apiKey?: string;
 	api?: string;
@@ -35,7 +35,7 @@ interface PiProviderConfig {
 	models?: PiModelConfig[];
 }
 
-interface PiModelConfig {
+export interface PiModelConfig {
 	id: string;
 	name?: string;
 	api?: string;
@@ -68,6 +68,7 @@ export interface LoadedPiConfig {
 	readonly modelsPath?: string;
 	readonly authPath?: string;
 	readonly loadedProviders: readonly string[];
+	readonly configProviders?: readonly string[];
 	readonly authProviders: readonly string[];
 	readonly defaultModel?: ModelRef;
 	readonly defaultThinkingLevel?: ModelThinkingLevel;
@@ -83,7 +84,7 @@ const API_FACTORIES: Partial<Record<Api, () => ProviderStreams>> = {
 	"mistral-conversations": mistralConversationsApi,
 };
 
-const VALID_THINKING_LEVELS = new Set<string>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+export const VALID_THINKING_LEVELS = new Set<string>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 export function resolvePiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
 	return env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
@@ -176,6 +177,116 @@ export function createPiCredentialStore(agentDir: string): CredentialStore | und
 	return fs.existsSync(authPath) ? new PiAuthJsonCredentialStore(authPath) : undefined;
 }
 
+export function registerCustomProviders(
+	models: MutableModels,
+	providers: Record<string, PiProviderConfig>,
+	sourceLabel: string,
+): string[] {
+	const registered: string[] = [];
+
+	for (const [providerId, cfg] of Object.entries(providers)) {
+		if (!cfg || !Array.isArray(cfg.models) || cfg.models.length === 0) continue;
+
+		const apiMap: Partial<Record<Api, ProviderStreams>> = {};
+		const builtModels: Model<Api>[] = [];
+
+		for (const m of cfg.models) {
+			if (!m || !m.id) continue;
+			const apiName = (m.api ?? cfg.api ?? "openai-completions") as Api;
+			const factory = API_FACTORIES[apiName];
+			if (!factory) continue;
+			if (!apiMap[apiName]) {
+				apiMap[apiName] = factory();
+			}
+
+			const mergedCompat: Record<string, unknown> = {
+				...(cfg.compat ?? {}),
+				...(m.compat ?? {}),
+				...(m.maxTokensField ? { maxTokensField: m.maxTokensField } : {}),
+			};
+
+			const mergedHeaders =
+				cfg.headers || m.headers ? { ...(cfg.headers ?? {}), ...(m.headers ?? {}) } : undefined;
+
+			const explicitCost = m.cost;
+			const hasExplicitCost =
+				explicitCost !== undefined &&
+				((explicitCost.input ?? 0) > 0 ||
+					(explicitCost.output ?? 0) > 0 ||
+					(explicitCost.cacheRead ?? 0) > 0 ||
+					(explicitCost.cacheWrite ?? 0) > 0);
+			const resolvedCost = hasExplicitCost
+				? {
+						input: explicitCost?.input ?? 0,
+						output: explicitCost?.output ?? 0,
+						cacheRead: explicitCost?.cacheRead ?? 0,
+						cacheWrite: explicitCost?.cacheWrite ?? 0,
+					}
+				: inferModelPricing(m.id, models);
+
+			const modelEntry: Model<Api> = {
+				id: m.id,
+				name: m.name ?? m.id,
+				api: apiName,
+				provider: providerId,
+				baseUrl: m.baseUrl ?? cfg.baseUrl ?? "",
+				reasoning: Boolean(m.reasoning),
+				input: m.input ?? ["text"],
+				contextWindow: m.contextWindow ?? 200_000,
+				maxTokens: m.maxTokens ?? 16_384,
+				cost: resolvedCost,
+				...(m.thinkingLevelMap ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
+				...(mergedHeaders ? { headers: mergedHeaders } : {}),
+				...(Object.keys(mergedCompat).length > 0 ? { compat: mergedCompat as Model<Api>["compat"] } : {}),
+			};
+
+			builtModels.push(modelEntry);
+		}
+
+		if (builtModels.length === 0 || Object.keys(apiMap).length === 0) continue;
+
+		const provider = createProvider({
+			id: providerId,
+			name: providerId,
+			baseUrl: cfg.baseUrl,
+			headers: cfg.headers,
+			auth: {
+				apiKey: {
+					name: `${providerId} API key`,
+					login: async (interaction) => {
+						interaction.signal.throwIfAborted();
+						const key = await interaction.prompt({ type: "secret", message: `Enter ${providerId} API key` });
+						return { type: "api_key", key };
+					},
+					resolve: async ({ ctx, credential, signal }) => {
+						signal.throwIfAborted();
+						if (credential?.key) {
+							return { auth: { apiKey: credential.key }, source: "stored credential" };
+						}
+						const configured = cfg.apiKey?.trim();
+						if (configured) {
+							const fromEnv = await ctx.env(configured);
+							signal.throwIfAborted();
+							if (fromEnv) {
+								return { auth: { apiKey: fromEnv }, source: `env:${configured}` };
+							}
+							return { auth: { apiKey: configured }, source: sourceLabel };
+						}
+						return { auth: { apiKey: "dummy" }, source: `${sourceLabel} (keyless)` };
+					},
+				},
+			},
+			models: builtModels,
+			api: apiMap,
+		});
+
+		models.setProvider(provider);
+		registered.push(providerId);
+	}
+
+	return registered;
+}
+
 export function loadPiCustomProviders(
 	models: MutableModels,
 	options?: {
@@ -195,104 +306,7 @@ export function loadPiCustomProviders(
 
 	if (fs.existsSync(modelsPath)) {
 		const raw = JSON.parse(fs.readFileSync(modelsPath, "utf8")) as PiModelsFile;
-		for (const [providerId, cfg] of Object.entries(raw.providers ?? {})) {
-			if (!cfg || !Array.isArray(cfg.models) || cfg.models.length === 0) continue;
-
-			const apiMap: Partial<Record<Api, ProviderStreams>> = {};
-			const builtModels: Model<Api>[] = [];
-
-			for (const m of cfg.models) {
-				const apiName = (m.api ?? cfg.api ?? "openai-completions") as Api;
-				const factory = API_FACTORIES[apiName];
-				if (!factory) continue;
-				if (!apiMap[apiName]) {
-					apiMap[apiName] = factory();
-				}
-
-				const mergedCompat: Record<string, unknown> = {
-					...(cfg.compat ?? {}),
-					...(m.compat ?? {}),
-					...(m.maxTokensField ? { maxTokensField: m.maxTokensField } : {}),
-				};
-
-				const mergedHeaders =
-					cfg.headers || m.headers ? { ...(cfg.headers ?? {}), ...(m.headers ?? {}) } : undefined;
-
-				const explicitCost = m.cost;
-				const hasExplicitCost =
-					explicitCost !== undefined &&
-					((explicitCost.input ?? 0) > 0 ||
-						(explicitCost.output ?? 0) > 0 ||
-						(explicitCost.cacheRead ?? 0) > 0 ||
-						(explicitCost.cacheWrite ?? 0) > 0);
-				const resolvedCost = hasExplicitCost
-					? {
-							input: explicitCost?.input ?? 0,
-							output: explicitCost?.output ?? 0,
-							cacheRead: explicitCost?.cacheRead ?? 0,
-							cacheWrite: explicitCost?.cacheWrite ?? 0,
-						}
-					: inferModelPricing(m.id, models);
-
-				const modelEntry: Model<Api> = {
-					id: m.id,
-					name: m.name ?? m.id,
-					api: apiName,
-					provider: providerId,
-					baseUrl: m.baseUrl ?? cfg.baseUrl ?? "",
-					reasoning: Boolean(m.reasoning),
-					input: m.input ?? ["text"],
-					contextWindow: m.contextWindow ?? 200_000,
-					maxTokens: m.maxTokens ?? 16_384,
-					cost: resolvedCost,
-					...(m.thinkingLevelMap ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
-					...(mergedHeaders ? { headers: mergedHeaders } : {}),
-					...(Object.keys(mergedCompat).length > 0 ? { compat: mergedCompat as Model<Api>["compat"] } : {}),
-				};
-
-				builtModels.push(modelEntry);
-			}
-
-			if (builtModels.length === 0 || Object.keys(apiMap).length === 0) continue;
-
-			const provider = createProvider({
-				id: providerId,
-				name: providerId,
-				baseUrl: cfg.baseUrl,
-				headers: cfg.headers,
-				auth: {
-					apiKey: {
-						name: `${providerId} API key`,
-						login: async (interaction) => {
-							interaction.signal.throwIfAborted();
-							const key = await interaction.prompt({ type: "secret", message: `Enter ${providerId} API key` });
-							return { type: "api_key", key };
-						},
-						resolve: async ({ ctx, credential, signal }) => {
-							signal.throwIfAborted();
-							if (credential?.key) {
-								return { auth: { apiKey: credential.key }, source: "stored credential" };
-							}
-							const configured = cfg.apiKey?.trim();
-							if (configured) {
-								const fromEnv = await ctx.env(configured);
-								signal.throwIfAborted();
-								if (fromEnv) {
-									return { auth: { apiKey: fromEnv }, source: `env:${configured}` };
-								}
-								return { auth: { apiKey: configured }, source: modelsPath };
-							}
-							return { auth: { apiKey: "dummy" }, source: `${modelsPath} (keyless)` };
-						},
-					},
-				},
-				models: builtModels,
-				api: apiMap,
-			});
-
-			models.setProvider(provider);
-			loadedProviders.push(providerId);
-		}
+		loadedProviders.push(...registerCustomProviders(models, raw.providers ?? {}, modelsPath));
 	}
 
 	let authProviders: string[] = [];

@@ -5,7 +5,16 @@ import { parse as parseToml } from "smol-toml";
 import type { ModelThinkingLevel, Models, MutableModels } from "@earendil-works/pi-ai";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import type { ModelRef } from "@earendil-works/pi-durable";
-import { createPiCredentialStore, loadPiCustomProviders, resolvePiAgentDir, type LoadedPiConfig } from "./pi-models.ts";
+import {
+	createPiCredentialStore,
+	loadPiCustomProviders,
+	registerCustomProviders,
+	resolvePiAgentDir,
+	VALID_THINKING_LEVELS,
+	type LoadedPiConfig,
+	type PiModelConfig,
+	type PiProviderConfig,
+} from "./pi-models.ts";
 
 export interface SelectableModel {
 	readonly provider: string;
@@ -25,6 +34,9 @@ export interface ShepherdConfigFile {
 	readonly maxConcurrentReviews?: number;
 	readonly notify?: boolean;
 	readonly model?: string;
+	readonly thinkingLevel?: ModelThinkingLevel;
+	readonly enabledModels?: readonly string[];
+	readonly providers?: Record<string, PiProviderConfig>;
 	readonly piAgentDir?: string;
 	readonly repos?: readonly string[];
 }
@@ -43,6 +55,8 @@ export interface ShepherdConfig {
 	readonly model: ModelRef;
 	readonly explicitModel?: boolean;
 	readonly thinkingLevel?: ModelThinkingLevel;
+	readonly enabledModels?: readonly string[];
+	readonly customProviders?: readonly string[];
 	readonly appendSystem?: string;
 	readonly initialRepos: readonly string[];
 	readonly piAgentDir?: string;
@@ -69,14 +83,34 @@ const DEFAULT_PROVIDER_MODELS: readonly {
 export function createConfiguredModels(options?: {
 	readonly piAgentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
+	readonly extraProviders?: Record<string, PiProviderConfig>;
+	readonly extraProvidersSource?: string;
+	readonly extraEnabledModels?: readonly string[];
 }): { readonly models: MutableModels; readonly piConfig: LoadedPiConfig } {
 	const agentDir = options?.piAgentDir ?? resolvePiAgentDir(options?.env);
 	const credentials = createPiCredentialStore(agentDir);
 	const models = builtinModels(credentials ? { credentials } : undefined);
-	const piConfig = loadPiCustomProviders(models, {
+	const basePiConfig = loadPiCustomProviders(models, {
 		agentDir,
 		env: options?.env,
 	});
+
+	const configProviders =
+		options?.extraProviders && Object.keys(options.extraProviders).length > 0
+			? registerCustomProviders(models, options.extraProviders, options.extraProvidersSource ?? "config.toml")
+			: [];
+
+	const mergedLoadedProviders = [...new Set([...basePiConfig.loadedProviders, ...configProviders])];
+	const mergedEnabledModels = [
+		...new Set([...(options?.extraEnabledModels ?? []), ...basePiConfig.enabledModels]),
+	];
+
+	const piConfig: LoadedPiConfig = {
+		...basePiConfig,
+		loadedProviders: mergedLoadedProviders,
+		...(configProviders.length > 0 ? { configProviders } : {}),
+		enabledModels: mergedEnabledModels,
+	};
 	return { models, piConfig };
 }
 
@@ -161,6 +195,134 @@ export function defaultUserConfigPath(env: NodeJS.ProcessEnv = process.env): str
 	return path.join(base, "pr-shepherd", "config.toml");
 }
 
+function normalizeProviderModel(entry: unknown): PiModelConfig | undefined {
+	if (typeof entry === "string" && entry.trim()) {
+		return { id: entry.trim() };
+	}
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
+	const obj = entry as Record<string, unknown>;
+	const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : undefined;
+	if (!id) return undefined;
+
+	const rawCost =
+		obj.cost && typeof obj.cost === "object" && !Array.isArray(obj.cost)
+			? (obj.cost as Record<string, unknown>)
+			: undefined;
+	const costNum = (a: unknown, b?: unknown): number | undefined => {
+		for (const v of [a, b]) {
+			if (typeof v === "number" && Number.isFinite(v) && v >= 0) return v;
+		}
+		return undefined;
+	};
+	const cost = rawCost
+		? {
+				input: costNum(rawCost.input),
+				output: costNum(rawCost.output),
+				cacheRead: costNum(rawCost.cache_read, rawCost.cacheRead),
+				cacheWrite: costNum(rawCost.cache_write, rawCost.cacheWrite),
+			}
+		: undefined;
+
+	const headers =
+		obj.headers && typeof obj.headers === "object" && !Array.isArray(obj.headers)
+			? Object.fromEntries(
+					Object.entries(obj.headers as Record<string, unknown>).filter(
+						(pair): pair is [string, string] => typeof pair[1] === "string",
+					),
+				)
+			: undefined;
+	const compat =
+		obj.compat && typeof obj.compat === "object" && !Array.isArray(obj.compat)
+			? (obj.compat as Record<string, unknown>)
+			: undefined;
+	const rawInput = Array.isArray(obj.input)
+		? obj.input.filter((v): v is "text" | "image" => v === "text" || v === "image")
+		: undefined;
+
+	return {
+		id,
+		...(typeof obj.name === "string" && obj.name.trim() ? { name: obj.name.trim() } : {}),
+		...(typeof obj.api === "string" && obj.api.trim() ? { api: obj.api.trim() } : {}),
+		...(typeof obj.base_url === "string" && obj.base_url.trim()
+			? { baseUrl: obj.base_url.trim() }
+			: typeof obj.baseUrl === "string" && obj.baseUrl.trim()
+				? { baseUrl: obj.baseUrl.trim() }
+				: {}),
+		...(typeof obj.reasoning === "boolean" ? { reasoning: obj.reasoning } : {}),
+		...(rawInput && rawInput.length > 0 ? { input: rawInput } : {}),
+		...(typeof obj.context_window === "number" && obj.context_window > 0
+			? { contextWindow: Math.floor(obj.context_window) }
+			: typeof obj.contextWindow === "number" && obj.contextWindow > 0
+				? { contextWindow: Math.floor(obj.contextWindow) }
+				: {}),
+		...(typeof obj.max_tokens === "number" && obj.max_tokens > 0
+			? { maxTokens: Math.floor(obj.max_tokens) }
+			: typeof obj.maxTokens === "number" && obj.maxTokens > 0
+				? { maxTokens: Math.floor(obj.maxTokens) }
+				: {}),
+		...(typeof obj.max_tokens_field === "string" && obj.max_tokens_field.trim()
+			? { maxTokensField: obj.max_tokens_field.trim() }
+			: typeof obj.maxTokensField === "string" && obj.maxTokensField.trim()
+				? { maxTokensField: obj.maxTokensField.trim() }
+				: {}),
+		...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+		...(compat ? { compat } : {}),
+		...(cost ? { cost } : {}),
+	};
+}
+
+function normalizeProvidersTable(rawProviders: unknown): Record<string, PiProviderConfig> | undefined {
+	if (!rawProviders || typeof rawProviders !== "object" || Array.isArray(rawProviders)) return undefined;
+	const result: Record<string, PiProviderConfig> = {};
+
+	for (const [providerId, val] of Object.entries(rawProviders as Record<string, unknown>)) {
+		if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+		const obj = val as Record<string, unknown>;
+		const rawModels = Array.isArray(obj.models) ? obj.models : [];
+		const models = rawModels.map(normalizeProviderModel).filter((m): m is PiModelConfig => Boolean(m));
+		if (models.length === 0) continue;
+
+		const baseUrl =
+			typeof obj.base_url === "string" && obj.base_url.trim()
+				? obj.base_url.trim()
+				: typeof obj.baseUrl === "string" && obj.baseUrl.trim()
+					? obj.baseUrl.trim()
+					: undefined;
+		const apiKey =
+			typeof obj.api_key === "string" && obj.api_key.trim()
+				? obj.api_key.trim()
+				: typeof obj.apiKey === "string" && obj.apiKey.trim()
+					? obj.apiKey.trim()
+					: typeof obj.api_key_env === "string" && obj.api_key_env.trim()
+						? obj.api_key_env.trim()
+						: undefined;
+		const api = typeof obj.api === "string" && obj.api.trim() ? obj.api.trim() : undefined;
+		const headers =
+			obj.headers && typeof obj.headers === "object" && !Array.isArray(obj.headers)
+				? Object.fromEntries(
+						Object.entries(obj.headers as Record<string, unknown>).filter(
+							(pair): pair is [string, string] => typeof pair[1] === "string",
+						),
+					)
+				: undefined;
+		const compat =
+			obj.compat && typeof obj.compat === "object" && !Array.isArray(obj.compat)
+				? (obj.compat as Record<string, unknown>)
+				: undefined;
+
+		result[providerId] = {
+			...(baseUrl ? { baseUrl } : {}),
+			...(apiKey ? { apiKey } : {}),
+			...(api ? { api } : {}),
+			...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+			...(compat ? { compat } : {}),
+			models,
+		};
+	}
+
+	return Object.keys(result).length > 0 ? result : undefined;
+}
+
 function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile {
 	const storage =
 		raw.storage && typeof raw.storage === "object" && !Array.isArray(raw.storage)
@@ -174,10 +336,14 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		raw.poller && typeof raw.poller === "object" && !Array.isArray(raw.poller)
 			? (raw.poller as Record<string, unknown>)
 			: undefined;
+	const modelTable =
+		raw.model && typeof raw.model === "object" && !Array.isArray(raw.model)
+			? (raw.model as Record<string, unknown>)
+			: undefined;
 
 	const pickString = (...vals: unknown[]): string | undefined => {
 		for (const v of vals) {
-			if (typeof v === "string" && v.trim()) return v;
+			if (typeof v === "string" && v.trim()) return v.trim();
 		}
 		return undefined;
 	};
@@ -225,7 +391,35 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		review?.maxConcurrentReviews,
 	);
 	const notify = pickBool(raw.notify);
-	const model = pickString(raw.model, review?.model);
+
+	// Support `model = "provider/id"`, `provider` + `model_id`, or `[model]` table (`provider`, `id`).
+	let model = pickString(typeof raw.model === "string" ? raw.model : undefined, review?.model);
+	if (!model) {
+		const prov = pickString(raw.provider, modelTable?.provider);
+		const mid = pickString(raw.model_id, raw.modelId, modelTable?.id, modelTable?.model_id, modelTable?.modelId);
+		if (prov && mid) {
+			model = `${prov}/${mid}`;
+		}
+	}
+
+	const rawThinking = pickString(
+		raw.thinking_level,
+		raw.thinkingLevel,
+		modelTable?.thinking_level,
+		modelTable?.thinkingLevel,
+		review?.thinking_level,
+		review?.thinkingLevel,
+	);
+	const thinkingLevel =
+		rawThinking && VALID_THINKING_LEVELS.has(rawThinking) ? (rawThinking as ModelThinkingLevel) : undefined;
+
+	const enabledModels = pickStringArray(
+		raw.enabled_models,
+		raw.enabledModels,
+		modelTable?.enabled_models,
+		modelTable?.enabledModels,
+	);
+	const providers = normalizeProvidersTable(raw.providers);
 	const piAgentDir = pickString(raw.pi_agent_dir, raw.piAgentDir);
 	const repos = pickStringArray(raw.repos);
 
@@ -239,6 +433,9 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		...(maxConcurrentReviews !== undefined ? { maxConcurrentReviews } : {}),
 		...(notify !== undefined ? { notify } : {}),
 		...(model !== undefined ? { model } : {}),
+		...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+		...(enabledModels !== undefined ? { enabledModels } : {}),
+		...(providers !== undefined ? { providers } : {}),
 		...(piAgentDir !== undefined ? { piAgentDir } : {}),
 		...(repos !== undefined ? { repos } : {}),
 	};
@@ -309,6 +506,14 @@ export function writeStarterConfig(
 	const modelLine = current?.model
 		? `model = ${tomlQuote(`${current.model.provider}/${current.model.modelId}`)}`
 		: `# model = "anthropic/claude-sonnet-5-5"`;
+	const thinkingLine = current?.thinkingLevel
+		? `thinking_level = ${tomlQuote(current.thinkingLevel)}`
+		: `# thinking_level = "medium"   # off | minimal | low | medium | high | xhigh | max`;
+	const enabledModels = current?.enabledModels ? [...current.enabledModels] : [];
+	const enabledModelsBlock =
+		enabledModels.length > 0
+			? `enabled_models = [\n${enabledModels.map((m) => `  ${tomlQuote(m)},`).join("\n")}\n]`
+			: `# enabled_models = [\n#   "anthropic/claude-sonnet-5-5",\n# ]`;
 	const repos = current?.initialRepos ? [...current.initialRepos] : [];
 	const reposBlock =
 		repos.length > 0
@@ -334,11 +539,24 @@ export function writeStarterConfig(
 		`max_concurrent_reviews = ${maxConcurrentReviews}`,
 		`notify = ${notify}`,
 		"",
-		"# Default LLM model (provider/model-id)",
+		"# Default LLM model & reasoning effort",
 		modelLine,
+		thinkingLine,
+		enabledModelsBlock,
+		"# pi_agent_dir = \"~/.pi/agent\"",
 		"",
 		"# Local git repositories to watch automatically on startup",
 		reposBlock,
+		"",
+		"# Optional: define custom OpenAI/Anthropic/Gemini-compatible proxy providers directly here",
+		"# [providers.my-proxy]",
+		"# base_url = \"https://llm-proxy.example.com/v1\"",
+		"# api_key = \"MY_PROXY_API_KEY\"  # env var name (checked first) or literal key",
+		"# api = \"openai-completions\"    # openai-completions | openai-responses | anthropic-messages | google-generative-ai",
+		"# [[providers.my-proxy.models]]",
+		"# id = \"anthropic--claude-4.6-sonnet\"",
+		"# api = \"anthropic-messages\"",
+		"# reasoning = true",
 		"",
 	].join("\n");
 
@@ -347,12 +565,55 @@ export function writeStarterConfig(
 	return resolved;
 }
 
+export function loadShepherdRuntimeConfig(
+	argv: readonly string[],
+	env: NodeJS.ProcessEnv = process.env,
+	options?: { readonly cwd?: string },
+): {
+	readonly config: ShepherdConfig;
+	readonly detection: ProviderDetection;
+	readonly models: MutableModels;
+	readonly piConfig: LoadedPiConfig;
+} {
+	const cwd = options?.cwd ?? process.cwd();
+	let cliConfigPath: string | undefined;
+	let cliPiDir: string | undefined;
+	for (let i = 0; i < argv.length; i++) {
+		if (argv[i] === "--config" || argv[i] === "-c") {
+			const next = argv[++i];
+			if (next) cliConfigPath = next;
+		} else if (argv[i] === "--pi-agent-dir") {
+			const next = argv[++i];
+			if (next) cliPiDir = expandHomePath(next, cwd);
+		}
+	}
+
+	const preloadedFile = loadConfigFile({ configPath: cliConfigPath, cwd, env });
+	const fileDir = preloadedFile.path ? path.dirname(preloadedFile.path) : cwd;
+	const filePiDir = preloadedFile.data.piAgentDir ? expandHomePath(preloadedFile.data.piAgentDir, fileDir) : undefined;
+	const effectivePiDir =
+		cliPiDir ?? (env.PI_CODING_AGENT_DIR?.trim() ? expandHomePath(env.PI_CODING_AGENT_DIR, cwd) : undefined) ?? filePiDir;
+
+	const { models, piConfig } = createConfiguredModels({
+		piAgentDir: effectivePiDir,
+		env,
+		extraProviders: preloadedFile.data.providers,
+		extraProvidersSource: preloadedFile.path,
+		extraEnabledModels: preloadedFile.data.enabledModels,
+	});
+	const { config, detection } = parseCliConfig(argv, env, piConfig, models, { cwd, preloadedFile });
+	return { config, detection, models, piConfig };
+}
+
 export function parseCliConfig(
 	argv: readonly string[],
 	env: NodeJS.ProcessEnv = process.env,
 	piConfig?: LoadedPiConfig,
 	models?: MutableModels,
-	options?: { readonly cwd?: string },
+	options?: {
+		readonly cwd?: string;
+		readonly preloadedFile?: { readonly path?: string; readonly data: ShepherdConfigFile };
+	},
 ): {
 	readonly config: ShepherdConfig;
 	readonly detection: ProviderDetection;
@@ -367,7 +628,7 @@ export function parseCliConfig(
 		}
 	}
 
-	const loadedFile = loadConfigFile({ configPath: cliConfigPath, cwd, env });
+	const loadedFile = options?.preloadedFile ?? loadConfigFile({ configPath: cliConfigPath, cwd, env });
 	const fileDir = loadedFile.path ? path.dirname(loadedFile.path) : cwd;
 	const file = loadedFile.data;
 
@@ -454,6 +715,12 @@ export function parseCliConfig(
 		explicitModel = true;
 	}
 
+	let thinkingLevel: ModelThinkingLevel | undefined = file.thinkingLevel ?? piConfig?.defaultThinkingLevel;
+	const envThinking = env.PR_SHEPHERD_THINKING_LEVEL?.trim();
+	if (envThinking && VALID_THINKING_LEVELS.has(envThinking)) {
+		thinkingLevel = envThinking as ModelThinkingLevel;
+	}
+
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
 		if (arg === "--config" || arg === "-c") {
@@ -490,6 +757,11 @@ export function parseCliConfig(
 		} else if (arg === "--pi-agent-dir") {
 			const next = argv[++i];
 			if (next) piAgentDir = expandHomePath(next, cwd);
+		} else if (arg === "--thinking" || arg === "--thinking-level") {
+			const next = argv[++i]?.trim();
+			if (next && VALID_THINKING_LEVELS.has(next)) {
+				thinkingLevel = next as ModelThinkingLevel;
+			}
 		} else if (arg === "--model") {
 			const next = argv[++i];
 			if (next && next.includes("/")) {
@@ -508,6 +780,11 @@ export function parseCliConfig(
 		worktreesDir = path.join(path.dirname(dbPath), "worktrees");
 	}
 
+	const enabledModels = [
+		...new Set([...(file.enabledModels ?? []), ...(piConfig?.enabledModels ?? [])]),
+	];
+	const customProviders = piConfig?.configProviders;
+
 	return {
 		config: {
 			...(loadedFile.path ? { configPath: loadedFile.path } : {}),
@@ -522,7 +799,9 @@ export function parseCliConfig(
 			notify,
 			model,
 			explicitModel,
-			thinkingLevel: piConfig?.defaultThinkingLevel,
+			...(thinkingLevel ? { thinkingLevel } : {}),
+			...(enabledModels.length > 0 ? { enabledModels } : {}),
+			...(customProviders && customProviders.length > 0 ? { customProviders } : {}),
 			appendSystem: piConfig?.appendSystem,
 			initialRepos: repos,
 			piAgentDir,
@@ -546,7 +825,7 @@ export async function collectAvailableModels(
 		items.push({ provider, modelId, api, reasoning, tag });
 	};
 
-	// 1. Models explicitly enabled in ~/.pi/agent/settings.json
+	// 1. Models explicitly enabled in config.toml or ~/.pi/agent/settings.json
 	for (const spec of piConfig.enabledModels) {
 		const slash = spec.indexOf("/");
 		if (slash <= 0) continue;
@@ -557,10 +836,12 @@ export async function collectAvailableModels(
 		addModel(provider, modelId, found.api, Boolean(found.reasoning), `enabled · ${found.api}`);
 	}
 
-	// 2. Models from custom proxy providers in ~/.pi/agent/models.json
+	// 2. Models from custom providers defined in config.toml or ~/.pi/agent/models.json
+	const configProviderSet = new Set(piConfig.configProviders ?? []);
 	for (const provider of piConfig.loadedProviders) {
+		const sourceTag = configProviderSet.has(provider) ? "config" : "proxy";
 		for (const m of models.getModels(provider)) {
-			addModel(provider, m.id, m.api, Boolean(m.reasoning), `proxy · ${m.api}`);
+			addModel(provider, m.id, m.api, Boolean(m.reasoning), `${sourceTag} · ${m.api}`);
 		}
 	}
 

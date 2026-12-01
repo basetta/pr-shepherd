@@ -65,11 +65,34 @@ approval_ttl_ms = 86400000
 include_drafts = false
 max_concurrent_reviews = 3
 notify = false
-# model = "hai-proxy/anthropic--claude-4.6-sonnet"
+
+# Default model, reasoning effort, and curated models pinned to the top of the `m` picker
+model = "my-proxy/anthropic--claude-4.6-sonnet"
+thinking_level = "medium"   # off | minimal | low | medium | high | xhigh | max
+enabled_models = [
+  "my-proxy/anthropic--claude-4.6-sonnet",
+  "anthropic/claude-sonnet-5-5",
+]
+# pi_agent_dir = "~/.pi/agent"
 
 repos = [
   "/path/to/local/git/repo",
 ]
+
+# Optional: define custom OpenAI/Anthropic/Gemini-compatible providers directly in config.toml
+[providers.my-proxy]
+base_url = "https://llm-proxy.example.com/v1"
+api_key = "MY_PROXY_API_KEY"   # env var name (checked first) or literal key
+api = "openai-completions"     # openai-completions | openai-responses | anthropic-messages | google-generative-ai
+
+[[providers.my-proxy.models]]
+id = "anthropic--claude-4.6-sonnet"
+name = "Claude 4.6 Sonnet"
+api = "anthropic-messages"     # optional per-model API override
+reasoning = true
+context_window = 200000
+max_tokens = 16384
+# cost = { input = 3, output = 15, cache_read = 0.3, cache_write = 3.75 }  # optional; auto-inferred if omitted
 ```
 
 You can also toggle GitHub PR commenting live at any time via `C` in the TUI or `config comments on|off` in the REPL (persisted in SQLite). Precedence is **CLI flags > Environment variables > `config.toml` > Defaults**. If you customize `db_path` without setting `worktrees_dir`, worktrees are placed in a `worktrees/` folder next to your SQLite DB.
@@ -89,6 +112,7 @@ You can also toggle GitHub PR commenting live at any time via `C` in the TUI or 
 | `--include-drafts` | `PR_SHEPHERD_INCLUDE_DRAFTS=1` | `false` | Also track and review draft PRs |
 | `--notify` | `PR_SHEPHERD_NOTIFY=1` | `false` | Ring terminal bell when new approvals arrive |
 | `--model <provider>/<id>` | `PR_SHEPHERD_PROVIDER` / `PR_SHEPHERD_MODEL` | auto-detected | Override default model |
+| `--thinking <level>` | `PR_SHEPHERD_THINKING_LEVEL` | — | Set reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `--pi-agent-dir <dir>` | `PI_CODING_AGENT_DIR` | `~/.pi/agent` | Directory containing Pi `settings.json` / `models.json` / `auth.json` |
 | `--repl` | — | `false` | Launch in text REPL mode instead of TUI |
 | — | `PR_SHEPHERD_APPROVAL_TTL_MS` | `86400000` (24h) | Timeout for parked review/push approvals |

@@ -15,6 +15,7 @@ import {
 	defaultUserConfigPath,
 	detectModelFromEnv,
 	loadConfigFile,
+	loadShepherdRuntimeConfig,
 	parseCliConfig,
 	writeStarterConfig,
 	type ShepherdConfig,
@@ -2690,6 +2691,150 @@ test("PR Shepherd: XDG TOML config (db_path, post_comments) and local-only mode 
 		} finally {
 			await reopened.close(BACKGROUND_CONTEXT);
 		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("config.toml full model config: [providers.*], thinking_level, enabled_models, and pi_agent_dir boot order", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-model-cfg-"));
+	try {
+		const fakePiDir = path.join(tmpDir, "custom-pi-agent");
+		await fs.mkdir(fakePiDir, { recursive: true });
+		await fs.writeFile(
+			path.join(fakePiDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"pi-proxy": {
+						baseUrl: "https://pi-proxy.example/v1",
+						apiKey: "PI_PROXY_KEY",
+						api: "openai-completions",
+						models: [{ id: "pi-model-1", name: "Pi Model 1", reasoning: true }],
+					},
+				},
+			}),
+			"utf8",
+		);
+		await fs.writeFile(
+			path.join(fakePiDir, "settings.json"),
+			JSON.stringify({
+				defaultProvider: "pi-proxy",
+				defaultModel: "pi-model-1",
+				defaultThinkingLevel: "low",
+				enabledModels: ["pi-proxy/pi-model-1"],
+			}),
+			"utf8",
+		);
+
+		const xdgConfigHome = path.join(tmpDir, "xdg-config");
+		const cfgDir = path.join(xdgConfigHome, "pr-shepherd");
+		await fs.mkdir(cfgDir, { recursive: true });
+		const cfgPath = path.join(cfgDir, "config.toml");
+		await fs.writeFile(
+			cfgPath,
+			[
+				`pi_agent_dir = ${JSON.stringify(fakePiDir)}`,
+				`model = "my-proxy/claude-sonnet-4-6"`,
+				`thinking_level = "medium"`,
+				`enabled_models = ["my-proxy/claude-sonnet-4-6", "shorthand/fast-model"]`,
+				``,
+				`[providers.my-proxy]`,
+				`base_url = "https://my-proxy.example/v1"`,
+				`api_key = "MY_PROXY_API_KEY"`,
+				`api = "anthropic-messages"`,
+				``,
+				`[[providers.my-proxy.models]]`,
+				`id = "claude-sonnet-4-6"`,
+				`name = "Claude 4.6 Sonnet"`,
+				`reasoning = true`,
+				`context_window = 200000`,
+				`max_tokens = 16384`,
+				`cost = { input = 3, output = 15, cache_read = 0.3, cache_write = 3.75 }`,
+				``,
+				`[providers.shorthand]`,
+				`base_url = "https://shorthand.example/v1"`,
+				`api_key = "SHORTHAND_KEY"`,
+				`models = ["fast-model"]`,
+			].join("\n"),
+			"utf8",
+		);
+
+		const env: NodeJS.ProcessEnv = {
+			XDG_CONFIG_HOME: xdgConfigHome,
+			HOME: tmpDir,
+			MY_PROXY_API_KEY: "secret-proxy-token",
+			SHORTHAND_KEY: "secret-shorthand-token",
+		};
+
+		// 1) loadShepherdRuntimeConfig loads config.toml first -> picks up pi_agent_dir AND [providers.*]
+		const rt = loadShepherdRuntimeConfig([], env);
+		assert.equal(rt.piConfig.agentDir, fakePiDir);
+		assert.ok(rt.piConfig.loadedProviders.includes("pi-proxy"), "loads pi_agent_dir providers");
+		assert.ok(rt.piConfig.loadedProviders.includes("my-proxy"), "loads config.toml providers");
+		assert.ok(rt.piConfig.loadedProviders.includes("shorthand"), "loads shorthand provider");
+		assert.deepEqual(rt.piConfig.configProviders, ["my-proxy", "shorthand"]);
+
+		assert.deepEqual(rt.config.model, { provider: "my-proxy", modelId: "claude-sonnet-4-6" });
+		assert.equal(rt.config.explicitModel, true);
+		assert.equal(rt.config.thinkingLevel, "medium");
+		assert.deepEqual(rt.config.enabledModels, [
+			"my-proxy/claude-sonnet-4-6",
+			"shorthand/fast-model",
+			"pi-proxy/pi-model-1",
+		]);
+		assert.deepEqual(rt.config.customProviders, ["my-proxy", "shorthand"]);
+		assert.equal(rt.detection.configured, true);
+
+		// Verify registered model metadata from [providers.my-proxy]
+		const registered = rt.models.getModel("my-proxy", "claude-sonnet-4-6");
+		assert.ok(registered, "custom provider model should be registered in Models registry");
+		assert.equal(registered.api, "anthropic-messages");
+		assert.equal(registered.reasoning, true);
+		assert.equal(registered.contextWindow, 200000);
+		assert.equal(registered.maxTokens, 16384);
+		assert.equal(registered.cost.input, 3);
+		assert.equal(registered.cost.cacheRead, 0.3);
+
+		// Verify string shorthand provider model
+		const shorthandModel = rt.models.getModel("shorthand", "fast-model");
+		assert.ok(shorthandModel, "shorthand model should be registered");
+		assert.equal(shorthandModel.api, "openai-completions");
+
+		// 2) collectAvailableModels pins enabled_models first and tags config.toml providers
+		const available = await collectAvailableModels(rt.models, rt.piConfig, rt.config.model);
+		assert.equal(available[0]?.provider, "my-proxy");
+		assert.equal(available[0]?.modelId, "claude-sonnet-4-6");
+		assert.ok(available[0]?.tag.startsWith("enabled · "), `expected enabled tag, got: ${available[0]?.tag}`);
+		assert.equal(available[1]?.provider, "shorthand");
+		assert.equal(available[1]?.modelId, "fast-model");
+		// pi-proxy/pi-model-1 from pi_agent_dir's settings.json enabledModels should also be present
+		assert.ok(available.some((m) => m.provider === "pi-proxy" && m.modelId === "pi-model-1"));
+
+		// 3) Env and CLI overrides for thinking_level and model
+		const envOverride = loadShepherdRuntimeConfig([], {
+			...env,
+			PR_SHEPHERD_THINKING_LEVEL: "xhigh",
+		});
+		assert.equal(envOverride.config.thinkingLevel, "xhigh");
+
+		const cliOverride = loadShepherdRuntimeConfig(
+			["--thinking", "high", "--model", "shorthand/fast-model"],
+			{ ...env, PR_SHEPHERD_THINKING_LEVEL: "xhigh" },
+		);
+		assert.equal(cliOverride.config.thinkingLevel, "high");
+		assert.deepEqual(cliOverride.config.model, { provider: "shorthand", modelId: "fast-model" });
+
+		// 4) writeStarterConfig round-trips model, thinking_level, enabled_models
+		const starterPath = path.join(tmpDir, "starter.toml");
+		writeStarterConfig(starterPath, rt.config);
+		const reloaded = loadConfigFile({ configPath: starterPath }).data;
+		assert.equal(reloaded.model, "my-proxy/claude-sonnet-4-6");
+		assert.equal(reloaded.thinkingLevel, "medium");
+		assert.deepEqual(reloaded.enabledModels, [
+			"my-proxy/claude-sonnet-4-6",
+			"shorthand/fast-model",
+			"pi-proxy/pi-model-1",
+		]);
 	} finally {
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}

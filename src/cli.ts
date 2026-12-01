@@ -5,9 +5,8 @@ import type { AssistantMessage, Models } from "@earendil-works/pi-ai";
 import type { ConversationView, LiveState, ModelRef } from "@earendil-works/pi-durable";
 import {
 	collectAvailableModels,
-	createConfiguredModels,
 	defaultUserConfigPath,
-	parseCliConfig,
+	loadShepherdRuntimeConfig,
 	writeStarterConfig,
 } from "./config.ts";
 import type { LoadedPiConfig } from "./pi-models.ts";
@@ -27,11 +26,8 @@ async function main(): Promise<void> {
 	const argv = process.argv.slice(2);
 	const forceRepl = argv.includes("--repl");
 	const initConfigIdx = argv.indexOf("--init-config");
-	const piDirIdx = argv.indexOf("--pi-agent-dir");
-	const explicitPiDir = piDirIdx >= 0 ? argv[piDirIdx + 1] : undefined;
 
-	const { models, piConfig } = createConfiguredModels({ piAgentDir: explicitPiDir });
-	const { config, detection } = parseCliConfig(argv, process.env, piConfig, models);
+	const { config, detection, models, piConfig } = loadShepherdRuntimeConfig(argv, process.env);
 
 	if (initConfigIdx >= 0) {
 		const maybePath = argv[initConfigIdx + 1];
@@ -169,7 +165,13 @@ async function runRepl(options: {
 		`  Model:   ${model.provider}/${model.modelId}${options.thinkingLevel ? ` (thinking:${options.thinkingLevel})` : ""} ${DIM}(from ${options.detectionSource})${RESET}`,
 	);
 	if (piConfig.loadedProviders.length > 0) {
-		console.log(`  Proxies: ${piConfig.loadedProviders.join(", ")} ${DIM}(from ${piConfig.modelsPath})${RESET}`);
+		const sources = [
+			...(piConfig.modelsPath ? [piConfig.modelsPath] : []),
+			...(piConfig.configProviders && piConfig.configProviders.length > 0 && shepherd.config.configPath
+				? [shepherd.config.configPath]
+				: []),
+		];
+		console.log(`  Proxies: ${piConfig.loadedProviders.join(", ")} ${DIM}(from ${sources.join(", ") || "config"})${RESET}`);
 	}
 	if (piConfig.authProviders.length > 0) {
 		console.log(`  Auth:    ${piConfig.authProviders.join(", ")} ${DIM}(from ${piConfig.authPath})${RESET}`);
@@ -230,6 +232,16 @@ async function runRepl(options: {
 							console.log(`  includeDrafts:        ${shepherd.config.includeDrafts}`);
 							console.log(`  notify:               ${Boolean(shepherd.config.notify)}`);
 							console.log(`  model:                ${curModel.provider}/${curModel.modelId}`);
+							if (shepherd.config.thinkingLevel) {
+								console.log(`  thinkingLevel:        ${shepherd.config.thinkingLevel}`);
+							}
+							if (shepherd.config.enabledModels && shepherd.config.enabledModels.length > 0) {
+								console.log(`  enabledModels:        ${shepherd.config.enabledModels.join(", ")}`);
+							}
+							if (shepherd.config.customProviders && shepherd.config.customProviders.length > 0) {
+								console.log(`  configProviders:      ${shepherd.config.customProviders.join(", ")}`);
+							}
+							console.log(`  piAgentDir:           ${piConfig.agentDir}`);
 							break;
 						}
 						if (sub === "comments" || sub === "comment") {
