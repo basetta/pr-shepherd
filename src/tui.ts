@@ -18,6 +18,7 @@ import type {
 } from "@earendil-works/pi-durable";
 import { collectAvailableModels, type SelectableModel } from "./config.ts";
 import type { WorktreeChangesResult } from "./git.ts";
+import { sendDesktopNotification } from "./notify.ts";
 import type { LoadedPiConfig } from "./pi-models.ts";
 import {
 	extractAssistantText,
@@ -159,6 +160,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let notifyEnabled = Boolean(options.initialNotify);
 	const localEventLog: EventLogEntry[] = [...(options.getEventHistory?.() ?? [])];
 	let seenApprovalTaskIds = new Set<string>();
+	let seenCriticalFindingKeys = new Set<string>();
 	let initializedApprovals = false;
 
 	const recordLocalEvent = (msg: string) => {
@@ -170,10 +172,16 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		}
 	};
 
-	const ringBellIfEnabled = () => {
-		if (notifyEnabled && output.isTTY) {
-			output.write("\x07");
-		}
+	const notifyIfEnabled = (title: string, message: string) => {
+		if (!notifyEnabled) return;
+		sendDesktopNotification({
+			title,
+			message,
+			bell: output.isTTY,
+			writeBell: () => {
+				if (output.isTTY) output.write("\x07");
+			},
+		});
 	};
 
 	let rows: PrSummaryRow[] = [];
@@ -461,15 +469,34 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			repoCount = repos.length;
 			pendingApprovals = approvals;
 			const nextApprovalIds = new Set(approvals.map((a) => String(a.taskId)));
+			const nextCriticalKeys = new Set<string>();
+			for (const row of nextRows) {
+				for (const f of row.state?.findings ?? []) {
+					if (f.severity === "critical" && f.status === "open") {
+						nextCriticalKeys.add(`${row.ref.key}:${f.id}`);
+					}
+				}
+			}
 			if (initializedApprovals) {
-				for (const id of nextApprovalIds) {
-					if (!seenApprovalTaskIds.has(id)) {
-						ringBellIfEnabled();
+				for (const approval of approvals) {
+					if (!seenApprovalTaskIds.has(String(approval.taskId))) {
+						const kindLabel = approval.kind === "push" ? "Push approval" : `${approval.event} review approval`;
+						notifyIfEnabled("PR Shepherd — Approval Needed", `${kindLabel} on ${approval.prKey}: ${approval.prTitle}`);
+						break;
+					}
+				}
+				for (const row of nextRows) {
+					const newCrit = (row.state?.findings ?? []).find(
+						(f) => f.severity === "critical" && f.status === "open" && !seenCriticalFindingKeys.has(`${row.ref.key}:${f.id}`),
+					);
+					if (newCrit) {
+						notifyIfEnabled("PR Shepherd — Critical Finding", `${row.ref.key}: ${newCrit.title}`);
 						break;
 					}
 				}
 			}
 			seenApprovalTaskIds = nextApprovalIds;
+			seenCriticalFindingKeys = nextCriticalKeys;
 			initializedApprovals = true;
 			agentActivity = nextActivity;
 			agentsOverview = nextOverview;
@@ -716,8 +743,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	const unsubEvents = options.subscribeEvents?.((msg) => {
 		statusMessage = msg;
 		recordLocalEvent(msg);
-		if (/^CI (failed|passed) on /i.test(msg) || /^Approval required/i.test(msg)) {
-			ringBellIfEnabled();
+		if (/^CI failed on /i.test(msg)) {
+			notifyIfEnabled("PR Shepherd — CI Failed", msg);
+		} else if (/^CI passed on /i.test(msg)) {
+			notifyIfEnabled("PR Shepherd — CI Passed", msg);
+		} else if (/^Approval required/i.test(msg)) {
+			notifyIfEnabled("PR Shepherd — Approval Needed", msg);
 		}
 		scheduleDataRefresh();
 	});
@@ -1205,8 +1236,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				if (str === "N") {
 					notifyEnabled = !notifyEnabled;
 					statusMessage = notifyEnabled
-						? `${GREEN}Terminal bell notifications enabled (approvals & CI changes).${RESET}`
-						: `${DIM}Terminal bell notifications disabled.${RESET}`;
+						? `${GREEN}Desktop & bell notifications enabled (approvals, critical findings & CI changes).${RESET}`
+						: `${DIM}Desktop & bell notifications disabled.${RESET}`;
 					render();
 					return;
 				}

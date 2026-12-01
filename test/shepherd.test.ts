@@ -33,6 +33,7 @@ import {
 	type PrDiffResult,
 } from "../src/git.ts";
 import { inferModelPricing } from "../src/pi-models.ts";
+import { resetNotificationDedupeCache, sendDesktopNotification } from "../src/notify.ts";
 import {
 	compactUserPrompt,
 	extractFindingAgentReplies,
@@ -3720,4 +3721,95 @@ test("PR Shepherd poller: detects new GitHub comment/review count on unchanged S
 	} finally {
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
+});
+
+test("sendDesktopNotification supports macOS osascript, Linux notify-send, deduping, and error swallowing", () => {
+	resetNotificationDedupeCache();
+	const calls: Array<{ file: string; args: readonly string[] }> = [];
+	let bells = 0;
+	let fakeNow = 10_000;
+
+	// 1) macOS passes title/message safely via argv (no shell/AppleScript injection even with quotes/backticks/$())
+	const sentDarwin = sendDesktopNotification({
+		title: 'PR "Shepherd" $(whoami)',
+		message: 'Approval on #42: fix `auth`\nline 2',
+		platform: "darwin",
+		bell: true,
+		writeBell: () => {
+			bells += 1;
+		},
+		now: () => fakeNow,
+		runner: (file, args) => {
+			calls.push({ file, args });
+		},
+	});
+	assert.equal(sentDarwin, true);
+	assert.equal(bells, 1);
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0]!.file, "osascript");
+	assert.equal(calls[0]!.args[calls[0]!.args.length - 2], "Approval on #42: fix `auth` line 2");
+	assert.equal(calls[0]!.args[calls[0]!.args.length - 1], 'PR "Shepherd" $(whoami)');
+
+	// 2) Duplicate notification within dedupeWindowMs is suppressed
+	fakeNow += 1_000;
+	const deduped = sendDesktopNotification({
+		title: 'PR "Shepherd" $(whoami)',
+		message: 'Approval on #42: fix `auth`\nline 2',
+		platform: "darwin",
+		bell: true,
+		writeBell: () => {
+			bells += 1;
+		},
+		now: () => fakeNow,
+		runner: (file, args) => {
+			calls.push({ file, args });
+		},
+	});
+	assert.equal(deduped, false);
+	assert.equal(bells, 1);
+	assert.equal(calls.length, 1);
+
+	// 3) Linux uses notify-send with `--` separator
+	fakeNow += 10_000;
+	const sentLinux = sendDesktopNotification({
+		title: "PR Shepherd",
+		message: "-dangerous-flag-looking-message",
+		platform: "linux",
+		bell: false,
+		writeBell: () => {
+			bells += 1;
+		},
+		now: () => fakeNow,
+		runner: (file, args) => {
+			calls.push({ file, args });
+		},
+	});
+	assert.equal(sentLinux, true);
+	assert.equal(bells, 1);
+	assert.equal(calls.length, 2);
+	assert.equal(calls[1]!.file, "notify-send");
+	assert.deepEqual(calls[1]!.args, ["--", "PR Shepherd", "-dangerous-flag-looking-message"]);
+
+	// 4) Sync throws and rejected promises from runner are swallowed safely
+	fakeNow += 10_000;
+	assert.doesNotThrow(() => {
+		sendDesktopNotification({
+			title: "PR Shepherd",
+			message: "sync error test",
+			platform: "darwin",
+			bell: false,
+			now: () => fakeNow,
+			runner: () => {
+				throw new Error("osascript missing");
+			},
+		});
+		sendDesktopNotification({
+			title: "PR Shepherd",
+			message: "async error test",
+			platform: "linux",
+			bell: false,
+			now: () => fakeNow,
+			runner: () => Promise.reject(new Error("notify-send missing")),
+		});
+	});
 });

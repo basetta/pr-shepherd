@@ -118,7 +118,7 @@ When `notify = true`, `pr-shepherd` only rings the terminal bell (`\x07`), which
 - `test/shepherd.test.ts`
 
 ### Acceptance Criteria
-- [ ] `src/notify.ts` safely formats/escapes notifications with zero shell injection risk and supports injected runner for unit testing.
-- [ ] TUI uses `sendDesktopNotification` when `notifyEnabled` is true.
-- [ ] Unit test covers macOS (`osascript`), Linux (`notify-send`), and fallback/error-swallowing behavior.
-- [ ] `npm run typecheck && npm test` passes.
+- [x] `src/notify.ts` safely formats/escapes notifications with zero shell injection risk and supports injected runner for unit testing.
+- [x] TUI uses `sendDesktopNotification` when `notifyEnabled` is true.
+- [x] Unit test covers macOS (`osascript`), Linux (`notify-send`), and fallback/error-swallowing behavior.
+- [x] `npm run typecheck && npm test` passes.
