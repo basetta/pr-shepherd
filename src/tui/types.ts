@@ -76,4 +76,6 @@ export interface RunTuiOptions {
 	readonly subscribeEvents?: (listener: (message: string) => void) => () => void;
 	readonly getEventHistory?: () => readonly EventLogEntry[];
 	readonly initialNotify?: boolean;
+	readonly input?: NodeJS.ReadStream;
+	readonly output?: NodeJS.WriteStream;
 }

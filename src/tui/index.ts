@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { stdin as input, stdout as output } from "node:process";
+import { stdin as defaultInput, stdout as defaultOutput } from "node:process";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type {
 	ConversationId,
@@ -103,6 +103,8 @@ export { renderModelPickerPane } from "./views/models.ts";
 export { filterPrRows, renderPrTable, renderTablePreviewPane, renderWorkingAgentsBanner } from "./views/table.ts";
 
 export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" | "repl"> {
+	const input = options.input ?? defaultInput;
+	const output = options.output ?? defaultOutput;
 	if (!input.isTTY || !output.isTTY) {
 		throw new Error("Interactive TUI requires a TTY terminal.");
 	}
@@ -189,11 +191,16 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let registryWatch: DocumentWatch<ShepherdRegistryState> | undefined;
 	let activePrWatch: ConversationWatch | undefined;
 	let watchedPrKey: string | undefined;
+	let watchSeq = 0;
 	let refreshTimer: NodeJS.Timeout | undefined;
 	let detailTimer: NodeJS.Timeout | undefined;
 	let refreshInFlight = false;
 	let refreshQueued = false;
 	let detailSeq = 0;
+	let detailInFlightKey: string | undefined;
+	let detailQueued = false;
+	let changesSeq = 0;
+	let changesInFlightKey: string | undefined;
 	let spinnerTimer: NodeJS.Timeout | undefined;
 	let workingRefreshTimer: NodeJS.Timeout | undefined;
 	let spinnerFrame = 0;
@@ -275,20 +282,35 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	};
 
 	const detailFor = (row: PrSummaryRow | undefined): DetailSnapshot | undefined => {
-		if (!row || !detail || detail.prKey !== row.ref.key) return undefined;
-		return detail;
+		if (!row) return undefined;
+		if (detail && detail.prKey === row.ref.key) return detail;
+		const approval = pendingApprovals.find(
+			(a) => a.conversationId === row.ref.conversationId || a.prKey === row.ref.key,
+		);
+		return {
+			prKey: row.ref.key,
+			model: row.model,
+			usage: row.usage,
+			summary: row.state?.summary,
+			findings: row.state?.findings ?? [],
+			pendingApproval: approval,
+			recentMessages: [],
+			lastReviewedSha: row.state?.lastReviewedSha,
+			ciStatus: row.state?.ciStatus,
+			commentsSnapshot: row.state?.commentsSnapshot,
+		};
 	};
 
 	const pendingApprovalFor = (row: PrSummaryRow | undefined): PendingApproval | undefined => {
 		if (!row) return undefined;
-		const matchedDetail = detailFor(row);
-		if (matchedDetail?.pendingApproval) return matchedDetail.pendingApproval;
+		if (detail && detail.prKey === row.ref.key && detail.pendingApproval) return detail.pendingApproval;
 		return pendingApprovals.find(
 			(a) => a.conversationId === row.ref.conversationId || a.prKey === row.ref.key,
 		);
 	};
 
 	const stopPrWatch = async () => {
+		++watchSeq;
 		const prev = activePrWatch;
 		activePrWatch = undefined;
 		watchedPrKey = undefined;
@@ -298,35 +320,53 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	};
 
 	const ensurePrWatch = async (prKey: string | undefined) => {
+		if (!prKey || closed) {
+			await stopPrWatch();
+			return;
+		}
 		if (prKey === watchedPrKey) return;
-		await stopPrWatch();
-		if (!prKey || closed) return;
+		const seq = ++watchSeq;
+		const prev = activePrWatch;
+		activePrWatch = undefined;
+		watchedPrKey = prKey;
+		if (prev) {
+			await prev.stop().catch(() => {});
+		}
+		if (closed || seq !== watchSeq) return;
 		try {
 			const { watch } = await options.shepherd.watchPr(prKey, BACKGROUND_CONTEXT);
-			if (closed) {
+			if (closed || seq !== watchSeq || watchedPrKey !== prKey) {
 				await watch.stop().catch(() => {});
 				return;
 			}
 			activePrWatch = watch;
-			watchedPrKey = prKey;
 			applyLiveView(prKey, watch.value);
 			watch.start(async (call) => {
-				if (closed || call.kind !== "value") return;
+				if (closed || seq !== watchSeq || call.kind !== "value") return;
 				applyLiveView(prKey, call.value);
-				scheduleDataRefresh();
+				scheduleDataRefresh(400);
 			});
 		} catch {
-			// Ignore if conversation disappeared
+			if (seq === watchSeq) {
+				watchedPrKey = undefined;
+			}
 		}
 	};
 
 	const applyLiveView = (prKey: string, view: ConversationView) => {
+		const live = view.docs["pi.live"] as LiveState | undefined;
 		if (detail && detail.prKey === prKey) {
-			detail = {
-				...detail,
-				live: view.docs["pi.live"] as LiveState | undefined,
-			};
+			detail = { ...detail, live };
 			render();
+			return;
+		}
+		const current = selectedRow();
+		if (current?.ref.key === prKey) {
+			const base = detailFor(current);
+			if (base) {
+				detail = { ...base, live };
+				render();
+			}
 		}
 	};
 
@@ -383,11 +423,41 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		render();
 	};
 
-	const shouldIncludeWorktreeChanges = (): boolean =>
-		mode === "detail" && (detailTab === "changes" || detailTab === "draft");
-
-	const refreshDetail = async (includeWorktreeChanges = shouldIncludeWorktreeChanges()) => {
+	const refreshWorktreeChanges = async (targetKey?: string) => {
 		if (closed) return;
+		const key = targetKey ?? selectedRow()?.ref.key;
+		if (!key) return;
+		if (changesInFlightKey === key) return;
+		const seq = ++changesSeq;
+		changesInFlightKey = key;
+		try {
+			const { changes } = await options.shepherd.getAgentChanges(key, BACKGROUND_CONTEXT);
+			if (closed || seq !== changesSeq) return;
+			const current = selectedRow();
+			if (current?.ref.key !== key) return;
+			const base = detail?.prKey === key ? detail : detailFor(current);
+			if (base) {
+				detail = { ...base, agentChanges: changes };
+				render();
+			}
+		} catch (error) {
+			if (!closed && seq === changesSeq) {
+				statusMessage = `Changes refresh error: ${error instanceof Error ? error.message : String(error)}`;
+				render();
+			}
+		} finally {
+			if (changesInFlightKey === key) {
+				changesInFlightKey = undefined;
+			}
+		}
+	};
+
+	const refreshDetail = async () => {
+		if (closed) return;
+		if (detailTimer) {
+			clearTimeout(detailTimer);
+			detailTimer = undefined;
+		}
 		const current = selectedRow();
 		if (!current) {
 			detail = undefined;
@@ -396,10 +466,16 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			return;
 		}
 		const targetKey = current.ref.key;
+		// Coalesce concurrent refreshes for the same PR so background events never starve detail loads
+		if (detailInFlightKey === targetKey) {
+			detailQueued = true;
+			return;
+		}
 		const seq = ++detailSeq;
+		detailInFlightKey = targetKey;
 		try {
 			const d = await options.shepherd.getPrDetails(targetKey, BACKGROUND_CONTEXT, {
-				includeWorktreeChanges,
+				includeWorktreeChanges: false,
 			});
 			if (closed || seq !== detailSeq) return;
 			// Ignore stale detail responses if the user navigated to a different PR while loading
@@ -431,6 +507,14 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			if (!closed && seq === detailSeq) {
 				statusMessage = `Refresh error: ${error instanceof Error ? error.message : String(error)}`;
 				render();
+			}
+		} finally {
+			if (detailInFlightKey === targetKey) {
+				detailInFlightKey = undefined;
+			}
+			if (detailQueued && !closed) {
+				detailQueued = false;
+				void refreshDetail();
 			}
 		}
 	};
@@ -464,7 +548,6 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			// Capture the user's CURRENT selection synchronously right before updating `rows`,
 			// so arrow-key navigation performed while async queries were in flight is never overwritten.
 			const currentSelectedKey = selectedRow()?.ref.key;
-			const currentDetailKey = mode === "detail" ? detail?.prKey : undefined;
 
 			rows = nextRows;
 			repoCount = repos.length;
@@ -514,14 +597,14 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			}
 
 			// If the PR currently open in Detail view was closed/merged and removed, return cleanly to table
-			if (mode === "detail" && currentDetailKey && !rows.some((r) => r.ref.key === currentDetailKey)) {
+			if (mode === "detail" && currentSelectedKey && !rows.some((r) => r.ref.key === currentSelectedKey)) {
 				mode = "table";
-				statusMessage = `PR ${currentDetailKey} was closed/merged and removed.`;
+				statusMessage = `PR ${currentSelectedKey} was closed/merged and removed.`;
 				void stopPrWatch();
 			}
 
 			render();
-			await refreshDetail(shouldIncludeWorktreeChanges());
+			await refreshDetail();
 		} catch (error) {
 			statusMessage = `Refresh error: ${error instanceof Error ? error.message : String(error)}`;
 			if (!closed) render();
@@ -534,12 +617,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		}
 	};
 
-	const scheduleDataRefresh = () => {
+	const scheduleDataRefresh = (delayMs = 120) => {
 		if (closed || refreshTimer) return;
 		refreshTimer = setTimeout(() => {
 			refreshTimer = undefined;
 			void refreshData();
-		}, 120);
+		}, delayMs);
 	};
 
 	const render = () => {
@@ -722,8 +805,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 	// Setup alternate screen + raw mode
 	output.write(`${ESC}[?1049h${ESC}[?25l`);
-	readline.emitKeypressEvents(input);
-	input.setRawMode(true);
+	// Shorten escapeCodeTimeout from Node's 500ms default so pressing Esc to exit detail view feels instant
+	readline.emitKeypressEvents(input, { escapeCodeTimeout: 50 } as unknown as readline.Interface);
+	if (typeof input.setRawMode === "function") input.setRawMode(true);
 	input.resume();
 
 	const unsubEvents = options.subscribeEvents?.((msg) => {
@@ -1030,8 +1114,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				resolve(action);
 			};
 
-			onKeypress = (str: string, key: readline.Key) => {
+			onKeypress = (str: string, rawKey?: readline.Key) => {
 				if (closed) return;
+				const key: readline.Key = rawKey ?? {};
 
 				if (key.ctrl && key.name === "c") {
 					finish("quit");
@@ -1391,6 +1476,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						void ensurePrWatch(current.ref.key);
 						render();
 						void refreshDetail();
+						if (detailTab === "draft" && curApproval?.kind === "push") {
+							void refreshWorktreeChanges(current.ref.key);
+						}
 						return;
 					}
 				} else if (mode === "detail") {
@@ -1415,7 +1503,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 												: "findings";
 						textScrollOffset = 0;
 						render();
-						if (detailTab === "changes" || detailTab === "draft") void refreshDetail(true);
+						if (detailTab === "changes") {
+							void refreshWorktreeChanges(current?.ref.key);
+						} else if (detailTab === "draft" && current && pendingApprovalFor(current)?.kind === "push") {
+							void refreshWorktreeChanges(current.ref.key);
+						}
 						if (detailTab === "ci" && current && !detailFor(current)?.ciStatus) {
 							runAsyncAction(`Fetching CI checks & failure logs for ${current.ref.key}...`, async () => {
 								const { ciStatus } = await options.shepherd.getPrCiStatus(
@@ -1449,7 +1541,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						detailTab = "draft";
 						textScrollOffset = 0;
 						render();
-						void refreshDetail(true);
+						if (current && pendingApprovalFor(current)?.kind === "push") {
+							void refreshWorktreeChanges(current.ref.key);
+						}
 						return;
 					}
 					if (str === "3") {
@@ -1462,7 +1556,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						detailTab = "changes";
 						textScrollOffset = 0;
 						render();
-						void refreshDetail(true);
+						void refreshWorktreeChanges(current?.ref.key);
 						return;
 					}
 					if (str === "5") {
@@ -1518,7 +1612,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						return;
 					}
 					if (key.name === "up" || str === "k") {
-						if (detailTab === "findings") {
+						const curDetail = detailFor(current);
+						if (detailTab === "findings" && (curDetail?.findings.length ?? 0) > 1) {
 							const prevIdx = selectedFindingIndex;
 							selectedFindingIndex = Math.max(0, selectedFindingIndex - 1);
 							if (selectedFindingIndex !== prevIdx) textScrollOffset = 0;
@@ -1529,9 +1624,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						return;
 					}
 					if (key.name === "down" || str === "j") {
-						if (detailTab === "findings") {
+						const curDetail = detailFor(current);
+						if (detailTab === "findings" && (curDetail?.findings.length ?? 0) > 1) {
 							const prevIdx = selectedFindingIndex;
-							const maxIdx = Math.max(0, (detail?.findings.length ?? 1) - 1);
+							const maxIdx = Math.max(0, (curDetail?.findings.length ?? 1) - 1);
 							selectedFindingIndex = Math.min(maxIdx, selectedFindingIndex + 1);
 							if (selectedFindingIndex !== prevIdx) textScrollOffset = 0;
 						} else {
@@ -1560,14 +1656,14 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						render();
 						return;
 					}
+					const curDetailForAction = detailFor(current);
 					if (
 						(key.name === "return" || key.name === "enter" || str === "w") &&
 						detailTab === "findings" &&
 						current &&
-						detail &&
-						detail.findings[selectedFindingIndex]
+						curDetailForAction?.findings[selectedFindingIndex]
 					) {
-						const finding = detail.findings[selectedFindingIndex]!;
+						const finding = curDetailForAction.findings[selectedFindingIndex]!;
 						promptState = {
 							kind: "answer-finding",
 							label: `Answer ${finding.id} (${truncatePlain(finding.title, 45)})`,
@@ -1578,8 +1674,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						render();
 						return;
 					}
-					if (str === "d" && detailTab === "findings" && current && detail && detail.findings[selectedFindingIndex]) {
-						const finding = detail.findings[selectedFindingIndex]!;
+					if (str === "d" && detailTab === "findings" && current && curDetailForAction?.findings[selectedFindingIndex]) {
+						const finding = curDetailForAction.findings[selectedFindingIndex]!;
 						const nextStatus: FindingStatus =
 							finding.status === "open" ? "dismissed" : finding.status === "dismissed" ? "resolved" : "open";
 						runAsyncAction(`Marking ${finding.id} as ${nextStatus}...`, async () => {
@@ -1614,7 +1710,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					textScrollOffset = 0;
 					void ensurePrWatch(current.ref.key);
 					render();
-					void refreshDetail(true);
+					void refreshDetail();
+					void refreshWorktreeChanges(current.ref.key);
 					return;
 				}
 				if (str === "i") {
@@ -1769,7 +1866,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		await stopPrWatch();
 		await registryWatch?.stop().catch(() => {});
 		await taskWatch?.stop().catch(() => {});
-		if (input.isTTY) {
+		if (input.isTTY && typeof input.setRawMode === "function") {
 			input.setRawMode(false);
 		}
 		output.write(`${ESC}[?25h${ESC}[?1049l`);

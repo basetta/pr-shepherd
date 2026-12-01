@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { PassThrough } from "node:stream";
 import test from "node:test";
+import type { Models } from "@earendil-works/pi-ai";
 import type { ConversationId, ModelRef, TaskId } from "@earendil-works/pi-durable";
-import type { AgentActivity, AgentRunRow, AgentsOverview, PendingApproval, PrSummaryRow } from "../src/shepherd.ts";
+import type { LoadedPiConfig } from "../src/pi-models.ts";
+import type { AgentActivity, AgentRunRow, AgentsOverview, PendingApproval, PrShepherd, PrSummaryRow } from "../src/shepherd.ts";
 import type { PrFinding, PrState, TrackedPrRef } from "../src/state.ts";
 import {
 	filterPrRows,
@@ -17,6 +20,7 @@ import {
 	renderModelPickerPane,
 	renderPrTable,
 	renderWorkingAgentsBanner,
+	runInteractiveTui,
 	stripAnsi,
 	truncateAnsi,
 	truncatePlain,
@@ -624,4 +628,227 @@ test("renderDetailPane and renderEventsPane clamp overscrolled offsets via callb
 		clampedEventsOffset = next;
 	});
 	assert.equal(clampedEventsOffset, 2);
+});
+
+test("runInteractiveTui: arrow navigation + immediate Enter renders PR detail without getting stuck", async () => {
+	const pr1Ref = makePrRef({ number: 101, title: "First PR alpha", hasUnreadComments: false });
+	const pr2Ref = makePrRef({ number: 102, title: "Second PR beta", hasUnreadComments: true });
+	const pr2Findings: PrFinding[] = [
+		{
+			id: "f-1",
+			severity: "major",
+			title: "Check timeout handling",
+			file: "src/client.ts",
+			line: 14,
+			details: "Ensure timeout cancels the request cleanly.",
+			status: "open",
+		},
+		{
+			id: "f-2",
+			severity: "minor",
+			title: "Update docstring",
+			file: "src/client.ts",
+			line: 22,
+			details: "Clarify return type.",
+			status: "open",
+		},
+	];
+	const prRows: PrSummaryRow[] = [
+		makePrRow(pr1Ref, { state: makePrState(pr1Ref) }),
+		makePrRow(pr2Ref, { state: makePrState(pr2Ref, { findings: pr2Findings, summary: "Looks solid overall." }) }),
+	];
+
+	const watchCalls: string[] = [];
+	const detailCalls: Array<{ key: string; includeWorktreeChanges: boolean | undefined }> = [];
+	const changesCalls: string[] = [];
+	let registryListener: ((call: { kind: "value" }) => void) | undefined;
+
+	const fakeWatch = <T,>(value: T) => ({
+		value,
+		start(listener: (call: { kind: "value"; value: T }) => void) {
+			if (value && typeof value === "object" && "prs" in value) {
+				registryListener = listener as (call: { kind: "value" }) => void;
+			}
+		},
+		async stop() {},
+	});
+
+	const fakeShepherd = {
+		harness: {
+			async watchTaskGraph() {
+				return fakeWatch({ tasks: {} });
+			},
+			async watchDoc() {
+				return fakeWatch({ repos: {}, prs: {} });
+			},
+		},
+		getThinkingLevel: () => undefined,
+		getPostComments: () => true,
+		async listPrs() {
+			return prRows;
+		},
+		async listRepos() {
+			return [{ ownerRepo: "acme/web", localPath: "/tmp/acme-web" }];
+		},
+		async listPendingApprovals() {
+			return [];
+		},
+		async getAgentActivity(): Promise<AgentActivity> {
+			return {
+				workingCount: 0,
+				awaitingApprovalCount: 0,
+				polling: false,
+				workingConversationIds: new Set(),
+				workingAgents: [],
+			};
+		},
+		async getAgentsOverview(): Promise<AgentsOverview> {
+			return {
+				agents: [],
+				sessionUsage: {
+					inputTokens: 0,
+					outputTokens: 0,
+					cacheReadTokens: 0,
+					cacheWriteTokens: 0,
+					totalTokens: 0,
+					totalCost: 0,
+					byModel: [],
+				},
+				workingCount: 0,
+				awaitingApprovalCount: 0,
+				polling: false,
+			};
+		},
+		async markCommentsSeen() {
+			// Simulate registry change firing right as user enters the PR
+			registryListener?.({ kind: "value" });
+			return true;
+		},
+		async watchPr(identifier: string) {
+			watchCalls.push(identifier);
+			await new Promise((r) => setTimeout(r, 15));
+			return {
+				ref: pr2Ref,
+				watch: fakeWatch({ docs: {} }),
+			};
+		},
+		async getPrDetails(identifier: string, _ctx: unknown, opts?: { includeWorktreeChanges?: boolean }) {
+			detailCalls.push({ key: identifier, includeWorktreeChanges: opts?.includeWorktreeChanges });
+			await new Promise((r) => setTimeout(r, 10));
+			const found = prRows.find((r) => r.ref.key === identifier)!;
+			return {
+				ref: found.ref,
+				state: found.state,
+				model: DEFAULT_MODEL,
+				usage: {
+					inputTokens: 0,
+					outputTokens: 0,
+					cacheReadTokens: 0,
+					cacheWriteTokens: 0,
+					totalTokens: 0,
+					totalCost: 0,
+					byModel: [],
+				},
+				live: undefined,
+				recentMessages: [],
+				pendingApproval: undefined,
+				agentChanges: undefined,
+				ciStatus: undefined,
+				commentsSnapshot: undefined,
+			};
+		},
+		async getAgentChanges(identifier: string) {
+			changesCalls.push(identifier);
+			await new Promise((r) => setTimeout(r, 10));
+			return {
+				ref: pr2Ref,
+				changes: {
+					worktreePath: pr2Ref.worktreePath,
+					baseHeadSha: pr2Ref.headSha,
+					currentHeadSha: pr2Ref.headSha,
+					hasChanges: false,
+					localCommits: [],
+					statusShort: "",
+					diffStat: "",
+					diff: "",
+					untrackedFiles: [],
+					truncated: false,
+					source: "none" as const,
+				},
+			};
+		},
+	} as unknown as PrShepherd;
+
+	const fakeInput = new PassThrough() as unknown as NodeJS.ReadStream;
+	Object.assign(fakeInput, { isTTY: true, setRawMode: () => fakeInput });
+	const chunks: string[] = [];
+	const fakeOutput = new PassThrough() as unknown as NodeJS.WriteStream;
+	Object.assign(fakeOutput, { isTTY: true, columns: 120, rows: 32 });
+	fakeOutput.on("data", (chunk: Buffer) => chunks.push(chunk.toString("utf8")));
+
+	const fakeModels = {
+		getProviders: () => [],
+		getModels: () => [],
+		getModel: () => undefined,
+	} as unknown as Models;
+	const fakePiConfig = {
+		agentDir: "/tmp/pi",
+		loadedProviders: [],
+		authProviders: [],
+		enabledModels: [],
+	} as unknown as LoadedPiConfig;
+
+	const tuiPromise = runInteractiveTui({
+		shepherd: fakeShepherd,
+		models: fakeModels,
+		piConfig: fakePiConfig,
+		currentModel: () => DEFAULT_MODEL,
+		onModelChanged: () => {},
+		input: fakeInput,
+		output: fakeOutput,
+	});
+
+	const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+	const lastFrame = () => stripAnsi(chunks[chunks.length - 1] ?? "");
+
+	// Wait for initial table render
+	await wait(40);
+	assert.match(lastFrame(), /First PR alpha/);
+	assert.match(lastFrame(), /Second PR beta/);
+
+	// Arrow down to PR #102 and IMMEDIATELY press Enter (before 60ms debounce)
+	fakeInput.write("\x1b[B");
+	fakeInput.write("\r");
+
+	// Immediately after Enter, detail pane must show PR #102 — never "No PR selected."
+	await wait(5);
+	const enterFrame = lastFrame();
+	assert.doesNotMatch(enterFrame, /No PR selected\./);
+	assert.match(enterFrame, /acme\/web#102: Second PR beta/);
+	assert.match(enterFrame, /Check timeout handling/);
+
+	// Arrow down inside findings selects the second finding
+	fakeInput.write("\x1b[B");
+	await wait(5);
+	assert.match(lastFrame(), /f-2: Update docstring/);
+
+	// Switch to 4:Changes -> triggers on-demand getAgentChanges without blocking
+	fakeInput.write("4");
+	await wait(40);
+	assert.deepEqual(changesCalls, ["acme/web#102"]);
+
+	// Leave detail view via Escape (must respond promptly within ~50ms, not Node's 500ms default)
+	fakeInput.write("\x1b");
+	await wait(80);
+	assert.match(lastFrame(), /First PR alpha/);
+
+	fakeInput.write("q");
+	const exitAction = await tuiPromise;
+	assert.equal(exitAction, "quit");
+
+	// Verify getPrDetails never ran git worktree inspection during navigation/enter
+	assert.ok(detailCalls.length > 0);
+	assert.ok(detailCalls.every((c) => c.includeWorktreeChanges === false));
+	// Verify watchPr was NOT duplicated for the same PR
+	assert.deepEqual(watchCalls, ["acme/web#102"]);
 });
