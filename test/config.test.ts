@@ -1,0 +1,489 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import {
+	collectAvailableModels,
+	createConfiguredModels,
+	detectModelFromEnv,
+	loadConfigFile,
+	loadShepherdRuntimeConfig,
+	parseCliConfig,
+	writeStarterConfig,
+	type ShepherdConfig,
+} from "../src/config.ts";
+import { shouldAutoReviewPr } from "../src/extension.ts";
+import type { GitHubAdapter, GitHubPrSummary, PrDiffResult } from "../src/git.ts";
+import { PrShepherd } from "../src/shepherd.ts";
+import { ShepherdRegistryDoc } from "../src/state.ts";
+import { createTempGitRepo, waitUntil } from "./helpers.ts";
+
+test("Pi models.json loader: registers hai-proxy and hai-proxy-openai with mixed APIs and default model", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-pi-config-"));
+	try {
+		await fs.writeFile(
+			path.join(tmpDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"hai-proxy": {
+						baseUrl: "http://localhost:6655/anthropic",
+						apiKey: "test-proxy-key",
+						api: "anthropic-messages",
+						compat: { supportsEagerToolInputStreaming: false },
+						models: [
+							{ id: "anthropic--claude-4.6-sonnet", reasoning: true, input: ["text", "image"], contextWindow: 1000000, maxTokens: 64000 },
+						],
+					},
+					"hai-proxy-openai": {
+						baseUrl: "http://localhost:6655/openai/v1",
+						apiKey: "test-proxy-key",
+						api: "openai-completions",
+						models: [
+							{ id: "gpt-5.6-luna", input: ["text", "image"], maxTokensField: "max_completion_tokens" },
+							{ id: "gpt-6-astra", api: "openai-responses", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 100000 },
+						],
+					},
+				},
+			}),
+		);
+		await fs.writeFile(
+			path.join(tmpDir, "settings.json"),
+			JSON.stringify({
+				defaultProvider: "hai-proxy",
+				defaultModel: "anthropic--claude-4.6-sonnet",
+				defaultThinkingLevel: "medium",
+				enabledModels: ["hai-proxy/anthropic--claude-4.6-sonnet", "hai-proxy-openai/gpt-6-astra"],
+			}),
+		);
+		await fs.writeFile(
+			path.join(tmpDir, "auth.json"),
+			JSON.stringify({
+				"github-copilot": { type: "oauth", refresh: "r", access: "a", expires: Date.now() + 60_000 },
+			}),
+		);
+		await fs.writeFile(path.join(tmpDir, "APPEND_SYSTEM.md"), "Use short sentences and active voice.\n");
+
+		const { models, piConfig } = createConfiguredModels({ piAgentDir: tmpDir, env: {} });
+		assert.deepEqual(piConfig.loadedProviders, ["hai-proxy", "hai-proxy-openai"]);
+		assert.deepEqual(piConfig.authProviders, ["github-copilot"]);
+		assert.deepEqual(piConfig.defaultModel, { provider: "hai-proxy", modelId: "anthropic--claude-4.6-sonnet" });
+		assert.equal(piConfig.defaultThinkingLevel, "medium");
+		assert.deepEqual(piConfig.enabledModels, ["hai-proxy/anthropic--claude-4.6-sonnet", "hai-proxy-openai/gpt-6-astra"]);
+		assert.equal(piConfig.appendSystem, "Use short sentences and active voice.");
+
+		const sonnet = models.getModel("hai-proxy", "anthropic--claude-4.6-sonnet");
+		assert.ok(sonnet);
+		assert.equal(sonnet.api, "anthropic-messages");
+		assert.equal(sonnet.baseUrl, "http://localhost:6655/anthropic");
+		assert.equal((sonnet.compat as Record<string, unknown> | undefined)?.supportsEagerToolInputStreaming, false);
+
+		const luna = models.getModel("hai-proxy-openai", "gpt-5.6-luna");
+		assert.equal(luna?.api, "openai-completions");
+		assert.equal((luna?.compat as Record<string, unknown> | undefined)?.maxTokensField, "max_completion_tokens");
+
+		const astra = models.getModel("hai-proxy-openai", "gpt-6-astra");
+		assert.equal(astra?.api, "openai-responses");
+
+		const auth = await models.getAuth("hai-proxy");
+		assert.equal(auth?.auth.apiKey, "test-proxy-key");
+
+		const detected = detectModelFromEnv({}, piConfig, models);
+		assert.equal(detected.configured, true);
+		assert.deepEqual(detected.model, { provider: "hai-proxy", modelId: "anthropic--claude-4.6-sonnet" });
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+test("config.toml full model config: [providers.*], thinking_level, enabled_models, and pi_agent_dir boot order", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-model-cfg-"));
+	try {
+		const fakePiDir = path.join(tmpDir, "custom-pi-agent");
+		await fs.mkdir(fakePiDir, { recursive: true });
+		await fs.writeFile(
+			path.join(fakePiDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"pi-proxy": {
+						baseUrl: "https://pi-proxy.example/v1",
+						apiKey: "PI_PROXY_KEY",
+						api: "openai-completions",
+						models: [{ id: "pi-model-1", name: "Pi Model 1", reasoning: true }],
+					},
+				},
+			}),
+			"utf8",
+		);
+		await fs.writeFile(
+			path.join(fakePiDir, "settings.json"),
+			JSON.stringify({
+				defaultProvider: "pi-proxy",
+				defaultModel: "pi-model-1",
+				defaultThinkingLevel: "low",
+				enabledModels: ["pi-proxy/pi-model-1"],
+			}),
+			"utf8",
+		);
+
+		const xdgConfigHome = path.join(tmpDir, "xdg-config");
+		const cfgDir = path.join(xdgConfigHome, "pr-shepherd");
+		await fs.mkdir(cfgDir, { recursive: true });
+		const cfgPath = path.join(cfgDir, "config.toml");
+		await fs.writeFile(
+			cfgPath,
+			[
+				`pi_agent_dir = ${JSON.stringify(fakePiDir)}`,
+				`model = "my-proxy/claude-sonnet-4-6"`,
+				`thinking_level = "medium"`,
+				`enabled_models = ["my-proxy/claude-sonnet-4-6", "shorthand/fast-model"]`,
+				``,
+				`[providers.my-proxy]`,
+				`base_url = "https://my-proxy.example/v1"`,
+				`api_key = "MY_PROXY_API_KEY"`,
+				`api = "anthropic-messages"`,
+				``,
+				`[[providers.my-proxy.models]]`,
+				`id = "claude-sonnet-4-6"`,
+				`name = "Claude 4.6 Sonnet"`,
+				`reasoning = true`,
+				`context_window = 200000`,
+				`max_tokens = 16384`,
+				`cost = { input = 3, output = 15, cache_read = 0.3, cache_write = 3.75 }`,
+				``,
+				`[providers.shorthand]`,
+				`base_url = "https://shorthand.example/v1"`,
+				`api_key = "SHORTHAND_KEY"`,
+				`models = ["fast-model"]`,
+			].join("\n"),
+			"utf8",
+		);
+
+		const env: NodeJS.ProcessEnv = {
+			XDG_CONFIG_HOME: xdgConfigHome,
+			HOME: tmpDir,
+			MY_PROXY_API_KEY: "secret-proxy-token",
+			SHORTHAND_KEY: "secret-shorthand-token",
+		};
+
+		// 1) loadShepherdRuntimeConfig loads config.toml first -> picks up pi_agent_dir AND [providers.*]
+		const rt = loadShepherdRuntimeConfig([], env);
+		assert.equal(rt.piConfig.agentDir, fakePiDir);
+		assert.ok(rt.piConfig.loadedProviders.includes("pi-proxy"), "loads pi_agent_dir providers");
+		assert.ok(rt.piConfig.loadedProviders.includes("my-proxy"), "loads config.toml providers");
+		assert.ok(rt.piConfig.loadedProviders.includes("shorthand"), "loads shorthand provider");
+		assert.deepEqual(rt.piConfig.configProviders, ["my-proxy", "shorthand"]);
+
+		assert.deepEqual(rt.config.model, { provider: "my-proxy", modelId: "claude-sonnet-4-6" });
+		assert.equal(rt.config.explicitModel, true);
+		assert.equal(rt.config.thinkingLevel, "medium");
+		assert.deepEqual(rt.config.enabledModels, [
+			"my-proxy/claude-sonnet-4-6",
+			"shorthand/fast-model",
+			"pi-proxy/pi-model-1",
+		]);
+		assert.deepEqual(rt.config.customProviders, ["my-proxy", "shorthand"]);
+		assert.equal(rt.detection.configured, true);
+
+		// Verify registered model metadata from [providers.my-proxy]
+		const registered = rt.models.getModel("my-proxy", "claude-sonnet-4-6");
+		assert.ok(registered, "custom provider model should be registered in Models registry");
+		assert.equal(registered.api, "anthropic-messages");
+		assert.equal(registered.reasoning, true);
+		assert.equal(registered.contextWindow, 200000);
+		assert.equal(registered.maxTokens, 16384);
+		assert.equal(registered.cost.input, 3);
+		assert.equal(registered.cost.cacheRead, 0.3);
+
+		// Verify string shorthand provider model
+		const shorthandModel = rt.models.getModel("shorthand", "fast-model");
+		assert.ok(shorthandModel, "shorthand model should be registered");
+		assert.equal(shorthandModel.api, "openai-completions");
+
+		// 2) collectAvailableModels pins enabled_models first and tags config.toml providers
+		const available = await collectAvailableModels(rt.models, rt.piConfig, rt.config.model);
+		assert.equal(available[0]?.provider, "my-proxy");
+		assert.equal(available[0]?.modelId, "claude-sonnet-4-6");
+		assert.ok(available[0]?.tag.startsWith("enabled · "), `expected enabled tag, got: ${available[0]?.tag}`);
+		assert.equal(available[1]?.provider, "shorthand");
+		assert.equal(available[1]?.modelId, "fast-model");
+		// pi-proxy/pi-model-1 from pi_agent_dir's settings.json enabledModels should also be present
+		assert.ok(available.some((m) => m.provider === "pi-proxy" && m.modelId === "pi-model-1"));
+
+		// 3) Env and CLI overrides for thinking_level and model
+		const envOverride = loadShepherdRuntimeConfig([], {
+			...env,
+			PR_SHEPHERD_THINKING_LEVEL: "xhigh",
+		});
+		assert.equal(envOverride.config.thinkingLevel, "xhigh");
+
+		const cliOverride = loadShepherdRuntimeConfig(
+			["--thinking", "high", "--model", "shorthand/fast-model"],
+			{ ...env, PR_SHEPHERD_THINKING_LEVEL: "xhigh" },
+		);
+		assert.equal(cliOverride.config.thinkingLevel, "high");
+		assert.deepEqual(cliOverride.config.model, { provider: "shorthand", modelId: "fast-model" });
+
+		// 4) writeStarterConfig round-trips model, thinking_level, enabled_models
+		const starterPath = path.join(tmpDir, "starter.toml");
+		writeStarterConfig(starterPath, rt.config);
+		const reloaded = loadConfigFile({ configPath: starterPath }).data;
+		assert.equal(reloaded.model, "my-proxy/claude-sonnet-4-6");
+		assert.equal(reloaded.thinkingLevel, "medium");
+		assert.deepEqual(reloaded.enabledModels, [
+			"my-proxy/claude-sonnet-4-6",
+			"shorthand/fast-model",
+			"pi-proxy/pi-model-1",
+		]);
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+test("config.toml parses [filters] and shouldAutoReviewPr evaluates author/label/auto_review rules", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-filters-cfg-"));
+	try {
+		const cfgPath = path.join(tmpDir, "config.toml");
+		await fs.writeFile(
+			cfgPath,
+			[
+				"[filters]",
+				"auto_review = false",
+				'ignore_authors = ["dependabot[bot]", "Renovate[bot]"]',
+				'include_authors = ["alice", "bob"]',
+				'include_labels = ["needs-review"]',
+				'ignore_labels = ["wip", "do-not-review"]',
+			].join("\n"),
+			"utf8",
+		);
+
+		const loaded = loadConfigFile({ configPath: cfgPath, env: {} });
+		assert.deepEqual(loaded.data.filters, {
+			autoReview: false,
+			ignoreAuthors: ["dependabot[bot]", "Renovate[bot]"],
+			includeAuthors: ["alice", "bob"],
+			includeLabels: ["needs-review"],
+			ignoreLabels: ["wip", "do-not-review"],
+		});
+
+		const parsedOverride = parseCliConfig(["--config", cfgPath, "--auto-review"], {});
+		assert.equal(parsedOverride.config.filters?.autoReview, true);
+		assert.deepEqual(parsedOverride.config.filters?.ignoreAuthors, ["dependabot[bot]", "Renovate[bot]"]);
+
+		// Unit checks on shouldAutoReviewPr
+		assert.equal(shouldAutoReviewPr({ author: "alice" }, { autoReview: false }).autoReview, false);
+		assert.equal(
+			shouldAutoReviewPr({ author: "Dependabot[bot]" }, { ignoreAuthors: ["dependabot[bot]"] }).autoReview,
+			false,
+		);
+		assert.equal(
+			shouldAutoReviewPr({ author: "charlie" }, { includeAuthors: ["alice", "bob"] }).autoReview,
+			false,
+		);
+		assert.equal(
+			shouldAutoReviewPr({ author: "Alice" }, { includeAuthors: ["alice", "bob"] }).autoReview,
+			true,
+		);
+		assert.equal(
+			shouldAutoReviewPr({ author: "alice", labels: ["bug", "WIP"] }, { ignoreLabels: ["wip"] }).autoReview,
+			false,
+		);
+		assert.equal(
+			shouldAutoReviewPr({ author: "alice", labels: ["bug"] }, { includeLabels: ["needs-review"] }).autoReview,
+			false,
+		);
+		assert.equal(
+			shouldAutoReviewPr({ author: "alice", labels: ["Needs-Review"] }, { includeLabels: ["needs-review"] })
+				.autoReview,
+			true,
+		);
+
+		// Starter config writes [filters] cleanly and round-trips through loadConfigFile
+		const starterPath = path.join(tmpDir, "starter.toml");
+		writeStarterConfig(starterPath, parsedOverride.config);
+		const roundTripped = loadConfigFile({ configPath: starterPath, env: {} });
+		assert.equal(roundTripped.data.filters?.autoReview, true);
+		assert.deepEqual(roundTripped.data.filters?.ignoreLabels, ["wip", "do-not-review"]);
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+test("PR Shepherd: setThinkingLevel persists to SQLite, updates conversations, and reports configSources with override precedence", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-thinking-"));
+	try {
+		const repoPath = path.join(tmpDir, "repo");
+		await fs.mkdir(repoPath, { recursive: true });
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		// 1) Check parseCliConfig configSources tracking across config.toml, env, and cli
+		const cfgPath = path.join(tmpDir, "config.toml");
+		await fs.writeFile(
+			cfgPath,
+			['model = "faux/reviewer-1"', 'thinking_level = "low"', "post_comments = false"].join("\n"),
+			"utf8",
+		);
+		const fromToml = parseCliConfig(["--config", cfgPath], {});
+		assert.equal(fromToml.config.configSources?.model, "config.toml");
+		assert.equal(fromToml.config.configSources?.thinkingLevel, "config.toml");
+		assert.equal(fromToml.config.configSources?.postComments, "config.toml");
+		assert.equal(fromToml.config.explicitThinkingLevel, true);
+
+		const fromEnv = parseCliConfig(["--config", cfgPath], {
+			PR_SHEPHERD_THINKING_LEVEL: "high",
+			PR_SHEPHERD_POST_COMMENTS: "1",
+		});
+		assert.equal(fromEnv.config.thinkingLevel, "high");
+		assert.equal(fromEnv.config.configSources?.thinkingLevel, "env");
+		assert.equal(fromEnv.config.configSources?.postComments, "env");
+
+		const fromCli = parseCliConfig(
+			["--config", cfgPath, "--thinking", "xhigh", "--model", "faux/reviewer-1", "--no-comment"],
+			{ PR_SHEPHERD_THINKING_LEVEL: "high" },
+		);
+		assert.equal(fromCli.config.thinkingLevel, "xhigh");
+		assert.equal(fromCli.config.configSources?.thinkingLevel, "cli");
+		assert.equal(fromCli.config.configSources?.model, "cli");
+		assert.equal(fromCli.config.configSources?.postComments, "cli");
+
+		// 2) Runtime setThinkingLevel persists across restart and updates PR conversations
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return [
+					{
+						number: 11,
+						title: "Thinking test PR",
+						author: "alice",
+						url: "https://github.com/acme/demo/pull/11",
+						baseRefName: "main",
+						headRefName: "feat/think",
+						headRefOid: "sha-think-1",
+						isDraft: false,
+						updatedAt: "2026-12-01T10:00:00Z",
+					},
+				];
+			},
+			async ensureWorktree() {
+				const wt = path.join(worktreesDir, "acme_demo-pr-11");
+				await fs.mkdir(wt, { recursive: true });
+				return wt;
+			},
+			async getPrDiff({ baseRef, headSha }) {
+				return { mode: "full", range: `${baseRef}..${headSha}`, changedFiles: "M a.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "All green";
+			},
+			async postReview() {
+				return "Posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const makeModels = () => {
+			const faux = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+			const models = createModels();
+			models.setProvider(faux.provider);
+			faux.setResponses([fauxAssistantMessage("Reviewed #11")]);
+			return models;
+		};
+
+		const s1 = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models: makeModels(),
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			await waitUntil(async () => (await s1.listPrs(BACKGROUND_CONTEXT)).length === 1);
+			await s1.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			assert.equal(s1.getThinkingLevel(), undefined);
+			assert.equal(s1.getConfigSources().thinkingLevel, "auto");
+
+			await s1.setThinkingLevel("high", BACKGROUND_CONTEXT);
+			assert.equal(s1.getThinkingLevel(), "high");
+			assert.equal(s1.getConfigSources().thinkingLevel, "sqlite (persisted override)");
+		} finally {
+			await s1.close(BACKGROUND_CONTEXT);
+		}
+
+		// 3) Restart without explicit thinkingLevel -> restores "high" from SQLite
+		const s2 = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [],
+				},
+				models: makeModels(),
+				adapter,
+				startPoller: false,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			assert.equal(s2.getThinkingLevel(), "high");
+			assert.equal(s2.getConfigSources().thinkingLevel, "sqlite (persisted override)");
+		} finally {
+			await s2.close(BACKGROUND_CONTEXT);
+		}
+
+		// 4) Restart with explicit CLI thinkingLevel -> overrides SQLite
+		const s3 = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					thinkingLevel: "minimal",
+					explicitThinkingLevel: true,
+					configSources: { model: "auto", thinkingLevel: "cli", postComments: "auto" },
+					initialRepos: [],
+				},
+				models: makeModels(),
+				adapter,
+				startPoller: false,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			assert.equal(s3.getThinkingLevel(), "minimal");
+			assert.equal(s3.getConfigSources().thinkingLevel, "cli");
+
+			// Clearing thinking level resets it back to undefined
+			await s3.setThinkingLevel(undefined, BACKGROUND_CONTEXT);
+			assert.equal(s3.getThinkingLevel(), undefined);
+		} finally {
+			await s3.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

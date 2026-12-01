@@ -1,0 +1,459 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import type { LiveState, UsageState } from "@earendil-works/pi-durable";
+import type { ShepherdConfig } from "../src/config.ts";
+import { checkBlockedBashCommand, isDirectGitPushCommand } from "../src/extension.ts";
+import {
+	extractFailureLogSnippet,
+	parseActionsRunAndJob,
+	runCmd,
+	summarizeStatusCheckRollup,
+	type GitHubAdapter,
+	type GitHubPrSummary,
+	type PrDiffResult,
+} from "../src/git.ts";
+import { resetNotificationDedupeCache, sendDesktopNotification } from "../src/notify.ts";
+import { extractLiveDetail, PrShepherd, resolvePrUrl, summarizeUsageState } from "../src/shepherd.ts";
+import { createTempGitRepo, waitUntil } from "./helpers.ts";
+
+test("PR Shepherd helpers: extractLiveDetail and resolvePrUrl", () => {
+	assert.equal(extractLiveDetail(undefined), undefined);
+	assert.equal(
+		extractLiveDetail({
+			tools: [{ callId: "c0", name: "bash", status: "running", output: "stale" }],
+		} as unknown as LiveState),
+		undefined,
+	);
+
+	const activeRun = { taskId: 1, inputs: [], turns: 1 };
+
+	// Prefers running tool output
+	const withToolOutput = {
+		run: activeRun,
+		tools: [
+			{ callId: "c1", name: "bash", status: "running", output: "line 1\nRunning go test ./...\nPASS ok pkg/auth\n\n" },
+		],
+	} as unknown as LiveState;
+	assert.equal(extractLiveDetail(withToolOutput), "bash: PASS ok pkg/auth");
+
+	// Falls back to streaming assistant text
+	const withStreamingText = {
+		run: activeRun,
+		generation: {
+			attempt: 1,
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "Checking diff...\nFound potential race condition in worker loop." }],
+			},
+		},
+	} as unknown as LiveState;
+	assert.equal(extractLiveDetail(withStreamingText), "Found potential race condition in worker loop.");
+
+	// Falls back to streaming thinking block
+	const withThinking = {
+		run: activeRun,
+		generation: {
+			attempt: 1,
+			message: {
+				role: "assistant",
+				content: [{ type: "thinking", thinking: "Need to verify mutex lock order\nin shutdown handler" }],
+			},
+		},
+	} as unknown as LiveState;
+	assert.equal(extractLiveDetail(withThinking), "thinking: in shutdown handler");
+
+	// Falls back to retry error
+	const withRetry = {
+		run: activeRun,
+		generation: {
+			attempt: 2,
+			retry: { at: Date.now() + 5000, error: "429 rate limited" },
+		},
+	} as unknown as LiveState;
+	assert.equal(extractLiveDetail(withRetry), "retry: 429 rate limited");
+
+	// resolvePrUrl uses explicit URL or falls back to canonical GitHub PR URL
+	assert.equal(
+		resolvePrUrl({ ownerRepo: "acme/demo", number: 42, url: "https://github.com/acme/demo/pull/42" }),
+		"https://github.com/acme/demo/pull/42",
+	);
+	assert.equal(
+		resolvePrUrl({ ownerRepo: "acme/demo", number: 42, url: "" }),
+		"https://github.com/acme/demo/pull/42",
+	);
+
+	// summarizeUsageState aggregates models + tools and sorts by cost desc
+	const usageSummary = summarizeUsageState({
+		models: {
+			"anthropic/claude-sonnet": {
+				input: 1000,
+				output: 500,
+				cacheRead: 200,
+				cacheWrite: 0,
+				totalTokens: 1700,
+				cost: { input: 0.003, output: 0.0075, cacheRead: 0.0001, cacheWrite: 0, total: 0.0106 },
+			},
+			"openai/gpt-5": {
+				input: 2000,
+				output: 1000,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 3000,
+				cost: { input: 0.01, output: 0.03, cacheRead: 0, cacheWrite: 0, total: 0.04 },
+			},
+		},
+		tools: {},
+	} as unknown as UsageState);
+	assert.equal(usageSummary.inputTokens, 3000);
+	assert.equal(usageSummary.outputTokens, 1500);
+	assert.equal(usageSummary.cacheReadTokens, 200);
+	assert.equal(usageSummary.totalTokens, 4700);
+	assert.ok(Math.abs(usageSummary.totalCost - 0.0506) < 1e-9);
+	assert.deepEqual(
+		usageSummary.byModel.map((m) => m.model),
+		["openai/gpt-5", "anthropic/claude-sonnet"],
+	);
+});
+test("PR Shepherd CI helpers & failure investigation: rollup parsing, log extraction, and getPrCiStatus", async () => {
+	const rollupFail = summarizeStatusCheckRollup([
+		{ __typename: "CheckRun", name: "lint", status: "COMPLETED", conclusion: "SUCCESS" },
+		{ __typename: "CheckRun", name: "unit-tests", status: "COMPLETED", conclusion: "FAILURE" },
+		{ __typename: "StatusContext", context: "deploy-preview", state: "PENDING" },
+	]);
+	assert.equal(rollupFail.ciOverall, "fail");
+	assert.equal(rollupFail.ciFailedCount, 1);
+	assert.deepEqual(rollupFail.ciFailedNames, ["unit-tests"]);
+
+	const rollupPending = summarizeStatusCheckRollup([
+		{ __typename: "CheckRun", name: "lint", status: "COMPLETED", conclusion: "SUCCESS" },
+		{ __typename: "CheckRun", name: "build", status: "IN_PROGRESS", conclusion: "" },
+	]);
+	assert.equal(rollupPending.ciOverall, "pending");
+
+	const rollupPass = summarizeStatusCheckRollup([
+		{ __typename: "CheckRun", name: "lint", status: "COMPLETED", conclusion: "SUCCESS" },
+	]);
+	assert.equal(rollupPass.ciOverall, "pass");
+
+	assert.deepEqual(
+		parseActionsRunAndJob("https://github.com/acme/demo/actions/runs/987654/job/123456"),
+		{ runId: "987654", jobId: "123456" },
+	);
+	assert.deepEqual(parseActionsRunAndJob("https://github.com/acme/demo/actions/runs/987654"), {
+		runId: "987654",
+	});
+
+	const cleanedLog = extractFailureLogSnippet(
+		[
+			"test-job\tRun tests\t2026-11-30T12:00:01.000Z \x1b[32mPASS\x1b[0m src/a.test.ts",
+			"test-job\tRun tests\t2026-11-30T12:00:02.000Z \x1b[31mFAIL\x1b[0m src/auth.test.ts",
+			"test-job\tRun tests\t2026-11-30T12:00:02.100Z AssertionError: expected false to equal true",
+			"test-job\tRun tests\t2026-11-30T12:00:02.200Z ##[error]Process completed with exit code 1.",
+		].join("\n"),
+	);
+	assert.equal(cleanedLog.includes("\x1b["), false);
+	assert.equal(cleanedLog.includes("2026-11-30T"), false);
+	assert.ok(cleanedLog.includes("FAIL src/auth.test.ts"));
+	assert.ok(cleanedLog.includes("AssertionError: expected false to equal true"));
+
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-ci-"));
+	try {
+		const { repoPath, initialSha, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return [
+					{
+						number: 305,
+						title: "Failing CI PR",
+						author: "alice",
+						url: "https://github.com/acme/demo/pull/305",
+						baseRefName: "main",
+						headRefName: "feat/ci-break",
+						headRefOid: prSha,
+						isDraft: false,
+						updatedAt: "2026-11-30T13:00:00Z",
+						ciOverall: "fail",
+						ciFailedCount: 1,
+						ciFailedNames: ["unit-tests"],
+					},
+				];
+			},
+			async ensureWorktree() {
+				return repoPath;
+			},
+			async getPrDiff() {
+				return { mode: "full", range: `${initialSha}..${prSha}`, changedFiles: "auth.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "unit-tests FAIL";
+			},
+			async getPrCiStatus() {
+				return {
+					overall: "fail",
+					total: 2,
+					passed: 1,
+					failed: 1,
+					pending: 0,
+					fetchedAt: Date.now(),
+					checks: [
+						{
+							name: "unit-tests",
+							bucket: "fail",
+							state: "FAILURE",
+							workflow: "CI",
+							link: "https://github.com/acme/demo/actions/runs/987654/job/123456",
+							runId: "987654",
+							jobId: "123456",
+							failureLog: "FAIL src/auth.test.ts\nAssertionError: debug bypass still active",
+						},
+						{
+							name: "lint",
+							bucket: "pass",
+							state: "SUCCESS",
+							workflow: "CI",
+						},
+					],
+				};
+			},
+			async postReview() {
+				return "posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "ci-fixer" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+
+		let sawCiFailureLogInAgentPrompt = false;
+		faux.setResponses([
+			fauxAssistantMessage("Initial review complete."),
+			(transcript) => {
+				sawCiFailureLogInAgentPrompt = JSON.stringify(transcript.messages).includes(
+					"AssertionError: debug bypass still active",
+				);
+				return fauxAssistantMessage("Found root cause of CI failure.");
+			},
+		]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "ci-fixer" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 1);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+			assert.equal(rows[0]!.ref.ciOverall, "fail");
+			assert.equal(rows[0]!.ref.ciFailedCount, 1);
+
+			const { ciStatus } = await shepherd.getPrCiStatus("305", { refresh: true, includeLogs: true }, BACKGROUND_CONTEXT);
+			assert.equal(ciStatus.overall, "fail");
+			assert.equal(ciStatus.checks[0]!.name, "unit-tests");
+			assert.ok(ciStatus.checks[0]!.failureLog?.includes("debug bypass still active"));
+
+			// Persisted in PrStateDoc so getPrDetails immediately includes it
+			const details = await shepherd.getPrDetails("305", BACKGROUND_CONTEXT);
+			assert.equal(details.ciStatus?.failed, 1);
+			assert.ok(details.ciStatus?.checks[0]!.failureLog?.includes("debug bypass still active"));
+
+			// investigateCiFailure sends the failure log to the agent
+			await shepherd.investigateCiFailure("305", BACKGROUND_CONTEXT);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+			assert.equal(sawCiFailureLogInAgentPrompt, true);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+test("runCmd enforces subprocess timeouts and honors AbortSignal", async () => {
+	// 1) Normal fast command succeeds
+	const ok = await runCmd(process.execPath, ["-e", "console.log('hello')"], process.cwd(), { timeoutMs: 5_000 });
+	assert.equal(ok.exitCode, 0);
+	assert.equal(ok.stdout.trim(), "hello");
+
+	// 2) Timeout kills stalled subprocess and reports clear timeout message (even with allowExitCodes)
+	await assert.rejects(
+		() =>
+			runCmd(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], process.cwd(), {
+				timeoutMs: 120,
+				allowExitCodes: [0, 1],
+			}),
+		/timed out after \d+s/,
+	);
+
+	// 3) Pre-aborted signal immediately aborts without spawning
+	const preAborted = new AbortController();
+	preAborted.abort();
+	await assert.rejects(
+		() => runCmd(process.execPath, ["-e", "console.log('never')"], process.cwd(), { signal: preAborted.signal }),
+		/aborted/,
+	);
+
+	// 4) In-flight abort terminates running subprocess
+	const inflight = new AbortController();
+	setTimeout(() => inflight.abort(), 80);
+	await assert.rejects(
+		() =>
+			runCmd(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], process.cwd(), {
+				timeoutMs: 10_000,
+				signal: inflight.signal,
+			}),
+		/aborted/,
+	);
+});
+test("checkBlockedBashCommand blocks direct/wrapped git push and mutating gh commands while allowing safe reads", () => {
+	// Direct & wrapped git push -> blocked
+	assert.equal(isDirectGitPushCommand("git push origin main"), true);
+	assert.equal(isDirectGitPushCommand("git -C /tmp/repo push --force-with-lease"), true);
+	assert.equal(isDirectGitPushCommand("FOO=1 env git push"), true);
+	assert.equal(isDirectGitPushCommand('sh -c "git push origin feat/x"'), true);
+	assert.equal(isDirectGitPushCommand("bash -lc 'npm test && git push'"), true);
+	assert.equal(isDirectGitPushCommand("echo $(git push origin HEAD)"), true);
+	assert.equal(isDirectGitPushCommand("/usr/bin/git push"), true);
+
+	// Safe git & shell commands mentioning "push" in strings -> allowed
+	assert.equal(checkBlockedBashCommand('git commit -m "avoid direct git push"'), undefined);
+	assert.equal(checkBlockedBashCommand('echo "do not run git push"'), undefined);
+	assert.equal(checkBlockedBashCommand("git status && git diff"), undefined);
+	assert.equal(checkBlockedBashCommand("npm test"), undefined);
+
+	// Mutating gh commands -> blocked
+	assert.ok(checkBlockedBashCommand("gh pr review 42 --approve"));
+	assert.ok(checkBlockedBashCommand("gh pr comment 42 --body 'LGTM'"));
+	assert.ok(checkBlockedBashCommand("gh pr merge 42 --squash"));
+	assert.ok(checkBlockedBashCommand("gh pr close 42"));
+	assert.ok(checkBlockedBashCommand("gh pr edit 42 --title foo"));
+	assert.ok(checkBlockedBashCommand("gh issue comment 10 --body hi"));
+	assert.ok(checkBlockedBashCommand("gh api repos/acme/demo/pulls/42/reviews -X POST"));
+	assert.ok(checkBlockedBashCommand("gh api repos/acme/demo/pulls/42/comments -f body=hi"));
+	assert.ok(checkBlockedBashCommand('bash -c "gh pr review 42 --comment -b hi"'));
+
+	// Read-only gh commands -> allowed
+	assert.equal(checkBlockedBashCommand("gh pr view 42 --json title"), undefined);
+	assert.equal(checkBlockedBashCommand("gh pr checks 42"), undefined);
+	assert.equal(checkBlockedBashCommand("gh pr diff 42"), undefined);
+	assert.equal(checkBlockedBashCommand("gh run view 12345 --log-failed"), undefined);
+	assert.equal(checkBlockedBashCommand("gh api repos/acme/demo/pulls/42"), undefined);
+	assert.equal(checkBlockedBashCommand("gh api repos/acme/demo/pulls/42 -X GET"), undefined);
+});
+test("sendDesktopNotification supports macOS osascript, Linux notify-send, deduping, and error swallowing", () => {
+	resetNotificationDedupeCache();
+	const calls: Array<{ file: string; args: readonly string[] }> = [];
+	let bells = 0;
+	let fakeNow = 10_000;
+
+	// 1) macOS passes title/message safely via argv (no shell/AppleScript injection even with quotes/backticks/$())
+	const sentDarwin = sendDesktopNotification({
+		title: 'PR "Shepherd" $(whoami)',
+		message: 'Approval on #42: fix `auth`\nline 2',
+		platform: "darwin",
+		bell: true,
+		writeBell: () => {
+			bells += 1;
+		},
+		now: () => fakeNow,
+		runner: (file, args) => {
+			calls.push({ file, args });
+		},
+	});
+	assert.equal(sentDarwin, true);
+	assert.equal(bells, 1);
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0]!.file, "osascript");
+	assert.equal(calls[0]!.args[calls[0]!.args.length - 2], "Approval on #42: fix `auth` line 2");
+	assert.equal(calls[0]!.args[calls[0]!.args.length - 1], 'PR "Shepherd" $(whoami)');
+
+	// 2) Duplicate notification within dedupeWindowMs is suppressed
+	fakeNow += 1_000;
+	const deduped = sendDesktopNotification({
+		title: 'PR "Shepherd" $(whoami)',
+		message: 'Approval on #42: fix `auth`\nline 2',
+		platform: "darwin",
+		bell: true,
+		writeBell: () => {
+			bells += 1;
+		},
+		now: () => fakeNow,
+		runner: (file, args) => {
+			calls.push({ file, args });
+		},
+	});
+	assert.equal(deduped, false);
+	assert.equal(bells, 1);
+	assert.equal(calls.length, 1);
+
+	// 3) Linux uses notify-send with `--` separator
+	fakeNow += 10_000;
+	const sentLinux = sendDesktopNotification({
+		title: "PR Shepherd",
+		message: "-dangerous-flag-looking-message",
+		platform: "linux",
+		bell: false,
+		writeBell: () => {
+			bells += 1;
+		},
+		now: () => fakeNow,
+		runner: (file, args) => {
+			calls.push({ file, args });
+		},
+	});
+	assert.equal(sentLinux, true);
+	assert.equal(bells, 1);
+	assert.equal(calls.length, 2);
+	assert.equal(calls[1]!.file, "notify-send");
+	assert.deepEqual(calls[1]!.args, ["--", "PR Shepherd", "-dangerous-flag-looking-message"]);
+
+	// 4) Sync throws and rejected promises from runner are swallowed safely
+	fakeNow += 10_000;
+	assert.doesNotThrow(() => {
+		sendDesktopNotification({
+			title: "PR Shepherd",
+			message: "sync error test",
+			platform: "darwin",
+			bell: false,
+			now: () => fakeNow,
+			runner: () => {
+				throw new Error("osascript missing");
+			},
+		});
+		sendDesktopNotification({
+			title: "PR Shepherd",
+			message: "async error test",
+			platform: "linux",
+			bell: false,
+			now: () => fakeNow,
+			runner: () => Promise.reject(new Error("notify-send missing")),
+		});
+	});
+});

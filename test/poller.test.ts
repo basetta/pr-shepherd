@@ -1,0 +1,750 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import type { ShepherdConfig } from "../src/config.ts";
+import { runCmd, type GitHubAdapter, type GitHubPrSummary, type PrDiffResult } from "../src/git.ts";
+import { PrShepherd } from "../src/shepherd.ts";
+import { PrStateDoc } from "../src/state.ts";
+import { createTempGitRepo, waitUntil } from "./helpers.ts";
+
+test("PR Shepherd: poller removes closed/merged PRs, aborts parked approvals, and updates open PR metadata", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-closed-"));
+	try {
+		const { repoPath, initialSha, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		let openPrs: GitHubPrSummary[] = [
+			{
+				number: 209,
+				title: "Will be closed",
+				author: "alice",
+				url: "https://github.com/acme/demo/pull/209",
+				baseRefName: "main",
+				headRefName: "feat/closed-soon",
+				headRefOid: prSha,
+				isDraft: false,
+				updatedAt: "2026-11-30T11:00:00Z",
+			},
+			{
+				number: 210,
+				title: "Stays open",
+				author: "bob",
+				url: "https://github.com/acme/demo/pull/210",
+				baseRefName: "main",
+				headRefName: "feat/stays-open",
+				headRefOid: prSha,
+				isDraft: false,
+				updatedAt: "2026-11-30T11:05:00Z",
+			},
+		];
+
+		const closedPrCalls: Array<{ prNumber: number; comment?: string; deleteBranch?: boolean }> = [];
+
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return openPrs;
+			},
+			async ensureWorktree() {
+				return repoPath;
+			},
+			async getPrDiff() {
+				return { mode: "full", range: `${initialSha}..${prSha}`, changedFiles: "auth.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "OK";
+			},
+			async postReview() {
+				return "posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+			async closePr({ prNumber, comment, deleteBranch }) {
+				closedPrCalls.push({ prNumber, comment, deleteBranch });
+				openPrs = openPrs.filter((p) => p.number !== prNumber);
+				return `Closed PR #${prNumber}`;
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+
+		// PR #209 parks on post_github_review; PR #210 finishes normally
+		faux.setResponses([
+			(transcript) => {
+				const text = JSON.stringify(transcript.messages);
+				if (text.includes("#209")) {
+					return fauxAssistantMessage(
+						[fauxToolCall("post_github_review", { event: "COMMENT", body: "Draft for #209" }, { id: "call-209" })],
+						{ stopReason: "toolUse" },
+					);
+				}
+				return fauxAssistantMessage("Reviewed PR #210.");
+			},
+			(transcript) => {
+				const text = JSON.stringify(transcript.messages);
+				if (text.includes("#209")) {
+					return fauxAssistantMessage(
+						[fauxToolCall("post_github_review", { event: "COMMENT", body: "Draft for #209" }, { id: "call-209-b" })],
+						{ stopReason: "toolUse" },
+					);
+				}
+				return fauxAssistantMessage("Reviewed PR #210.");
+			},
+		]);
+
+		const events: string[] = [];
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+				onEvent: (msg) => events.push(msg),
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => {
+				const [rows, approvals] = await Promise.all([
+					shepherd.listPrs(BACKGROUND_CONTEXT),
+					shepherd.listPendingApprovals(BACKGROUND_CONTEXT),
+				]);
+				return rows.length === 2 && approvals.length === 1 && approvals[0]!.prNumber === 209;
+			});
+
+			const pr209Before = (await shepherd.listPrs(BACKGROUND_CONTEXT)).find((r) => r.ref.number === 209)!;
+
+			// Close PR #209 on GitHub and rename PR #210
+			openPrs = [
+				{
+					number: 210,
+					title: "Stays open (renamed)",
+					author: "bob",
+					url: "https://github.com/acme/demo/pull/210",
+					baseRefName: "main",
+					headRefName: "feat/stays-open",
+					headRefOid: prSha,
+					isDraft: false,
+					updatedAt: "2026-11-30T11:15:00Z",
+				},
+			];
+
+			await shepherd.triggerPoll("pr-209-closed", BACKGROUND_CONTEXT);
+
+			await waitUntil(async () => {
+				const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+				return rows.length === 1 && rows[0]!.ref.number === 210 && rows[0]!.ref.title === "Stays open (renamed)";
+			});
+
+			const [rowsAfter, approvalsAfter, overviewAfter, closedPrDoc] = await Promise.all([
+				shepherd.listPrs(BACKGROUND_CONTEXT),
+				shepherd.listPendingApprovals(BACKGROUND_CONTEXT),
+				shepherd.getAgentsOverview(BACKGROUND_CONTEXT),
+				shepherd.harness.snapshot(PrStateDoc, pr209Before.ref.conversationId, BACKGROUND_CONTEXT),
+			]);
+
+			assert.equal(rowsAfter.length, 1);
+			assert.equal(rowsAfter[0]!.ref.number, 210);
+			assert.equal(rowsAfter[0]!.ref.title, "Stays open (renamed)");
+			assert.equal(approvalsAfter.length, 0);
+			assert.equal(overviewAfter.agents.length, 1);
+			assert.equal(overviewAfter.agents[0]!.prNumber, 210);
+			assert.equal(closedPrDoc?.status, "closed");
+			assert.ok(events.some((e) => e.includes("Removed closed/merged PR acme/demo#209")));
+
+			// Directly close PR #210 via shepherd.closePr()
+			const pr210ConvId = rowsAfter[0]!.ref.conversationId;
+			const closeRes = await shepherd.closePr("210", { comment: "Superseded" }, BACKGROUND_CONTEXT);
+			assert.equal(closeRes.ref.number, 210);
+			assert.deepEqual(closedPrCalls, [{ prNumber: 210, comment: "Superseded", deleteBranch: undefined }]);
+
+			const [rowsFinal, overviewFinal, pr210Doc] = await Promise.all([
+				shepherd.listPrs(BACKGROUND_CONTEXT),
+				shepherd.getAgentsOverview(BACKGROUND_CONTEXT),
+				shepherd.harness.snapshot(PrStateDoc, pr210ConvId, BACKGROUND_CONTEXT),
+			]);
+			assert.equal(rowsFinal.length, 0);
+			assert.equal(overviewFinal.agents.length, 0);
+			assert.equal(pr210Doc?.status, "closed");
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+test("PR Shepherd poller: pagination limit protects open PRs from false eviction and verifies via getPrState", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-limit-"));
+	try {
+		const { repoPath, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		let listedPrs: GitHubPrSummary[] = [
+			{
+				number: 10,
+				title: "Older open PR",
+				author: "alice",
+				url: "https://github.com/acme/demo/pull/10",
+				baseRefName: "main",
+				headRefName: "feat/old",
+				headRefOid: prSha,
+				isDraft: false,
+				updatedAt: "2026-12-01T08:00:00Z",
+			},
+			{
+				number: 11,
+				title: "Second open PR",
+				author: "bob",
+				url: "https://github.com/acme/demo/pull/11",
+				baseRefName: "main",
+				headRefName: "feat/second",
+				headRefOid: prSha,
+				isDraft: false,
+				updatedAt: "2026-12-01T08:01:00Z",
+			},
+		];
+		const prStateByNumber = new Map<number, "OPEN" | "CLOSED" | "MERGED" | "UNKNOWN">([
+			[10, "OPEN"],
+			[11, "OPEN"],
+		]);
+		const removedWorktrees: string[] = [];
+
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs(_localRepoPath, opts) {
+				const limit = opts?.limit ?? 200;
+				return listedPrs.slice(0, limit);
+			},
+			async getPrState(_localRepoPath, prNumber) {
+				return prStateByNumber.get(prNumber) ?? "UNKNOWN";
+			},
+			async ensureWorktree({ prNumber }) {
+				return path.join(worktreesDir, `pr-${prNumber}`);
+			},
+			async getPrDiff({ baseRef, headSha }) {
+				return { mode: "full", range: `${baseRef}..${headSha}`, changedFiles: "M a.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "All green";
+			},
+			async postReview() {
+				return "Posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+			async removeWorktree({ worktreePath }) {
+				removedWorktrees.push(worktreePath);
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([
+			fauxAssistantMessage("Reviewed #10"),
+			fauxAssistantMessage("Reviewed #11"),
+			fauxAssistantMessage("Reviewed #12"),
+		]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					maxOpenPrs: 2,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 2);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			// Now a 3rd PR arrives; listOpenPrs(limit=2) returns [#12, #11] — truncating #10.
+			// Because getPrState(10) === "OPEN", #10 MUST remain tracked and its worktree untouched!
+			listedPrs = [
+				{
+					number: 12,
+					title: "Newest open PR",
+					author: "carol",
+					url: "https://github.com/acme/demo/pull/12",
+					baseRefName: "main",
+					headRefName: "feat/newest",
+					headRefOid: prSha,
+					isDraft: false,
+					updatedAt: "2026-12-01T08:05:00Z",
+				},
+				listedPrs[1]!,
+				listedPrs[0]!,
+			];
+			await shepherd.triggerPoll("truncated-still-open", BACKGROUND_CONTEXT);
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 3);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			const numbersAfterTrunc = (await shepherd.listPrs(BACKGROUND_CONTEXT))
+				.map((r) => r.ref.number)
+				.sort((a, b) => a - b);
+			assert.deepEqual(numbersAfterTrunc, [10, 11, 12]);
+			assert.equal(removedWorktrees.length, 0);
+
+			// Now PR #10 is actually MERGED -> getPrState(10) === "MERGED" -> MUST be evicted!
+			prStateByNumber.set(10, "MERGED");
+			await shepherd.triggerPoll("truncated-now-merged", BACKGROUND_CONTEXT);
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 2);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			const numbersAfterMerge = (await shepherd.listPrs(BACKGROUND_CONTEXT))
+				.map((r) => r.ref.number)
+				.sort((a, b) => a - b);
+			assert.deepEqual(numbersAfterMerge, [11, 12]);
+			assert.equal(removedWorktrees.length, 1);
+			assert.ok(removedWorktrees.some((p) => p.endsWith("pr-10")));
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+test("PR Shepherd: pruneOrphanWorktrees removes untracked worktrees while preserving active and unrelated dirs", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-gc-"));
+	try {
+		const { repoPath, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+		await fs.mkdir(worktreesDir, { recursive: true });
+
+		const activeWt = path.join(worktreesDir, "acme_demo-pr-50");
+		await runCmd("git", ["worktree", "add", "--detach", activeWt, prSha], repoPath);
+
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return [
+					{
+						number: 50,
+						title: "Active PR",
+						author: "alice",
+						url: "https://github.com/acme/demo/pull/50",
+						baseRefName: "main",
+						headRefName: "feat/active",
+						headRefOid: prSha,
+						isDraft: false,
+						updatedAt: "2026-12-01T09:00:00Z",
+					},
+				];
+			},
+			async ensureWorktree() {
+				return activeWt;
+			},
+			async getPrDiff({ baseRef, headSha }) {
+				return { mode: "full", range: `${baseRef}..${headSha}`, changedFiles: "M a.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "All green";
+			},
+			async postReview() {
+				return "Posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([fauxAssistantMessage("Reviewed #50")]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 1);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			// Create orphan real git worktree, orphan stale PR dir, and an unrelated non-worktree dir
+			const orphanGitWt = path.join(worktreesDir, "acme_demo-pr-999");
+			await runCmd("git", ["worktree", "add", "--detach", orphanGitWt, prSha], repoPath);
+			const orphanStaleDir = path.join(worktreesDir, "acme_demo-pr-888");
+			await fs.mkdir(orphanStaleDir, { recursive: true });
+			const unrelatedDir = path.join(worktreesDir, "keep-unrelated");
+			await fs.mkdir(unrelatedDir, { recursive: true });
+
+			const gc = await shepherd.pruneOrphanWorktrees(BACKGROUND_CONTEXT);
+			assert.equal(gc.errors.length, 0);
+			assert.equal(gc.removedPaths.length, 2);
+			assert.ok(gc.removedPaths.includes(path.resolve(orphanGitWt)));
+			assert.ok(gc.removedPaths.includes(path.resolve(orphanStaleDir)));
+			assert.ok(gc.prunedRepos.includes(path.resolve(repoPath)));
+
+			// Active tracked worktree and unrelated dir must remain intact
+			await fs.access(activeWt);
+			await fs.access(unrelatedDir);
+			await assert.rejects(() => fs.access(orphanGitWt));
+			await assert.rejects(() => fs.access(orphanStaleDir));
+
+			const wtList = (await runCmd("git", ["worktree", "list"], repoPath)).stdout;
+			assert.ok(wtList.includes("acme_demo-pr-50"));
+			assert.ok(!wtList.includes("acme_demo-pr-999"));
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+test("PR Shepherd: filter rules (ignore_authors, ignore_labels, auto_review=false) queue PRs and allow on-demand reviewPr", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-filters-int-"));
+	try {
+		const repoPath = path.join(tmpDir, "repo");
+		await fs.mkdir(repoPath, { recursive: true });
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+		const ensuredPrNumbers: number[] = [];
+
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return [
+					{
+						number: 1,
+						title: "Human PR ready for review",
+						author: "alice",
+						url: "https://github.com/acme/demo/pull/1",
+						baseRefName: "main",
+						headRefName: "feat/one",
+						headRefOid: "sha-pr-1",
+						isDraft: false,
+						updatedAt: "2026-12-01T10:00:00Z",
+						labels: ["backend"],
+					},
+					{
+						number: 2,
+						title: "Bump deps",
+						author: "dependabot[bot]",
+						url: "https://github.com/acme/demo/pull/2",
+						baseRefName: "main",
+						headRefName: "dependabot/npm",
+						headRefOid: "sha-pr-2",
+						isDraft: false,
+						updatedAt: "2026-12-01T10:01:00Z",
+					},
+					{
+						number: 3,
+						title: "Experimental refactor",
+						author: "bob",
+						url: "https://github.com/acme/demo/pull/3",
+						baseRefName: "main",
+						headRefName: "feat/wip",
+						headRefOid: "sha-pr-3",
+						isDraft: false,
+						updatedAt: "2026-12-01T10:02:00Z",
+						labels: ["WIP"],
+					},
+				];
+			},
+			async ensureWorktree({ prNumber }) {
+				ensuredPrNumbers.push(prNumber);
+				const wt = path.join(worktreesDir, `acme_demo-pr-${prNumber}`);
+				await fs.mkdir(wt, { recursive: true });
+				return wt;
+			},
+			async getPrDiff({ baseRef, headSha }) {
+				return { mode: "full", range: `${baseRef}..${headSha}`, changedFiles: "M a.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "All green";
+			},
+			async postReview() {
+				return "Posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"record_findings",
+						{
+							summary: "PR #1 looks good",
+							findings: [],
+						},
+						{ id: "call-rec-pr1" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Done with PR #1"),
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"record_findings",
+						{
+							summary: "PR #3 reviewed on demand",
+							findings: [],
+						},
+						{ id: "call-rec-pr3" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Done with PR #3"),
+		]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					filters: {
+						ignoreAuthors: ["dependabot[bot]"],
+						ignoreLabels: ["wip"],
+					},
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 3);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+			const byNum = new Map(rows.map((r) => [r.ref.number, r]));
+			assert.equal(byNum.get(1)?.state?.status, "reviewed");
+			assert.equal(byNum.get(2)?.state?.status, "queued");
+			assert.equal(byNum.get(2)?.ref.worktreePath, "");
+			assert.equal(byNum.get(3)?.state?.status, "queued");
+			assert.deepEqual(byNum.get(3)?.ref.labels, ["WIP"]);
+			assert.deepEqual(ensuredPrNumbers, [1]);
+
+			// On-demand reviewPr() lazily creates the worktree and reviews the queued PR
+			await shepherd.reviewPr("3", BACKGROUND_CONTEXT);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+			const rowsAfter = await shepherd.listPrs(BACKGROUND_CONTEXT);
+			const pr3 = rowsAfter.find((r) => r.ref.number === 3);
+			assert.equal(pr3?.state?.status, "reviewed");
+			assert.ok(pr3?.ref.worktreePath.endsWith("pr-3"));
+			assert.deepEqual(ensuredPrNumbers, [1, 3]);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+
+		// Verify auto_review = false queues all PRs without creating any worktrees
+		const dbPath2 = path.join(tmpDir, "shepherd-manual.sqlite");
+		const ensuredManual: number[] = [];
+		const manualAdapter: GitHubAdapter = {
+			...adapter,
+			async ensureWorktree({ prNumber }) {
+				ensuredManual.push(prNumber);
+				const wt = path.join(worktreesDir, `manual-pr-${prNumber}`);
+				await fs.mkdir(wt, { recursive: true });
+				return wt;
+			},
+		};
+		const faux2 = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+		const models2 = createModels();
+		models2.setProvider(faux2.provider);
+		const shepherd2 = await PrShepherd.open(
+			{
+				config: {
+					dbPath: dbPath2,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					filters: { autoReview: false },
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models: models2,
+				adapter: manualAdapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			await waitUntil(async () => (await shepherd2.listPrs(BACKGROUND_CONTEXT)).length === 3);
+			await shepherd2.harness.waitForIdle(BACKGROUND_CONTEXT);
+			const rows2 = await shepherd2.listPrs(BACKGROUND_CONTEXT);
+			assert.ok(rows2.every((r) => r.state?.status === "queued"));
+			assert.deepEqual(ensuredManual, []);
+		} finally {
+			await shepherd2.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+test("PR Shepherd poller: detects new GitHub comment/review count on unchanged SHA and clears via markCommentsSeen/reviewPr", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-comments-"));
+	try {
+		const repoPath = path.join(tmpDir, "repo");
+		await fs.mkdir(repoPath, { recursive: true });
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+		const events: string[] = [];
+
+		let commentCount = 2;
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return [
+					{
+						number: 77,
+						title: "Comment delta PR",
+						author: "alice",
+						url: "https://github.com/acme/demo/pull/77",
+						baseRefName: "main",
+						headRefName: "feat/comments",
+						headRefOid: "sha-comments-1",
+						isDraft: false,
+						updatedAt: `2026-12-01T10:0${commentCount}:00Z`,
+						commentCount,
+					},
+				];
+			},
+			async ensureWorktree() {
+				const wt = path.join(worktreesDir, "acme_demo-pr-77");
+				await fs.mkdir(wt, { recursive: true });
+				return wt;
+			},
+			async getPrDiff({ baseRef, headSha }) {
+				return { mode: "full", range: `${baseRef}..${headSha}`, changedFiles: "M a.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "All green";
+			},
+			async postReview() {
+				return "Posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([fauxAssistantMessage("Initial review of #77")]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+				onEvent: (msg) => events.push(msg),
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 1);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			let pr = (await shepherd.listPrs(BACKGROUND_CONTEXT))[0]!;
+			assert.equal(pr.ref.commentCount, 2);
+			assert.equal(pr.ref.hasUnreadComments, false);
+
+			// Teammate posts 2 new comments without pushing a new commit
+			commentCount = 4;
+			await shepherd.triggerPoll("check-comments", BACKGROUND_CONTEXT);
+			await waitUntil(async () => Boolean((await shepherd.listPrs(BACKGROUND_CONTEXT))[0]?.ref.hasUnreadComments));
+
+			pr = (await shepherd.listPrs(BACKGROUND_CONTEXT))[0]!;
+			assert.equal(pr.ref.commentCount, 4);
+			assert.equal(pr.ref.hasUnreadComments, true);
+			assert.equal(pr.state?.hasUnreadComments, true);
+			assert.ok(events.some((e) => e.includes("New GitHub comment(s) on acme/demo#77 (+2")));
+
+			// Opening/acknowledging clears the unread flag
+			const cleared = await shepherd.markCommentsSeen("77", BACKGROUND_CONTEXT);
+			assert.equal(cleared, true);
+			pr = (await shepherd.listPrs(BACKGROUND_CONTEXT))[0]!;
+			assert.equal(pr.ref.hasUnreadComments, false);
+			assert.equal(pr.state?.hasUnreadComments, false);
+			assert.equal(pr.ref.lastSeenCommentCount, 4);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

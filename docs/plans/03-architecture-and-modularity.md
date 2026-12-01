@@ -72,6 +72,6 @@ Create shared test fixtures in `test/helpers.ts` (`makeTempRepo`, `waitUntil`, `
 - `test/shepherd.test.ts` — core durable review/crash-restart, approvals, model persistence, local-only mode
 
 ### Acceptance Criteria
-- [ ] Every existing test is preserved and passes (`node --test test/*.test.ts`).
-- [ ] Each test file can be run independently in ~1–4s (`node --test test/config.test.ts`).
-- [ ] `npm run typecheck && npm test` passes.
+- [x] Every existing test is preserved and passes (`node --test test/*.test.ts`).
+- [x] Each test file can be run independently in ~1–4s (`node --test test/config.test.ts`).
+- [x] `npm run typecheck && npm test` passes.
