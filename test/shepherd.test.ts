@@ -20,7 +20,7 @@ import {
 	writeStarterConfig,
 	type ShepherdConfig,
 } from "../src/config.ts";
-import { isDirectGitPushCommand } from "../src/extension.ts";
+import { checkBlockedBashCommand, isDirectGitPushCommand } from "../src/extension.ts";
 import {
 	createCliGitHubAdapter,
 	extractFailureLogSnippet,
@@ -3023,4 +3023,40 @@ test("runCmd enforces subprocess timeouts and honors AbortSignal", async () => {
 			}),
 		/aborted/,
 	);
+});
+
+test("checkBlockedBashCommand blocks direct/wrapped git push and mutating gh commands while allowing safe reads", () => {
+	// Direct & wrapped git push -> blocked
+	assert.equal(isDirectGitPushCommand("git push origin main"), true);
+	assert.equal(isDirectGitPushCommand("git -C /tmp/repo push --force-with-lease"), true);
+	assert.equal(isDirectGitPushCommand("FOO=1 env git push"), true);
+	assert.equal(isDirectGitPushCommand('sh -c "git push origin feat/x"'), true);
+	assert.equal(isDirectGitPushCommand("bash -lc 'npm test && git push'"), true);
+	assert.equal(isDirectGitPushCommand("echo $(git push origin HEAD)"), true);
+	assert.equal(isDirectGitPushCommand("/usr/bin/git push"), true);
+
+	// Safe git & shell commands mentioning "push" in strings -> allowed
+	assert.equal(checkBlockedBashCommand('git commit -m "avoid direct git push"'), undefined);
+	assert.equal(checkBlockedBashCommand('echo "do not run git push"'), undefined);
+	assert.equal(checkBlockedBashCommand("git status && git diff"), undefined);
+	assert.equal(checkBlockedBashCommand("npm test"), undefined);
+
+	// Mutating gh commands -> blocked
+	assert.ok(checkBlockedBashCommand("gh pr review 42 --approve"));
+	assert.ok(checkBlockedBashCommand("gh pr comment 42 --body 'LGTM'"));
+	assert.ok(checkBlockedBashCommand("gh pr merge 42 --squash"));
+	assert.ok(checkBlockedBashCommand("gh pr close 42"));
+	assert.ok(checkBlockedBashCommand("gh pr edit 42 --title foo"));
+	assert.ok(checkBlockedBashCommand("gh issue comment 10 --body hi"));
+	assert.ok(checkBlockedBashCommand("gh api repos/acme/demo/pulls/42/reviews -X POST"));
+	assert.ok(checkBlockedBashCommand("gh api repos/acme/demo/pulls/42/comments -f body=hi"));
+	assert.ok(checkBlockedBashCommand('bash -c "gh pr review 42 --comment -b hi"'));
+
+	// Read-only gh commands -> allowed
+	assert.equal(checkBlockedBashCommand("gh pr view 42 --json title"), undefined);
+	assert.equal(checkBlockedBashCommand("gh pr checks 42"), undefined);
+	assert.equal(checkBlockedBashCommand("gh pr diff 42"), undefined);
+	assert.equal(checkBlockedBashCommand("gh run view 12345 --log-failed"), undefined);
+	assert.equal(checkBlockedBashCommand("gh api repos/acme/demo/pulls/42"), undefined);
+	assert.equal(checkBlockedBashCommand("gh api repos/acme/demo/pulls/42 -X GET"), undefined);
 });

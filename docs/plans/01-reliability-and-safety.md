@@ -75,10 +75,10 @@ Goal: Eliminate data-loss hazards, hung subprocesses, approval-gate bypasses, an
 - `test/shepherd.test.ts`
 
 ### Acceptance Criteria
-- [ ] `checkBlockedBashCommand` catches direct & wrapped `git push` and mutating `gh` commands while allowing read-only `git`/`gh` commands and `git commit`/`git status` strings containing "push" in commit messages.
-- [ ] `beforeTool` hook uses `checkBlockedBashCommand`.
-- [ ] Comprehensive unit tests cover allowlist & blocklist cases.
-- [ ] `npm run typecheck && npm test` passes.
+- [x] `checkBlockedBashCommand` catches direct & wrapped `git push` and mutating `gh` commands while allowing read-only `git`/`gh` commands and `git commit`/`git status` strings containing "push" in commit messages.
+- [x] `beforeTool` hook uses `checkBlockedBashCommand`.
+- [x] Comprehensive unit tests cover allowlist & blocklist cases.
+- [x] `npm run typecheck && npm test` passes.
 
 ---
 
