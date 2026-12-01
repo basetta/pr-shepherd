@@ -6,6 +6,7 @@
   "description": "Stateful local PR review shepherd built on @earendil-works/pi-durable",
   "scripts": {
     "start": "node src/cli.ts",
+    "screenshots": "node tools/generate-screenshots.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts"
   },

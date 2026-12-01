@@ -4,6 +4,8 @@ A stateful, local AI pull-request review and fix shepherd built on [`@earendil-w
 
 Each open pull request gets its own persistent conversation thread and isolated git worktree. Conversations, findings, pending approvals, and model selections survive crashes and restarts in `.pr-shepherd/shepherd.sqlite`.
 
+![PR Shepherd — PR Table & Live Activity](docs/screenshots/pr-table.png)
+
 ## Features
 
 - **Durable per-PR conversations**: Reviews persist across force-pushes and new commits — the agent reviews incremental diffs, avoids re-raising resolved findings, and resumes cleanly after restarts.
@@ -101,6 +103,26 @@ The TUI opens to a live PR table and switches into a 5-tab PR inspector (`Enter`
 4. **`4:Changes`** — Unpushed agent commits and colorized worktree `git diff`
 5. **`5:CI`** — Check statuses and failing GitHub Actions job logs (`w` sends failures to the agent)
 
+### Screenshots
+
+#### Findings Inspector & Inline Q&A (`1:Findings`)
+
+Answer a finding or ask a clarifying question directly from the Findings tab — the agent's reply renders right at the top of the finding card and scrolls with `Space` / `u`.
+
+![PR Shepherd — Findings Inspector & Inline Q&A](docs/screenshots/pr-findings.png)
+
+#### Human-Gated Review Approval (`2:Approval`)
+
+Every `post_github_review` (including inline file/line comments) and `push_pr_changes` (including `--force-with-lease` after rebases) pauses on a durable approval gate. Press `a` to approve, `e` to edit in `$EDITOR`, or `x` to reject with feedback.
+
+![PR Shepherd — Human-Gated GitHub Review Approval](docs/screenshots/pr-approval.png)
+
+#### Agents & Cost Dashboard (`g`)
+
+Monitor concurrent active agents, parked approvals, elapsed time, and per-PR / session token and cost totals in real time.
+
+![PR Shepherd — Agents & Cost Dashboard](docs/screenshots/agents-dashboard.png)
+
 ### Keybindings
 
 | Keys | Action |
@@ -176,6 +198,8 @@ src/
   pi-models.ts  Loader for ~/.pi/agent/models.json, settings.json, auth.json, and pricing fallback
 test/
   shepherd.test.ts  End-to-end durable workflow and real-git integration tests
+tools/
+  generate-screenshots.ts  Captures Retina PNG screenshots of the live TUI with demo data
 ```
 
 ## Development
@@ -183,4 +207,5 @@ test/
 ```bash
 npm run typecheck
 npm test
+npm run screenshots   # Regenerate docs/screenshots/*.png via headless Chrome/Chromium
 ```
