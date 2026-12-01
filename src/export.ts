@@ -1,0 +1,121 @@
+import type { PendingApproval } from "./shepherd.ts";
+import type { PrCiStatus, PrFinding, PrState, TrackedPrRef } from "./state.ts";
+
+export interface FormatPrReviewMarkdownInput {
+	readonly ref: TrackedPrRef;
+	readonly state: PrState | undefined;
+	readonly pendingApproval?: PendingApproval;
+	readonly ciStatus?: PrCiStatus;
+}
+
+const SEVERITY_ORDER: Record<PrFinding["severity"], number> = {
+	critical: 0,
+	major: 1,
+	minor: 2,
+	question: 3,
+};
+
+export function formatPrReviewMarkdown(input: FormatPrReviewMarkdownInput): string {
+	const { ref, state, pendingApproval, ciStatus } = input;
+	const lines: string[] = [];
+
+	lines.push(`# ${ref.key}: ${ref.title}`);
+	lines.push("");
+	lines.push(`- **PR:** ${ref.url}`);
+	lines.push(`- **Author:** @${ref.author}`);
+	lines.push(`- **Branch:** \`${ref.headRef}\` → \`${ref.baseRef}\``);
+	lines.push(`- **Head SHA:** \`${ref.headSha.slice(0, 12)}\``);
+	if (state?.lastReviewedSha) {
+		lines.push(`- **Reviewed SHA:** \`${state.lastReviewedSha.slice(0, 12)}\``);
+	}
+	lines.push(`- **Lifecycle Status:** ${state?.status ?? "tracked"}`);
+	const ciOverall = ciStatus?.overall ?? ref.ciOverall;
+	if (ciOverall && ciOverall !== "none") {
+		const counts =
+			ciStatus && ciStatus.total > 0
+				? ` (${ciStatus.passed}/${ciStatus.total} passed, ${ciStatus.failed} failed)`
+				: ref.ciFailedCount
+					? ` (${ref.ciFailedCount} failed)`
+					: "";
+		lines.push(`- **CI:** ${ciOverall}${counts}`);
+	}
+
+	if (state?.summary?.trim()) {
+		lines.push("");
+		lines.push("## Summary");
+		lines.push("");
+		lines.push(state.summary.trim());
+	}
+
+	const findings = [...(state?.findings ?? [])].sort((a, b) => {
+		const statusOrder = (s: PrFinding["status"]) => (s === "open" ? 0 : s === "resolved" ? 1 : 2);
+		const ds = statusOrder(a.status) - statusOrder(b.status);
+		if (ds !== 0) return ds;
+		return (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9);
+	});
+
+	const openCount = findings.filter((f) => f.status === "open").length;
+	lines.push("");
+	lines.push(`## Findings (${openCount} open / ${findings.length} total)`);
+	lines.push("");
+
+	if (findings.length === 0) {
+		lines.push("_No findings recorded._");
+	} else {
+		for (const f of findings) {
+			const loc = f.file ? ` — \`${f.file}${f.line ? `:${f.line}` : ""}\`` : "";
+			lines.push(`### [${f.severity.toUpperCase()}] ${f.id}: ${f.title} (${f.status})${loc}`);
+			lines.push("");
+			lines.push(f.details.trim());
+			if (f.userResponse?.trim()) {
+				lines.push("");
+				lines.push(`> **Your reply:** ${f.userResponse.trim().replace(/\n/g, "\n> ")}`);
+			}
+			if (f.agentResponse?.trim()) {
+				lines.push("");
+				lines.push(`> **Agent reply:** ${f.agentResponse.trim().replace(/\n/g, "\n> ")}`);
+			}
+			lines.push("");
+		}
+	}
+
+	if (pendingApproval) {
+		lines.push("## Pending Approval");
+		lines.push("");
+		if (pendingApproval.kind === "push") {
+			lines.push(
+				`- **Action:** Git push to \`origin/${pendingApproval.headRef ?? ref.headRef}\`${pendingApproval.forceWithLease ? " (`--force-with-lease`)" : ""}`,
+			);
+			if (pendingApproval.commitMessage) {
+				lines.push(`- **Commit Message:** ${pendingApproval.commitMessage}`);
+			}
+		} else {
+			lines.push(`- **Action:** GitHub review (\`${pendingApproval.event}\`)`);
+		}
+		if (pendingApproval.body.trim()) {
+			lines.push("");
+			lines.push(pendingApproval.body.trim());
+		}
+		if (pendingApproval.inlineComments && pendingApproval.inlineComments.length > 0) {
+			lines.push("");
+			lines.push("### Inline Comments");
+			lines.push("");
+			for (const c of pendingApproval.inlineComments) {
+				lines.push(`- \`${c.path}:${c.line}\`: ${c.body.trim()}`);
+			}
+		}
+		lines.push("");
+	}
+
+	if (state?.postedReviews && state.postedReviews.length > 0) {
+		lines.push("## Posted Reviews");
+		lines.push("");
+		for (const r of state.postedReviews) {
+			const ts = new Date(r.postedAt).toISOString();
+			lines.push(`- **${r.event}** at \`${r.sha.slice(0, 8)}\` (${ts}): ${r.body.trim().replace(/\s+/g, " ")}`);
+		}
+		lines.push("");
+	}
+
+	return `${lines.join("\n").trimEnd()}\n`;
+}

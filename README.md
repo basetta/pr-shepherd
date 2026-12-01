@@ -46,6 +46,12 @@ To run `pr-shepherd` from any directory without `cd`ing into this repo:
 npm link
 pr-shepherd --help
 pr-shepherd --repo /path/to/your/repo
+
+# One-shot scriptable commands (no TUI/poller startup)
+pr-shepherd status --json
+pr-shepherd approvals --json
+pr-shepherd gc --json
+pr-shepherd export 42 review-42.md
 ```
 
 Once running, watched repositories are stored durably in `.pr-shepherd/shepherd.sqlite` — subsequent runs (`npm start`) automatically resume watching them.

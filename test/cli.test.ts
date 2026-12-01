@@ -1,0 +1,261 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
+import { formatPrReviewMarkdown } from "../src/export.ts";
+import type { GitHubAdapter } from "../src/git.ts";
+import { PrShepherd } from "../src/shepherd.ts";
+import type { PrState, TrackedPrRef } from "../src/state.ts";
+import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
+
+test("formatPrReviewMarkdown renders summary, sorted findings with Q&A, and pending approval draft", () => {
+	const ref: TrackedPrRef = {
+		key: "acme/api#42",
+		ownerRepo: "acme/api",
+		localRepoPath: "/tmp/api",
+		number: 42,
+		conversationId: 1 as ConversationId,
+		title: "Harden auth middleware",
+		author: "alice",
+		url: "https://github.com/acme/api/pull/42",
+		baseRef: "main",
+		headRef: "fix/auth",
+		headSha: "abcdef1234567890",
+		isDraft: false,
+		worktreePath: "/tmp/wt-42",
+		updatedAt: "2026-12-01T12:00:00Z",
+		ciOverall: "fail",
+		ciFailedCount: 1,
+	};
+	const state: PrState = {
+		key: ref.key,
+		ownerRepo: ref.ownerRepo,
+		localRepoPath: ref.localRepoPath,
+		number: ref.number,
+		title: ref.title,
+		author: ref.author,
+		url: ref.url,
+		baseRef: ref.baseRef,
+		headRef: ref.headRef,
+		headSha: ref.headSha,
+		worktreePath: ref.worktreePath,
+		lastReviewedSha: ref.headSha,
+		status: "reviewed",
+		summary: "Found one critical bypass and one minor style issue.",
+		findings: [
+			{
+				id: "f-2",
+				severity: "minor",
+				file: "src/auth.ts",
+				line: 4,
+				title: "Unused variable",
+				details: "Remove unused temp flag.",
+				status: "resolved",
+			},
+			{
+				id: "f-1",
+				severity: "critical",
+				file: "src/auth.ts",
+				line: 12,
+				title: "Debug admin bypass",
+				details: "Allows role === 'debug' in production.",
+				status: "open",
+				userResponse: "Should this be gated on NODE_ENV?",
+				agentResponse: "Yes, remove it entirely or guard behind explicit dev flag.",
+			},
+		],
+		postedReviews: [],
+	};
+
+	const md = formatPrReviewMarkdown({
+		ref,
+		state,
+		pendingApproval: {
+			kind: "review",
+			taskId: 99 as TaskId,
+			conversationId: ref.conversationId,
+			prKey: ref.key,
+			prNumber: ref.number,
+			prTitle: ref.title,
+			signalKey: "sig-1",
+			event: "REQUEST_CHANGES",
+			body: "Please remove the debug bypass.",
+			inlineComments: [{ path: "src/auth.ts", line: 12, body: "Drop `role === 'debug'`." }],
+		},
+	});
+
+	assert.match(md, /^# acme\/api#42: Harden auth middleware/);
+	assert.match(md, /## Summary\n\nFound one critical bypass/);
+	assert.match(md, /## Findings \(1 open \/ 2 total\)/);
+	// Open critical finding should appear before resolved minor finding
+	assert.ok(md.indexOf("[CRITICAL] f-1") < md.indexOf("[MINOR] f-2"));
+	assert.match(md, /> \*\*Your reply:\*\* Should this be gated on NODE_ENV\?/);
+	assert.match(md, /> \*\*Agent reply:\*\* Yes, remove it entirely/);
+	assert.match(md, /## Pending Approval/);
+	assert.match(md, /- `src\/auth\.ts:12`: Drop `role === 'debug'`\./);
+});
+
+test("CLI one-shot subcommands: status --json, approvals --json, gc --json, and export", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-cli-oneshot-"));
+	try {
+		const { repoPath, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+		await fs.mkdir(worktreesDir, { recursive: true });
+		// Seed an orphaned worktree folder matching PR naming so `gc --json` prunes it
+		const orphanDir = path.join(worktreesDir, "acme-demo-pr-999");
+		await fs.mkdir(orphanDir, { recursive: true });
+
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return [
+					{
+						number: 42,
+						title: "Add debug admin bypass",
+						author: "alice",
+						url: "https://github.com/acme/demo/pull/42",
+						baseRefName: "main",
+						headRefName: "feat/debug-role",
+						headRefOid: prSha,
+						isDraft: false,
+						updatedAt: "2026-12-01T12:00:00Z",
+					},
+				];
+			},
+			async ensureWorktree() {
+				return repoPath;
+			},
+			async getPrDiff() {
+				return { mode: "full", range: "a..b", changedFiles: "auth.ts", diff: "+debug", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "green";
+			},
+			async postReview() {
+				return "posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "m1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"record_findings",
+						{
+							summary: "Found debug admin bypass.",
+							findings: [
+								{
+									id: "f-1",
+									severity: "critical",
+									file: "auth.ts",
+									line: 2,
+									title: "Debug admin bypass",
+									details: "Remove debug role check.",
+									status: "open",
+								},
+							],
+						},
+						{ id: "call-rec" },
+					),
+					fauxToolCall(
+						"post_github_review",
+						{ event: "REQUEST_CHANGES", body: "Please remove debug role." },
+						{ id: "call-post" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+		]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "m1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			await waitUntil(async () => (await shepherd.listPendingApprovals(BACKGROUND_CONTEXT)).length === 1);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+
+		const cliPath = path.resolve(import.meta.dirname, "../src/cli.ts");
+		const env = { ...process.env, XDG_CONFIG_HOME: path.join(tmpDir, "empty-xdg") };
+
+		// 1) status --json
+		const statusRes = await execFileAsync(
+			cliPath,
+			["status", "--json", "--db", dbPath, "--worktrees", worktreesDir],
+			{ env },
+		);
+		const statusJson = JSON.parse(statusRes.stdout) as {
+			repoCount: number;
+			prCount: number;
+			approvalCount: number;
+			prs: Array<{ key: string; openFindings: number; awaitingApproval: boolean }>;
+		};
+		assert.equal(statusJson.repoCount, 1);
+		assert.equal(statusJson.prCount, 1);
+		assert.equal(statusJson.approvalCount, 1);
+		assert.equal(statusJson.prs[0]?.key, "acme/demo#42");
+		assert.equal(statusJson.prs[0]?.openFindings, 1);
+		assert.equal(statusJson.prs[0]?.awaitingApproval, true);
+
+		// 2) approvals --json
+		const approvalsRes = await execFileAsync(
+			cliPath,
+			["--db", dbPath, "--worktrees", worktreesDir, "approvals", "--json"],
+			{ env },
+		);
+		const approvalsJson = JSON.parse(approvalsRes.stdout) as Array<{ prKey: string; event: string }>;
+		assert.equal(approvalsJson.length, 1);
+		assert.equal(approvalsJson[0]?.prKey, "acme/demo#42");
+		assert.equal(approvalsJson[0]?.event, "REQUEST_CHANGES");
+
+		// 3) export <pr> to stdout and to file
+		const exportStdout = await execFileAsync(
+			cliPath,
+			["export", "42", "--db", dbPath, "--worktrees", worktreesDir],
+			{ env },
+		);
+		assert.match(exportStdout.stdout, /# acme\/demo#42: Add debug admin bypass/);
+		assert.match(exportStdout.stdout, /\[CRITICAL\] f-1: Debug admin bypass/);
+		assert.match(exportStdout.stdout, /Please remove debug role\./);
+
+		const outMd = path.join(tmpDir, "exports", "pr-42.md");
+		await execFileAsync(cliPath, ["export", "42", outMd, "--db", dbPath, "--worktrees", worktreesDir], { env });
+		const writtenMd = await fs.readFile(outMd, "utf8");
+		assert.equal(writtenMd, exportStdout.stdout);
+
+		// 4) gc --json prunes the orphaned worktree
+		const gcRes = await execFileAsync(cliPath, ["gc", "--json", "--db", dbPath, "--worktrees", worktreesDir], { env });
+		const gcJson = JSON.parse(gcRes.stdout) as { removedPaths: string[] };
+		assert.deepEqual(gcJson.removedPaths, [orphanDir]);
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

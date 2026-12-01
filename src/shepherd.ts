@@ -33,6 +33,7 @@ import {
 	type ShepherdConfigSources,
 } from "./config.ts";
 import { buildReviewPrompt, createPrShepherdExtension } from "./extension.ts";
+import { formatPrReviewMarkdown } from "./export.ts";
 import {
 	createCliGitHubAdapter,
 	inspectWorktreeChanges,
@@ -383,6 +384,7 @@ export interface OpenShepherdOptions {
 	readonly onEvent?: (message: string) => void;
 	readonly onReport?: HarnessOptions["onReport"];
 	readonly startPoller?: boolean;
+	readonly resumeTasks?: boolean;
 }
 
 export class PrShepherd {
@@ -577,7 +579,9 @@ export class PrShepherd {
 			}, context);
 		}
 
-		harness.resume();
+		if (options.resumeTasks !== false) {
+			harness.resume();
+		}
 
 		const shepherd = new PrShepherd(
 			harness,
@@ -595,12 +599,12 @@ export class PrShepherd {
 			await shepherd.addRepo(repoPath, context);
 		}
 
-		if (options.startPoller !== false) {
+		if (options.startPoller !== false && options.resumeTasks !== false) {
 			await shepherd.ensurePollerRunning(context);
 		}
 
 		// Best-effort startup garbage collection for orphaned worktrees from prior sessions.
-		if ((existingReg?.pollCycle ?? 0) > 0) {
+		if (options.resumeTasks !== false && (existingReg?.pollCycle ?? 0) > 0) {
 			shepherd
 				.pruneOrphanWorktrees(context)
 				.then((gc) => {
@@ -1825,6 +1829,20 @@ export class PrShepherd {
 			ciStatus: state?.ciStatus,
 			commentsSnapshot: state?.commentsSnapshot,
 		};
+	}
+
+	async exportPrMarkdown(
+		identifier: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{ readonly ref: TrackedPrRef; readonly markdown: string }> {
+		const details = await this.getPrDetails(identifier, context);
+		const markdown = formatPrReviewMarkdown({
+			ref: details.ref,
+			state: details.state,
+			pendingApproval: details.pendingApproval,
+			ciStatus: details.ciStatus,
+		});
+		return { ref: details.ref, markdown };
 	}
 
 	async updateFindingStatus(

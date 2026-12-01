@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import fs from "node:fs/promises";
+import path from "node:path";
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -28,6 +30,13 @@ function printCliUsage(): void {
 
 Usage:
   pr-shepherd [options]
+  pr-shepherd <command> [args] [options]
+
+Commands (one-shot, non-interactive):
+  status [--json]            Show watched repos, tracked PRs, findings, and pending approvals
+  approvals [--json]         List parked GitHub review and git push approvals
+  gc [--json]                Prune orphaned PR worktrees on disk
+  export <pr> [file.md]      Export PR findings & Q&A as Markdown (stdout or file)
 
 Options:
   -h, --help                 Show this help message and exit
@@ -49,6 +58,150 @@ Options:
   --repl                     Launch in line-based command REPL instead of TUI`);
 }
 
+const VALUE_FLAGS = new Set([
+	"--config",
+	"-c",
+	"--repo",
+	"-r",
+	"--db",
+	"--worktrees",
+	"--poll-ms",
+	"--max-concurrency",
+	"--max-open-prs",
+	"--pi-agent-dir",
+	"--thinking",
+	"--thinking-level",
+	"--model",
+]);
+
+function extractPositionalArgs(argv: readonly string[]): string[] {
+	const out: string[] = [];
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (arg === "--") {
+			out.push(...argv.slice(i + 1));
+			break;
+		}
+		if (VALUE_FLAGS.has(arg)) {
+			i++;
+			continue;
+		}
+		if (arg === "--init-config") {
+			if (argv[i + 1] && !argv[i + 1]!.startsWith("-")) i++;
+			continue;
+		}
+		if (arg.startsWith("-")) continue;
+		out.push(arg);
+	}
+	return out;
+}
+
+const ONE_SHOT_COMMANDS = new Set(["status", "approvals", "gc", "export"]);
+
+async function runOneShotCommand(
+	command: string,
+	args: readonly string[],
+	asJson: boolean,
+	shepherd: PrShepherd,
+): Promise<void> {
+	if (command === "status") {
+		const [repos, prs, approvals] = await Promise.all([
+			shepherd.listRepos(BACKGROUND_CONTEXT),
+			shepherd.listPrs(BACKGROUND_CONTEXT),
+			shepherd.listPendingApprovals(BACKGROUND_CONTEXT),
+		]);
+		const payload = {
+			dbPath: shepherd.config.dbPath,
+			postComments: shepherd.getPostComments(),
+			model: shepherd.getDefaultModel(),
+			thinkingLevel: shepherd.getThinkingLevel() ?? null,
+			repoCount: repos.length,
+			prCount: prs.length,
+			approvalCount: approvals.length,
+			repos: repos.map((r) => ({ ownerRepo: r.ownerRepo, localPath: r.localPath })),
+			prs: prs.map((p) => ({
+				key: p.ref.key,
+				number: p.ref.number,
+				title: p.ref.title,
+				author: p.ref.author,
+				status: p.state?.status ?? "queued",
+				ciOverall: p.ref.ciOverall ?? "none",
+				openFindings: p.state?.findings.filter((f) => f.status === "open").length ?? 0,
+				totalFindings: p.state?.findings.length ?? 0,
+				awaitingApproval: p.awaitingApproval,
+				hasUnreadComments: Boolean(p.ref.hasUnreadComments || p.state?.hasUnreadComments),
+				url: p.ref.url,
+			})),
+		};
+		if (asJson) {
+			console.log(JSON.stringify(payload, null, 2));
+			return;
+		}
+		console.log(
+			`PR Shepherd Status — ${payload.repoCount} repo(s), ${payload.prCount} PR(s), ${payload.approvalCount} pending approval(s)`,
+		);
+		for (const p of payload.prs) {
+			const badges = [
+				p.status,
+				`ci:${p.ciOverall}`,
+				`findings:${p.openFindings}/${p.totalFindings}`,
+				...(p.awaitingApproval ? ["APPROVAL"] : []),
+				...(p.hasUnreadComments ? ["new-comments"] : []),
+			];
+			console.log(`  ${p.key}  [${badges.join(" | ")}]  ${p.title}`);
+		}
+		return;
+	}
+
+	if (command === "approvals") {
+		const approvals = await shepherd.listPendingApprovals(BACKGROUND_CONTEXT);
+		if (asJson) {
+			console.log(JSON.stringify(approvals, null, 2));
+			return;
+		}
+		if (approvals.length === 0) {
+			console.log("No pending approvals.");
+			return;
+		}
+		for (const a of approvals) {
+			console.log(`  [${a.kind.toUpperCase()}] ${a.prKey} (task ${a.taskId}) — ${a.event}`);
+		}
+		return;
+	}
+
+	if (command === "gc") {
+		const res = await shepherd.pruneOrphanWorktrees(BACKGROUND_CONTEXT);
+		if (asJson) {
+			console.log(JSON.stringify(res, null, 2));
+			return;
+		}
+		console.log(
+			`Pruned ${res.removedPaths.length} orphaned worktree(s) across ${res.prunedRepos.length} repo(s).`,
+		);
+		for (const err of res.errors) {
+			console.error(`  warning: ${err}`);
+		}
+		return;
+	}
+
+	if (command === "export") {
+		const prId = args[0];
+		if (!prId) {
+			throw new Error("Usage: pr-shepherd export <pr-number|owner/repo#number> [output.md]");
+		}
+		const { ref, markdown } = await shepherd.exportPrMarkdown(prId, BACKGROUND_CONTEXT);
+		const outFile = args[1];
+		if (outFile) {
+			const resolved = path.resolve(outFile);
+			await fs.mkdir(path.dirname(resolved), { recursive: true });
+			await fs.writeFile(resolved, markdown, "utf8");
+			console.log(`Exported ${ref.key} review to ${resolved}`);
+		} else {
+			process.stdout.write(markdown);
+		}
+	}
+}
+
 async function main(): Promise<void> {
 	const argv = process.argv.slice(2);
 	if (argv.includes("--help") || argv.includes("-h")) {
@@ -57,6 +210,8 @@ async function main(): Promise<void> {
 	}
 	const forceRepl = argv.includes("--repl");
 	const initConfigIdx = argv.indexOf("--init-config");
+	const positional = extractPositionalArgs(argv);
+	const oneShotCmd = positional[0] && ONE_SHOT_COMMANDS.has(positional[0]) ? positional[0] : undefined;
 
 	const { config, detection, models, piConfig } = loadShepherdRuntimeConfig(argv, process.env);
 
@@ -67,6 +222,24 @@ async function main(): Promise<void> {
 		const written = writeStarterConfig(target, config, { force: argv.includes("--force") });
 		console.log(`${GREEN}Wrote PR Shepherd TOML config to ${written}${RESET}`);
 		console.log(`${DIM}Edit db_path, post_comments (true/false), repos, etc., then run 'npm start'.${RESET}`);
+		return;
+	}
+
+	if (oneShotCmd) {
+		const shepherd = await PrShepherd.open(
+			{
+				config,
+				models,
+				startPoller: false,
+				resumeTasks: false,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			await runOneShotCommand(oneShotCmd, positional.slice(1), argv.includes("--json"), shepherd);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
 		return;
 	}
 
@@ -694,6 +867,24 @@ async function runRepl(options: {
 						console.log("");
 						break;
 					}
+					case "export": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: export <pr-number|owner/repo#number> [file.md]");
+							break;
+						}
+						const { ref, markdown } = await shepherd.exportPrMarkdown(id, BACKGROUND_CONTEXT);
+						const outFile = rest[1];
+						if (outFile) {
+							const resolved = path.resolve(outFile);
+							await fs.mkdir(path.dirname(resolved), { recursive: true });
+							await fs.writeFile(resolved, markdown, "utf8");
+							console.log(`${GREEN}Exported ${ref.key} review to ${resolved}${RESET}`);
+						} else {
+							console.log(`\n${markdown}`);
+						}
+						break;
+					}
 					case "diff":
 					case "changes": {
 						const id = rest[0];
@@ -1115,6 +1306,7 @@ ${BOLD}Commands:${RESET}
   ci / checks <pr>               Show CI status and failing job log excerpts for a PR
   fix-ci <pr>                    Send failing CI logs to the PR agent to diagnose and fix
   comments <pr>                  Show GitHub PR conversation comments, reviews, and inline threads
+  export <pr> [file.md]          Export PR findings, Q&A, and approval draft as Markdown
   review <pr>                    Manually submit a review run for a PR
   show <pr>                      Show findings, summary, pending approval, pushed commits, and transcript
   answer <pr> <id> <reply>       Answer a finding/question so the agent starts working on it immediately
