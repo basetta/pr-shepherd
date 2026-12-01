@@ -29,9 +29,11 @@ import {
 	createCliGitHubAdapter,
 	inspectWorktreeChanges,
 	openExternalUrl,
+	pruneOrphanWorktreesOnDisk,
 	type GitHubAdapter,
 	type RebasePrResult,
 	type WorktreeChangesResult,
+	type WorktreeGcResult,
 } from "./git.ts";
 import { inferModelPricing } from "./pi-models.ts";
 import {
@@ -530,7 +532,35 @@ export class PrShepherd {
 			await shepherd.ensurePollerRunning(context);
 		}
 
+		// Best-effort startup garbage collection for orphaned worktrees from prior sessions.
+		if ((existingReg?.pollCycle ?? 0) > 0) {
+			shepherd
+				.pruneOrphanWorktrees(context)
+				.then((gc) => {
+					if (gc.removedPaths.length > 0) {
+						options.onEvent?.(
+							`Pruned ${gc.removedPaths.length} orphaned worktree(s) from ${options.config.worktreesDir}`,
+						);
+					}
+				})
+				.catch(() => {});
+		}
+
 		return shepherd;
+	}
+
+	async pruneOrphanWorktrees(context: Context = BACKGROUND_CONTEXT): Promise<WorktreeGcResult> {
+		const reg = await this.harness.snapshot(ShepherdRegistryDoc, context);
+		const activeWorktreePaths = new Set<string>();
+		for (const ref of Object.values(reg?.prs ?? {})) {
+			if (ref.worktreePath) activeWorktreePaths.add(ref.worktreePath);
+		}
+		const watchedRepoPaths = Object.values(reg?.repos ?? {}).map((r) => r.localPath);
+		return await pruneOrphanWorktreesOnDisk({
+			worktreesDir: this.config.worktreesDir,
+			activeWorktreePaths,
+			watchedRepoPaths,
+		});
 	}
 
 	getDefaultModel(): ModelRef {

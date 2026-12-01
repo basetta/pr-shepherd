@@ -881,6 +881,20 @@ async function runRepl(options: {
 						}
 						break;
 					}
+					case "gc":
+					case "prune-worktrees": {
+						const gc = await shepherd.pruneOrphanWorktrees(BACKGROUND_CONTEXT);
+						if (gc.removedPaths.length === 0) {
+							console.log(`${DIM}No orphaned worktrees found in ${shepherd.config.worktreesDir} (pruned ${gc.prunedRepos.length} repo(s)).${RESET}`);
+						} else {
+							console.log(
+								`${GREEN}Removed ${gc.removedPaths.length} orphaned worktree(s) and pruned ${gc.prunedRepos.length} repo(s):${RESET}`,
+							);
+							for (const p of gc.removedPaths) console.log(`  - ${p}`);
+						}
+						for (const err of gc.errors) console.log(`${YELLOW}  warning: ${err}${RESET}`);
+						break;
+					}
 					case "usage": {
 						const usage = await shepherd.usage(BACKGROUND_CONTEXT);
 						console.log(JSON.stringify(usage, null, 2));
@@ -1006,6 +1020,7 @@ ${BOLD}Commands:${RESET}
   models [filter]                List available models (proxy, OAuth, and env-keyed providers)
   model [pr] <provider>/<id>     Show or switch model globally (persisted) or for a single PR
   config [comments on|off|init]  Show config, toggle GitHub PR commenting, or write starter config.toml
+  gc / prune-worktrees           Remove orphaned PR worktrees and run git worktree prune
   tasks                          Inspect live durable tasks (poller, runs, parked approvals)
   usage                          Show session token & cost totals
   quit                           Gracefully close harness (state persists in SQLite)

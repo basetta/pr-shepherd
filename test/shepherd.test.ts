@@ -3060,3 +3060,109 @@ test("checkBlockedBashCommand blocks direct/wrapped git push and mutating gh com
 	assert.equal(checkBlockedBashCommand("gh api repos/acme/demo/pulls/42"), undefined);
 	assert.equal(checkBlockedBashCommand("gh api repos/acme/demo/pulls/42 -X GET"), undefined);
 });
+
+test("PR Shepherd: pruneOrphanWorktrees removes untracked worktrees while preserving active and unrelated dirs", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-gc-"));
+	try {
+		const { repoPath, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+		await fs.mkdir(worktreesDir, { recursive: true });
+
+		const activeWt = path.join(worktreesDir, "acme_demo-pr-50");
+		await runCmd("git", ["worktree", "add", "--detach", activeWt, prSha], repoPath);
+
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return [
+					{
+						number: 50,
+						title: "Active PR",
+						author: "alice",
+						url: "https://github.com/acme/demo/pull/50",
+						baseRefName: "main",
+						headRefName: "feat/active",
+						headRefOid: prSha,
+						isDraft: false,
+						updatedAt: "2026-12-01T09:00:00Z",
+					},
+				];
+			},
+			async ensureWorktree() {
+				return activeWt;
+			},
+			async getPrDiff({ baseRef, headSha }) {
+				return { mode: "full", range: `${baseRef}..${headSha}`, changedFiles: "M a.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "All green";
+			},
+			async postReview() {
+				return "Posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([fauxAssistantMessage("Reviewed #50")]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 1);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			// Create orphan real git worktree, orphan stale PR dir, and an unrelated non-worktree dir
+			const orphanGitWt = path.join(worktreesDir, "acme_demo-pr-999");
+			await runCmd("git", ["worktree", "add", "--detach", orphanGitWt, prSha], repoPath);
+			const orphanStaleDir = path.join(worktreesDir, "acme_demo-pr-888");
+			await fs.mkdir(orphanStaleDir, { recursive: true });
+			const unrelatedDir = path.join(worktreesDir, "keep-unrelated");
+			await fs.mkdir(unrelatedDir, { recursive: true });
+
+			const gc = await shepherd.pruneOrphanWorktrees(BACKGROUND_CONTEXT);
+			assert.equal(gc.errors.length, 0);
+			assert.equal(gc.removedPaths.length, 2);
+			assert.ok(gc.removedPaths.includes(path.resolve(orphanGitWt)));
+			assert.ok(gc.removedPaths.includes(path.resolve(orphanStaleDir)));
+			assert.ok(gc.prunedRepos.includes(path.resolve(repoPath)));
+
+			// Active tracked worktree and unrelated dir must remain intact
+			await fs.access(activeWt);
+			await fs.access(unrelatedDir);
+			await assert.rejects(() => fs.access(orphanGitWt));
+			await assert.rejects(() => fs.access(orphanStaleDir));
+
+			const wtList = (await runCmd("git", ["worktree", "list"], repoPath)).stdout;
+			assert.ok(wtList.includes("acme_demo-pr-50"));
+			assert.ok(!wtList.includes("acme_demo-pr-999"));
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

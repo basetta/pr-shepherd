@@ -102,8 +102,8 @@ When `removeWorktree()` fails transiently, a watched repo is removed, or the pro
 - `test/shepherd.test.ts`
 
 ### Acceptance Criteria
-- [ ] `PrShepherd.pruneOrphanWorktrees()` removes untracked worktrees while preserving active tracked PR worktrees.
-- [ ] `git worktree prune` cleans stale git administrative entries on watched repos.
-- [ ] REPL `gc` command invokes it and prints a concise summary.
-- [ ] Integration test verifies active worktree is kept and orphan worktree is deleted.
-- [ ] `npm run typecheck && npm test` passes.
+- [x] `PrShepherd.pruneOrphanWorktrees()` removes untracked worktrees while preserving active tracked PR worktrees.
+- [x] `git worktree prune` cleans stale git administrative entries on watched repos.
+- [x] REPL `gc` command invokes it and prints a concise summary.
+- [x] Integration test verifies active worktree is kept and orphan worktree is deleted.
+- [x] `npm run typecheck && npm test` passes.

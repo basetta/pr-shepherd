@@ -1188,6 +1188,113 @@ async function commitExists(cwd: string, ref: string): Promise<boolean> {
 	return res.exitCode === 0;
 }
 
+export interface WorktreeGcResult {
+	readonly removedPaths: readonly string[];
+	readonly prunedRepos: readonly string[];
+	readonly errors: readonly string[];
+}
+
+export async function pruneOrphanWorktreesOnDisk(options: {
+	readonly worktreesDir: string;
+	readonly activeWorktreePaths: ReadonlySet<string>;
+	readonly watchedRepoPaths: readonly string[];
+}): Promise<WorktreeGcResult> {
+	const removedPaths: string[] = [];
+	const prunedRepos: string[] = [];
+	const errors: string[] = [];
+
+	const activeResolved = new Set<string>();
+	for (const p of options.activeWorktreePaths) {
+		if (!p) continue;
+		activeResolved.add(path.resolve(p));
+		try {
+			activeResolved.add(await fs.realpath(p));
+		} catch {
+			// path may not exist on disk
+		}
+	}
+
+	const repoPathsToPrune = new Set<string>();
+	for (const r of options.watchedRepoPaths) {
+		if (r) repoPathsToPrune.add(path.resolve(r));
+	}
+
+	const rootDir = path.resolve(options.worktreesDir);
+	if (await pathExists(rootDir)) {
+		let entries: import("node:fs").Dirent[];
+		try {
+			entries = await fs.readdir(rootDir, { withFileTypes: true });
+		} catch (err) {
+			errors.push(`readdir(${rootDir}): ${err instanceof Error ? err.message : String(err)}`);
+			entries = [];
+		}
+
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			const fullPath = path.resolve(rootDir, entry.name);
+			let realFullPath = fullPath;
+			try {
+				realFullPath = await fs.realpath(fullPath);
+			} catch {
+				// ignore
+			}
+			if (activeResolved.has(fullPath) || activeResolved.has(realFullPath)) continue;
+
+			// Safety guard: only remove directories that look like a PR shepherd worktree
+			// (either match `*-pr-<number>` or contain a `.git` file pointing into `.git/worktrees/`).
+			let linkedRepoRoot: string | undefined;
+			const dotGitPath = path.join(fullPath, ".git");
+			try {
+				const st = await fs.stat(dotGitPath);
+				if (st.isFile()) {
+					const content = await fs.readFile(dotGitPath, "utf8");
+					const m = content.match(/^gitdir:\s*(.+)$/m);
+					if (m?.[1]) {
+						const gitDirResolved = path.resolve(fullPath, m[1].trim());
+						const worktreesMarker = `${path.sep}.git${path.sep}worktrees${path.sep}`;
+						const idx = gitDirResolved.indexOf(worktreesMarker);
+						if (idx > 0) {
+							linkedRepoRoot = gitDirResolved.slice(0, idx);
+						}
+					}
+				}
+			} catch {
+				// No .git file — check naming convention below
+			}
+
+			const matchesPrNaming = /-pr-\d+$/.test(entry.name);
+			if (!linkedRepoRoot && !matchesPrNaming) {
+				continue;
+			}
+
+			try {
+				if (linkedRepoRoot && (await pathExists(linkedRepoRoot))) {
+					repoPathsToPrune.add(linkedRepoRoot);
+					await runCmd("git", ["worktree", "remove", "--force", fullPath], linkedRepoRoot, {
+						allowExitCodes: [0, 1, 128],
+					}).catch(() => {});
+				}
+				await fs.rm(fullPath, { recursive: true, force: true });
+				removedPaths.push(fullPath);
+			} catch (err) {
+				errors.push(`remove(${fullPath}): ${err instanceof Error ? err.message : String(err)}`);
+			}
+		}
+	}
+
+	for (const repoPath of repoPathsToPrune) {
+		if (!(await pathExists(repoPath))) continue;
+		try {
+			await runCmd("git", ["worktree", "prune"], repoPath, { allowExitCodes: [0, 1, 128] });
+			prunedRepos.push(repoPath);
+		} catch (err) {
+			errors.push(`prune(${repoPath}): ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+
+	return { removedPaths, prunedRepos, errors };
+}
+
 async function pathExists(target: string): Promise<boolean> {
 	try {
 		await fs.access(target);
