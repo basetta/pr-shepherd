@@ -1,0 +1,1688 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { stdin as input, stdout as output } from "node:process";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type {
+	ConversationId,
+	ConversationView,
+	ConversationWatch,
+	DocumentWatch,
+	LiveState,
+	ModelRef,
+	TaskGraph,
+	TaskGraphWatch,
+} from "@earendil-works/pi-durable";
+import { collectAvailableModels, type SelectableModel } from "../config.ts";
+import { sendDesktopNotification } from "../notify.ts";
+import {
+	summarizeTaskActivity,
+	type AgentActivity,
+	type AgentRunRow,
+	type AgentsOverview,
+	type PendingApproval,
+	type PrSummaryRow,
+} from "../shepherd.ts";
+import {
+	ShepherdRegistryDoc,
+	type FindingStatus,
+	type MergeMethod,
+	type ReviewEvent,
+	type ShepherdRegistryState,
+} from "../state.ts";
+import {
+	BG_BLUE,
+	BOLD,
+	BRIGHT_GREEN,
+	CYAN,
+	DIM,
+	ESC,
+	formatCost,
+	GREEN,
+	INVERSE,
+	RED,
+	RESET,
+	SPINNER_FRAMES,
+	stripAnsi,
+	truncateAnsi,
+	truncatePlain,
+	visibleLength,
+	WHITE,
+	YELLOW,
+} from "./ansi.ts";
+import {
+	nextThinkingLevel,
+	type AgentsFilterMode,
+	type DetailSnapshot,
+	type DetailTab,
+	type EventLogEntry,
+	type FilterMode,
+	type InputPromptState,
+	type RunTuiOptions,
+	type ViewMode,
+} from "./types.ts";
+import { renderAgentsPane } from "./views/agents.ts";
+import { renderDetailPane } from "./views/detail.ts";
+import { renderEventsPane, renderHelpPane, renderKeyLegend } from "./views/events.ts";
+import { renderModelPickerPane } from "./views/models.ts";
+import { filterPrRows, renderPrTable, renderTablePreviewPane, renderWorkingAgentsBanner } from "./views/table.ts";
+
+export {
+	colorizeCiLogLine,
+	colorizeDiffLine,
+	formatCost,
+	formatElapsed,
+	formatMergeBadge,
+	formatSeverity,
+	formatTokens,
+	padRight,
+	stripAnsi,
+	truncateAnsi,
+	truncatePlain,
+	visibleLength,
+	wrapText,
+} from "./ansi.ts";
+export {
+	nextThinkingLevel,
+	THINKING_LEVEL_CYCLE,
+	type AgentsFilterMode,
+	type DetailSnapshot,
+	type DetailTab,
+	type EventLogEntry,
+	type FilterMode,
+	type InputPromptState,
+	type RunTuiOptions,
+	type ViewMode,
+} from "./types.ts";
+export { renderAgentsPane } from "./views/agents.ts";
+export { renderDetailPane } from "./views/detail.ts";
+export { renderEventsPane, renderHelpPane, renderKeyLegend } from "./views/events.ts";
+export { renderModelPickerPane } from "./views/models.ts";
+export { filterPrRows, renderPrTable, renderTablePreviewPane, renderWorkingAgentsBanner } from "./views/table.ts";
+
+export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" | "repl"> {
+	if (!input.isTTY || !output.isTTY) {
+		throw new Error("Interactive TUI requires a TTY terminal.");
+	}
+
+	let mode: ViewMode = "table";
+	let detailTab: DetailTab = "findings";
+	let filterMode: FilterMode = "all";
+	let searchQuery = "";
+	let selectedPrIndex = 0;
+	let prScrollOffset = 0;
+	let selectedFindingIndex = 0;
+	let findingScrollOffset = 0;
+	let textScrollOffset = 0;
+	let modelPickerIndex = 0;
+	let modelPickerReturnMode: "table" | "detail" | "agents" = "table";
+	let modelPickerScope: "all" | "pr" = "all";
+	let modelPickerTargetPrKey: string | undefined;
+	let modelPickerQuery = "";
+	let agentsFilter: AgentsFilterMode = "running";
+	let agentsReturnMode: "table" | "detail" = "table";
+	let selectedAgentIndex = 0;
+	let agentsScrollOffset = 0;
+	let eventsReturnMode: "table" | "detail" | "agents" = "table";
+	let eventsScrollOffset = 0;
+	let notifyEnabled = Boolean(options.initialNotify);
+	const localEventLog: EventLogEntry[] = [...(options.getEventHistory?.() ?? [])];
+	let seenApprovalTaskIds = new Set<string>();
+	let seenCriticalFindingKeys = new Set<string>();
+	let initializedApprovals = false;
+
+	const recordLocalEvent = (msg: string) => {
+		const clean = stripAnsi(msg).replace(/[\r\n]+/g, " ").trim();
+		if (!clean) return;
+		localEventLog.push({ at: Date.now(), message: clean });
+		if (localEventLog.length > 200) {
+			localEventLog.splice(0, localEventLog.length - 200);
+		}
+	};
+
+	const notifyIfEnabled = (title: string, message: string) => {
+		if (!notifyEnabled) return;
+		sendDesktopNotification({
+			title,
+			message,
+			bell: output.isTTY,
+			writeBell: () => {
+				if (output.isTTY) output.write("\x07");
+			},
+		});
+	};
+
+	let rows: PrSummaryRow[] = [];
+	let repoCount = 0;
+	let pendingApprovals: PendingApproval[] = [];
+	let agentActivity: AgentActivity = {
+		workingCount: 0,
+		awaitingApprovalCount: 0,
+		polling: false,
+		workingConversationIds: new Set(),
+		workingAgents: [],
+	};
+	let agentsOverview: AgentsOverview = {
+		agents: [],
+		sessionUsage: {
+			inputTokens: 0,
+			outputTokens: 0,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			totalTokens: 0,
+			totalCost: 0,
+			byModel: [],
+		},
+		workingCount: 0,
+		awaitingApprovalCount: 0,
+		polling: false,
+	};
+	let detail: DetailSnapshot | undefined;
+	let statusMessage = "Ready. Use ↑/↓ to browse PRs, Enter to inspect findings, m to choose model, ? for help.";
+	let showHelpOverlay = false;
+	let promptState: InputPromptState | undefined;
+	let busyAction = false;
+
+	let taskWatch: TaskGraphWatch | undefined;
+	let registryWatch: DocumentWatch<ShepherdRegistryState> | undefined;
+	let activePrWatch: ConversationWatch | undefined;
+	let watchedPrKey: string | undefined;
+	let refreshTimer: NodeJS.Timeout | undefined;
+	let refreshSeq = 0;
+	let spinnerTimer: NodeJS.Timeout | undefined;
+	let workingRefreshTimer: NodeJS.Timeout | undefined;
+	let spinnerFrame = 0;
+	const workingSince = new Map<ConversationId, number>();
+	let closed = false;
+	let exitAction: "quit" | "repl" = "quit";
+
+	const availableModels: SelectableModel[] = await collectAvailableModels(
+		options.models,
+		options.piConfig,
+		options.currentModel(),
+	);
+
+	const filteredModels = (): SelectableModel[] => {
+		const q = modelPickerQuery.trim().toLowerCase();
+		if (!q) return availableModels;
+		return availableModels.filter((m) => `${m.provider}/${m.modelId} ${m.tag}`.toLowerCase().includes(q));
+	};
+
+	const activeModelForPicker = (): ModelRef => {
+		if (modelPickerScope === "pr" && modelPickerTargetPrKey) {
+			if (detail?.prKey === modelPickerTargetPrKey && detail.model) return detail.model;
+			const found = rows.find((r) => r.ref.key === modelPickerTargetPrKey);
+			if (found?.model) return found.model;
+		}
+		return options.currentModel();
+	};
+
+	const filteredAgents = (): readonly AgentRunRow[] => {
+		if (agentsFilter === "running") {
+			return agentsOverview.agents.filter((a) => a.status === "working");
+		}
+		return agentsOverview.agents;
+	};
+
+	const selectedAgent = (): AgentRunRow | undefined => {
+		const list = filteredAgents();
+		if (list.length === 0) return undefined;
+		selectedAgentIndex = Math.max(0, Math.min(selectedAgentIndex, list.length - 1));
+		return list[selectedAgentIndex];
+	};
+
+	const openAgentsView = () => {
+		agentsReturnMode = mode === "detail" ? "detail" : "table";
+		agentsFilter = agentActivity.workingCount > 0 ? "running" : "all";
+		selectedAgentIndex = 0;
+		agentsScrollOffset = 0;
+		mode = "agents";
+		render();
+		void refreshData();
+	};
+
+	const openModelPicker = (scope: "all" | "pr") => {
+		modelPickerReturnMode = mode === "detail" ? "detail" : mode === "agents" ? "agents" : "table";
+		const targetPr =
+			mode === "agents"
+				? selectedAgent()?.prKey && rows.some((r) => r.ref.key === selectedAgent()?.prKey)
+					? selectedAgent()?.prKey
+					: undefined
+				: selectedRow()?.ref.key;
+		modelPickerTargetPrKey = targetPr;
+		modelPickerScope = scope === "pr" && modelPickerTargetPrKey ? "pr" : "all";
+		modelPickerQuery = "";
+		const cur = activeModelForPicker();
+		const list = filteredModels();
+		const idx = list.findIndex((m) => m.provider === cur.provider && m.modelId === cur.modelId);
+		modelPickerIndex = idx >= 0 ? idx : 0;
+		mode = "models";
+		render();
+	};
+
+	const filteredRows = (): PrSummaryRow[] => filterPrRows(rows, filterMode, searchQuery);
+
+	const selectedRow = (): PrSummaryRow | undefined => {
+		const list = filteredRows();
+		if (list.length === 0) return undefined;
+		selectedPrIndex = Math.max(0, Math.min(selectedPrIndex, list.length - 1));
+		return list[selectedPrIndex];
+	};
+
+	const detailFor = (row: PrSummaryRow | undefined): DetailSnapshot | undefined => {
+		if (!row || !detail || detail.prKey !== row.ref.key) return undefined;
+		return detail;
+	};
+
+	const pendingApprovalFor = (row: PrSummaryRow | undefined): PendingApproval | undefined => {
+		if (!row) return undefined;
+		const matchedDetail = detailFor(row);
+		if (matchedDetail?.pendingApproval) return matchedDetail.pendingApproval;
+		return pendingApprovals.find(
+			(a) => a.conversationId === row.ref.conversationId || a.prKey === row.ref.key,
+		);
+	};
+
+	const stopPrWatch = async () => {
+		const prev = activePrWatch;
+		activePrWatch = undefined;
+		watchedPrKey = undefined;
+		if (prev) {
+			await prev.stop().catch(() => {});
+		}
+	};
+
+	const ensurePrWatch = async (prKey: string | undefined) => {
+		if (prKey === watchedPrKey) return;
+		await stopPrWatch();
+		if (!prKey || closed) return;
+		try {
+			const { watch } = await options.shepherd.watchPr(prKey, BACKGROUND_CONTEXT);
+			if (closed) {
+				await watch.stop().catch(() => {});
+				return;
+			}
+			activePrWatch = watch;
+			watchedPrKey = prKey;
+			applyLiveView(prKey, watch.value);
+			watch.start(async (call) => {
+				if (closed || call.kind !== "value") return;
+				applyLiveView(prKey, call.value);
+				scheduleDataRefresh();
+			});
+		} catch {
+			// Ignore if conversation disappeared
+		}
+	};
+
+	const applyLiveView = (prKey: string, view: ConversationView) => {
+		if (detail && detail.prKey === prKey) {
+			detail = {
+				...detail,
+				live: view.docs["pi.live"] as LiveState | undefined,
+			};
+			render();
+		}
+	};
+
+	const syncActivityTimers = () => {
+		if (closed) return;
+		const hasMotion = agentActivity.workingCount > 0 || agentActivity.polling || busyAction;
+		if (hasMotion && !spinnerTimer) {
+			spinnerTimer = setInterval(() => {
+				spinnerFrame = (spinnerFrame + 1) % SPINNER_FRAMES.length;
+				render();
+			}, 140);
+		} else if (!hasMotion && spinnerTimer) {
+			clearInterval(spinnerTimer);
+			spinnerTimer = undefined;
+		}
+
+		const hasLiveAgents = agentActivity.workingCount > 0 || agentActivity.polling;
+		if (hasLiveAgents && !workingRefreshTimer) {
+			workingRefreshTimer = setInterval(() => {
+				void refreshData();
+			}, 1000);
+		} else if (!hasLiveAgents && workingRefreshTimer) {
+			clearInterval(workingRefreshTimer);
+			workingRefreshTimer = undefined;
+		}
+	};
+
+	const syncWorkingSince = (workingIds: ReadonlySet<ConversationId>, agents?: AgentActivity["workingAgents"]) => {
+		const now = Date.now();
+		for (const id of workingIds) {
+			const agentStart = agents?.find((a) => a.conversationId === id)?.startedAt;
+			if (agentStart !== undefined) {
+				workingSince.set(id, agentStart);
+			} else if (!workingSince.has(id)) {
+				workingSince.set(id, now);
+			}
+		}
+		for (const id of [...workingSince.keys()]) {
+			if (!workingIds.has(id)) workingSince.delete(id);
+		}
+	};
+
+	const applyTaskGraph = (graph: TaskGraph) => {
+		const summary = summarizeTaskActivity(Object.values(graph.tasks));
+		syncWorkingSince(summary.workingConversationIds, agentActivity.workingAgents);
+		agentActivity = {
+			...agentActivity,
+			workingCount: summary.workingConversationIds.size,
+			awaitingApprovalCount: summary.awaitingApprovalConversationIds.size,
+			polling: summary.polling,
+			workingConversationIds: summary.workingConversationIds,
+		};
+		syncActivityTimers();
+		render();
+	};
+
+	const refreshData = async () => {
+		if (closed) return;
+		const seq = ++refreshSeq;
+		try {
+			const prevSelectedKey = selectedRow()?.ref.key;
+			const prevDetailKey = mode === "detail" ? detail?.prKey : undefined;
+			const [nextRows, repos, approvals, nextActivity, nextOverview] = await Promise.all([
+				options.shepherd.listPrs(BACKGROUND_CONTEXT),
+				options.shepherd.listRepos(BACKGROUND_CONTEXT),
+				options.shepherd.listPendingApprovals(BACKGROUND_CONTEXT),
+				options.shepherd.getAgentActivity(BACKGROUND_CONTEXT),
+				options.shepherd.getAgentsOverview(BACKGROUND_CONTEXT),
+			]);
+			if (closed || seq !== refreshSeq) return;
+			rows = nextRows;
+			repoCount = repos.length;
+			pendingApprovals = approvals;
+			const nextApprovalIds = new Set(approvals.map((a) => String(a.taskId)));
+			const nextCriticalKeys = new Set<string>();
+			for (const row of nextRows) {
+				for (const f of row.state?.findings ?? []) {
+					if (f.severity === "critical" && f.status === "open") {
+						nextCriticalKeys.add(`${row.ref.key}:${f.id}`);
+					}
+				}
+			}
+			if (initializedApprovals) {
+				for (const approval of approvals) {
+					if (!seenApprovalTaskIds.has(String(approval.taskId))) {
+						const kindLabel = approval.kind === "push" ? "Push approval" : `${approval.event} review approval`;
+						notifyIfEnabled("PR Shepherd — Approval Needed", `${kindLabel} on ${approval.prKey}: ${approval.prTitle}`);
+						break;
+					}
+				}
+				for (const row of nextRows) {
+					const newCrit = (row.state?.findings ?? []).find(
+						(f) => f.severity === "critical" && f.status === "open" && !seenCriticalFindingKeys.has(`${row.ref.key}:${f.id}`),
+					);
+					if (newCrit) {
+						notifyIfEnabled("PR Shepherd — Critical Finding", `${row.ref.key}: ${newCrit.title}`);
+						break;
+					}
+				}
+			}
+			seenApprovalTaskIds = nextApprovalIds;
+			seenCriticalFindingKeys = nextCriticalKeys;
+			initializedApprovals = true;
+			agentActivity = nextActivity;
+			agentsOverview = nextOverview;
+			syncWorkingSince(nextActivity.workingConversationIds, nextActivity.workingAgents);
+			syncActivityTimers();
+
+			// Keep selection pinned to the same PR if other PRs were added or closed/removed
+			if (prevSelectedKey) {
+				const nextFiltered = filteredRows();
+				const sameIdx = nextFiltered.findIndex((r) => r.ref.key === prevSelectedKey);
+				if (sameIdx >= 0) {
+					selectedPrIndex = sameIdx;
+				}
+			}
+
+			// If the PR currently open in Detail view was closed/merged and removed, return cleanly to table
+			if (mode === "detail" && prevDetailKey && !rows.some((r) => r.ref.key === prevDetailKey)) {
+				mode = "table";
+				statusMessage = `PR ${prevDetailKey} was closed/merged and removed.`;
+				void stopPrWatch();
+			}
+
+			const current = selectedRow();
+			if (current) {
+				const d = await options.shepherd.getPrDetails(current.ref.key, BACKGROUND_CONTEXT);
+				if (closed || seq !== refreshSeq) return;
+				const prevLive = detail?.prKey === current.ref.key ? detail.live : undefined;
+				detail = {
+					prKey: current.ref.key,
+					model: d.model,
+					usage: d.usage,
+					summary: d.state?.summary,
+					findings: d.state?.findings ?? [],
+					pendingApproval: d.pendingApproval,
+					recentMessages: d.recentMessages,
+					live: d.live ?? prevLive,
+					lastReviewedSha: d.state?.lastReviewedSha,
+					agentChanges: d.agentChanges,
+					ciStatus: d.ciStatus,
+				};
+				if (selectedFindingIndex >= detail.findings.length) {
+					selectedFindingIndex = Math.max(0, detail.findings.length - 1);
+				}
+				if (mode === "detail" || current.busy) {
+					void ensurePrWatch(current.ref.key);
+				}
+			} else {
+				detail = undefined;
+				void stopPrWatch();
+			}
+		} catch (error) {
+			statusMessage = `Refresh error: ${error instanceof Error ? error.message : String(error)}`;
+		}
+		if (!closed && seq === refreshSeq) {
+			render();
+		}
+	};
+
+	const scheduleDataRefresh = () => {
+		if (closed || refreshTimer) return;
+		refreshTimer = setTimeout(() => {
+			refreshTimer = undefined;
+			void refreshData();
+		}, 120);
+	};
+
+	const render = () => {
+		if (closed) return;
+		const cols = Math.max(60, output.columns || 100);
+		const termRows = Math.max(18, output.rows || 30);
+		const spin = SPINNER_FRAMES[spinnerFrame]!;
+		const now = Date.now();
+
+		const lines: string[] = [];
+
+		// 1. Header bar
+		const model = options.currentModel();
+		const workingBadge =
+			agentActivity.workingCount > 0
+				? ` ${BRIGHT_GREEN}${BOLD}${spin} [${agentActivity.workingCount} working]${RESET}${BG_BLUE}${WHITE}${BOLD}`
+				: ` ${DIM}working:0${RESET}${BG_BLUE}${WHITE}${BOLD}`;
+		const pollingBadge = agentActivity.polling
+			? ` ${CYAN}${BOLD}${spin} [polling]${RESET}${BG_BLUE}${WHITE}${BOLD}`
+			: "";
+		const approvalBadge =
+			pendingApprovals.length > 0
+				? ` ${YELLOW}${BOLD}[${pendingApprovals.length} approval${pendingApprovals.length === 1 ? "" : "s"}]${RESET}${BG_BLUE}${WHITE}${BOLD}`
+				: "";
+		const costBadge = ` ${GREEN}cost:${formatCost(agentsOverview.sessionUsage.totalCost)}${RESET}${BG_BLUE}${WHITE}${BOLD}`;
+		const curThinking = options.shepherd.getThinkingLevel();
+		const thinkingBadge = curThinking
+			? ` ${CYAN}[thinking:${curThinking}]${RESET}${BG_BLUE}${WHITE}${BOLD}`
+			: "";
+		const commentsBadge = !options.shepherd.getPostComments()
+			? ` ${YELLOW}[no-comment]${RESET}${BG_BLUE}${WHITE}${BOLD}`
+			: "";
+		const bellBadge = notifyEnabled ? ` ${YELLOW}[bell]${RESET}${BG_BLUE}${WHITE}${BOLD}` : "";
+		const headerLeft = ` PR Shepherd  ${model.provider}/${model.modelId}  repos:${repoCount}  prs:${rows.length}`;
+		const headerBadges = `${workingBadge}${pollingBadge}${approvalBadge}${costBadge}${thinkingBadge}${commentsBadge}${bellBadge}`;
+		const searchChip = searchQuery ? `/${searchQuery} ` : "";
+		const headerRight =
+			mode === "agents"
+				? `agents:${agentsFilter} `
+				: mode === "events"
+					? `events:${localEventLog.length} `
+					: `${searchChip}filter:${filterMode} `;
+		const maxLeftWidth = Math.max(20, cols - visibleLength(headerBadges) - visibleLength(headerRight) - 1);
+		const clippedLeft = truncateAnsi(headerLeft, maxLeftWidth);
+		const padLen = Math.max(1, cols - visibleLength(clippedLeft) - visibleLength(headerBadges) - visibleLength(headerRight));
+		lines.push(
+			`${BG_BLUE}${WHITE}${BOLD}${clippedLeft}${headerBadges}${" ".repeat(padLen)}${headerRight}${RESET}`,
+		);
+
+		// 2. Live working-agents banner (visible across Table and Detail views whenever 1+ agents are running)
+		const showActivityBanner =
+			!showHelpOverlay && mode !== "models" && mode !== "agents" && mode !== "events" && agentActivity.workingCount > 0;
+		if (showActivityBanner) {
+			lines.push(renderWorkingAgentsBanner(agentActivity, rows, workingSince, spin, now, cols));
+		}
+
+		const headerRows = showActivityBanner ? 2 : 1;
+		const footerHeight = 3;
+		const bodyHeight = Math.max(6, termRows - headerRows - footerHeight);
+		const currentRow =
+			mode === "agents"
+				? (() => {
+						const ag = selectedAgent();
+						return ag?.prKey ? rows.find((r) => r.ref.key === ag.prKey) : undefined;
+					})()
+				: selectedRow();
+		const currentDetail = detailFor(currentRow);
+		const currentApproval = pendingApprovalFor(currentRow);
+
+		if (showHelpOverlay) {
+			lines.push(...renderHelpPane(cols, bodyHeight));
+		} else if (mode === "events") {
+			lines.push(...renderEventsPane(localEventLog, eventsScrollOffset, cols, bodyHeight));
+		} else if (mode === "models") {
+			const filtered = filteredModels();
+			modelPickerIndex = Math.max(0, Math.min(modelPickerIndex, Math.max(0, filtered.length - 1)));
+			lines.push(
+				...renderModelPickerPane(
+					filtered,
+					modelPickerIndex,
+					activeModelForPicker(),
+					modelPickerScope,
+					modelPickerTargetPrKey,
+					modelPickerQuery,
+					availableModels.length,
+					cols,
+					bodyHeight,
+				),
+			);
+		} else if (mode === "agents") {
+			const list = filteredAgents();
+			selectedAgentIndex = Math.max(0, Math.min(selectedAgentIndex, Math.max(0, list.length - 1)));
+			lines.push(
+				...renderAgentsPane(
+					agentsOverview,
+					list,
+					selectedAgentIndex,
+					agentsScrollOffset,
+					agentsFilter,
+					options.currentModel(),
+					workingSince,
+					spin,
+					now,
+					cols,
+					bodyHeight,
+					(nextOffset) => {
+						agentsScrollOffset = nextOffset;
+					},
+				),
+			);
+		} else if (mode === "table") {
+			const list = filteredRows();
+			const hasPreview = bodyHeight >= 14 && list.length > 0;
+			const previewHeight = hasPreview ? Math.min(10, Math.floor(bodyHeight * 0.44)) : 0;
+			const tableHeight = bodyHeight - previewHeight;
+
+			const tableLines = renderPrTable(list, selectedPrIndex, prScrollOffset, spin, cols, tableHeight, (nextOffset) => {
+				prScrollOffset = nextOffset;
+			});
+			lines.push(...tableLines);
+
+			if (hasPreview) {
+				lines.push(
+					...renderTablePreviewPane(currentRow, currentDetail, currentApproval, workingSince, spin, now, cols, previewHeight),
+				);
+			}
+		} else {
+			lines.push(
+				...renderDetailPane(
+					currentRow,
+					currentDetail,
+					options.currentModel(),
+					workingSince,
+					spin,
+					now,
+					detailTab,
+					selectedFindingIndex,
+					findingScrollOffset,
+					textScrollOffset,
+					cols,
+					bodyHeight,
+					(nextOffset) => {
+						findingScrollOffset = nextOffset;
+					},
+				),
+			);
+		}
+
+		// Pad body if short
+		while (lines.length < headerRows + bodyHeight) {
+			lines.push("");
+		}
+
+		// Status bar
+		const statusPrefix = busyAction ? `${CYAN}${spin} ${RESET}` : "";
+		lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
+		if (promptState) {
+			lines.push(`${YELLOW}${BOLD}${promptState.label}:${RESET} ${promptState.value}${INVERSE} ${RESET}`);
+			lines.push(`${DIM}Enter: submit   Esc: cancel${RESET}`);
+		} else {
+			const cleanStatus = statusMessage.replace(/[\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
+			lines.push(truncateAnsi(`${statusPrefix}${cleanStatus}`, cols));
+			lines.push(truncateAnsi(renderKeyLegend(mode, detailTab, Boolean(currentApproval)), cols));
+		}
+
+		// Write full frame in one synchronized buffer write to prevent flicker
+		const frame = `${ESC}[H${lines
+			.slice(0, termRows)
+			.map((l) => `${l.replace(/[\r\n]+/g, " ")}${ESC}[K`)
+			.join("\n")}${ESC}[J`;
+		output.write(frame);
+	};
+
+	// Setup alternate screen + raw mode
+	output.write(`${ESC}[?1049h${ESC}[?25l`);
+	readline.emitKeypressEvents(input);
+	input.setRawMode(true);
+	input.resume();
+
+	const unsubEvents = options.subscribeEvents?.((msg) => {
+		statusMessage = msg;
+		recordLocalEvent(msg);
+		if (/^CI failed on /i.test(msg)) {
+			notifyIfEnabled("PR Shepherd — CI Failed", msg);
+		} else if (/^CI passed on /i.test(msg)) {
+			notifyIfEnabled("PR Shepherd — CI Passed", msg);
+		} else if (/^Approval required/i.test(msg)) {
+			notifyIfEnabled("PR Shepherd — Approval Needed", msg);
+		}
+		scheduleDataRefresh();
+	});
+
+	taskWatch = await options.shepherd.harness.watchTaskGraph(BACKGROUND_CONTEXT);
+	applyTaskGraph(taskWatch.value);
+	taskWatch.start(async (call) => {
+		if (closed || call.kind !== "value") return;
+		applyTaskGraph(call.value);
+		scheduleDataRefresh();
+	});
+
+	registryWatch = await options.shepherd.harness.watchDoc(ShepherdRegistryDoc, BACKGROUND_CONTEXT);
+	registryWatch?.start(async (call) => {
+		if (closed || call.kind !== "value") return;
+		scheduleDataRefresh();
+	});
+
+	const onResize = () => render();
+	output.on("resize", onResize);
+
+	await refreshData();
+
+	const runAsyncAction = (label: string, fn: () => Promise<string>) => {
+		busyAction = true;
+		statusMessage = label;
+		syncActivityTimers();
+		render();
+		void fn()
+			.then((msg) => {
+				statusMessage = msg;
+				recordLocalEvent(msg);
+			})
+			.catch((err) => {
+				const errMsg = `${RED}Error: ${err instanceof Error ? err.message : String(err)}${RESET}`;
+				statusMessage = errMsg;
+				recordLocalEvent(errMsg);
+			})
+			.finally(() => {
+				busyAction = false;
+				syncActivityTimers();
+				void refreshData();
+			});
+	};
+
+	const editPendingApprovalInEditor = (pending: PendingApproval) => {
+		const editorCmd = process.env.VISUAL?.trim() || process.env.EDITOR?.trim() || "vi";
+		const tmpFile = path.join(os.tmpdir(), `pr-shepherd-approval-${pending.taskId}-${Date.now()}.md`);
+		const initialContent =
+			pending.kind === "push"
+				? [
+						`# Edit commit message for push to origin/${pending.headRef ?? "(branch)"}`,
+						"# Lines starting with '#' are ignored. Save empty file to cancel.",
+						pending.commitMessage ?? "",
+						"",
+					].join("\n")
+				: [
+						`# Event: ${pending.event}`,
+						"# Allowed events: COMMENT | APPROVE | REQUEST_CHANGES",
+						"# Edit the review markdown below. Save an empty body to cancel.",
+						"",
+						pending.body,
+						"",
+					].join("\n");
+
+		fs.writeFileSync(tmpFile, initialContent, "utf8");
+
+		// Temporarily leave raw mode and alternate screen so $EDITOR owns the terminal cleanly
+		if (input.isTTY) input.setRawMode(false);
+		output.write(`${ESC}[?25h${ESC}[?1049l`);
+		let edited: string | undefined;
+		let editorErr: string | undefined;
+		try {
+			const parts = editorCmd.split(/\s+/).filter(Boolean);
+			const res = spawnSync(parts[0]!, [...parts.slice(1), tmpFile], { stdio: "inherit" });
+			if (res.error) {
+				editorErr = res.error.message;
+			} else if (res.status !== 0) {
+				editorErr = `${editorCmd} exited with status ${res.status ?? 1}`;
+			} else {
+				edited = fs.readFileSync(tmpFile, "utf8");
+			}
+		} catch (e) {
+			editorErr = e instanceof Error ? e.message : String(e);
+		} finally {
+			try {
+				fs.unlinkSync(tmpFile);
+			} catch {
+				// ignore
+			}
+			output.write(`${ESC}[?1049h${ESC}[?25l`);
+			if (input.isTTY) input.setRawMode(true);
+			input.resume();
+		}
+
+		if (editorErr) {
+			statusMessage = `${RED}Editor error: ${editorErr}${RESET}`;
+			render();
+			return;
+		}
+		if (edited === undefined) {
+			statusMessage = "Edit cancelled.";
+			render();
+			return;
+		}
+
+		if (pending.kind === "push") {
+			const nextMsg = edited
+				.split(/\r?\n/)
+				.filter((l) => !l.trimStart().startsWith("#"))
+				.join("\n")
+				.trim();
+			if (!nextMsg) {
+				statusMessage = "Push approval edit cancelled (empty commit message).";
+				render();
+				return;
+			}
+			runAsyncAction(`Approving push on ${pending.prKey} with edited commit message...`, async () => {
+				const res = await options.shepherd.decideApproval(
+					String(pending.taskId),
+					{ allow: true, overrideCommitMessage: nextMsg },
+					BACKGROUND_CONTEXT,
+				);
+				return `${GREEN}Approved git push on ${res.approval.prKey} with edited commit message (${res.result}).${RESET}`;
+			});
+			return;
+		}
+
+		let nextEvent: ReviewEvent = pending.event === "PUSH" ? "COMMENT" : pending.event;
+		const bodyLines: string[] = [];
+		for (const line of edited.split(/\r?\n/)) {
+			const evMatch = line.match(/^#\s*Event:\s*(COMMENT|APPROVE|REQUEST_CHANGES)\s*$/i);
+			if (evMatch) {
+				nextEvent = evMatch[1]!.toUpperCase() as ReviewEvent;
+				continue;
+			}
+			if (line.startsWith("# Allowed events:") || line.startsWith("# Edit the review markdown")) {
+				continue;
+			}
+			bodyLines.push(line);
+		}
+		const nextBody = bodyLines.join("\n").trim();
+		if (!nextBody && nextEvent !== "APPROVE") {
+			statusMessage = "Review approval edit cancelled (empty body).";
+			render();
+			return;
+		}
+		runAsyncAction(`Posting edited ${nextEvent} review on ${pending.prKey}...`, async () => {
+			const res = await options.shepherd.decideApproval(
+				String(pending.taskId),
+				{ allow: true, overrideEvent: nextEvent, overrideBody: nextBody },
+				BACKGROUND_CONTEXT,
+			);
+			return `${GREEN}Approved edited ${nextEvent} review on ${res.approval.prKey} (${res.result}).${RESET}`;
+		});
+	};
+
+	const submitPrompt = (state: InputPromptState) => {
+		const text = state.value.trim();
+		promptState = undefined;
+		if (state.kind === "search") {
+			searchQuery = text;
+			selectedPrIndex = 0;
+			prScrollOffset = 0;
+			statusMessage = text ? `Search: "${text}" (press '/' then Enter to clear)` : "Cleared search filter.";
+			render();
+			void refreshData();
+			return;
+		}
+		if (
+			!text &&
+			state.kind !== "reject" &&
+			state.kind !== "approve-pr" &&
+			state.kind !== "close-pr" &&
+			state.kind !== "merge-pr" &&
+			state.kind !== "rebase-pr"
+		) {
+			statusMessage = "Cancelled (empty input).";
+			render();
+			return;
+		}
+		if (state.kind === "add-repo") {
+			runAsyncAction(`Adding repo ${text}...`, async () => {
+				const added = await options.shepherd.addRepo(text, BACKGROUND_CONTEXT);
+				await options.shepherd.triggerPoll("tui-add-repo", BACKGROUND_CONTEXT);
+				return `${GREEN}Watching ${added.ownerRepo}${RESET} — polling open PRs...`;
+			});
+		} else if (state.kind === "remove-repo") {
+			runAsyncAction(`Removing repo ${text}...`, async () => {
+				const removed = await options.shepherd.removeRepo(text, BACKGROUND_CONTEXT);
+				return `${YELLOW}Stopped watching ${removed.ownerRepo}.${RESET}`;
+			});
+		} else if (state.kind === "steer" && state.targetPrKey) {
+			runAsyncAction(`Sending steer to ${state.targetPrKey}...`, async () => {
+				const res = await options.shepherd.steerPr(state.targetPrKey!, text, BACKGROUND_CONTEXT);
+				return `${GREEN}Sent (${res.mode}) to ${res.ref.key} — agent started working.${RESET}`;
+			});
+		} else if (state.kind === "fork" && state.targetPrKey) {
+			runAsyncAction(`Forking ${state.targetPrKey} for side investigation...`, async () => {
+				const res = await options.shepherd.forkPr(state.targetPrKey!, text, BACKGROUND_CONTEXT);
+				return `${GREEN}Fork answer:${RESET} ${res.answer.replace(/\s+/g, " ").slice(0, 140)}`;
+			});
+		} else if (state.kind === "reject" && state.targetPrKey) {
+			runAsyncAction(`Rejecting approval on ${state.targetPrKey}...`, async () => {
+				const res = await options.shepherd.decideApproval(
+					state.targetTaskId ?? state.targetPrKey!,
+					{ allow: false, note: text || undefined },
+					BACKGROUND_CONTEXT,
+				);
+				const label = res.approval.kind === "push" ? "push" : "review";
+				return `${YELLOW}Rejected ${label} on ${res.approval.prKey} (${res.result}).${RESET}`;
+			});
+		} else if (state.kind === "approve-pr" && state.targetPrKey) {
+			runAsyncAction(`Approving ${state.targetPrKey} on GitHub...`, async () => {
+				const res = await options.shepherd.approvePr(state.targetPrKey!, text, BACKGROUND_CONTEXT);
+				return `${GREEN}Approved ${res.ref.key} on GitHub.${RESET}`;
+			});
+		} else if (state.kind === "close-pr" && state.targetPrKey) {
+			runAsyncAction(`Closing ${state.targetPrKey} on GitHub...`, async () => {
+				const res = await options.shepherd.closePr(
+					state.targetPrKey!,
+					text ? { comment: text } : undefined,
+					BACKGROUND_CONTEXT,
+				);
+				return `${YELLOW}Closed ${res.ref.key} on GitHub and removed from table.${RESET}`;
+			});
+		} else if (state.kind === "merge-pr" && state.targetPrKey) {
+			const tokens = text.toLowerCase().split(/\s+/).filter(Boolean);
+			const method: MergeMethod = tokens.includes("rebase")
+				? "rebase"
+				: tokens.includes("merge")
+					? "merge"
+					: "squash";
+			const auto = tokens.includes("auto") || tokens.includes("--auto");
+			const deleteBranch = tokens.includes("delete") || tokens.includes("--delete-branch");
+			runAsyncAction(
+				`${auto ? "Enabling auto-merge" : "Merging"} ${state.targetPrKey} (${method})...`,
+				async () => {
+					const res = await options.shepherd.mergePr(
+						state.targetPrKey!,
+						{ method, auto, deleteBranch },
+						BACKGROUND_CONTEXT,
+					);
+					return res.mergedImmediately
+						? `${GREEN}Merged ${res.ref.key} (${method}) and removed from table.${RESET}`
+						: `${GREEN}Enabled auto-merge (${method}) on ${res.ref.key}.${RESET}`;
+				},
+			);
+		} else if (state.kind === "rebase-pr" && state.targetPrKey) {
+			const targetBranch = text.replace(/^origin\//, "").trim() || undefined;
+			runAsyncAction(
+				`Rebasing ${state.targetPrKey} onto origin/${targetBranch ?? "base"}...`,
+				async () => {
+					const res = await options.shepherd.rebasePr(
+						state.targetPrKey!,
+						{ ...(targetBranch ? { targetBranch } : {}), askAgentOnConflict: true },
+						BACKGROUND_CONTEXT,
+					);
+					if (res.result.status === "rebased") {
+						return `${GREEN}Rebased ${res.ref.key} onto origin/${res.targetBase} -> ${res.result.headSha.slice(0, 8)} (pushed with lease).${RESET}`;
+					}
+					if (res.result.status === "up_to_date") {
+						return `${DIM}${res.result.output}${RESET}`;
+					}
+					return `${YELLOW}Rebase conflict on ${res.ref.key} (onto origin/${res.targetBase}) — handed to agent to resolve.${RESET}`;
+				},
+			);
+		} else if (state.kind === "answer-finding" && state.targetPrKey && state.targetFindingId) {
+			runAsyncAction(`Starting agent on ${state.targetFindingId} (${state.targetPrKey})...`, async () => {
+				const res = await options.shepherd.answerFinding(
+					state.targetPrKey!,
+					state.targetFindingId!,
+					text,
+					BACKGROUND_CONTEXT,
+				);
+				const how =
+					res.delivery === "woke_approval"
+						? "unparked approval gate — agent working"
+						: `agent working (${res.delivery})`;
+				return `${GREEN}Answered ${res.findingId} on ${res.ref.key} — ${how}.${RESET}`;
+			});
+		}
+	};
+
+	let onKeypress: ((str: string, key: readline.Key) => void) | undefined;
+
+	try {
+		const done = new Promise<"quit" | "repl">((resolve) => {
+			const finish = (action: "quit" | "repl") => {
+				if (closed) return;
+				closed = true;
+				exitAction = action;
+				resolve(action);
+			};
+
+			onKeypress = (str: string, key: readline.Key) => {
+				if (closed) return;
+
+				if (key.ctrl && key.name === "c") {
+					finish("quit");
+					return;
+				}
+
+				// Inline text prompt input handling
+				if (promptState) {
+					if (key.name === "escape") {
+						promptState = undefined;
+						statusMessage = "Cancelled.";
+						render();
+						return;
+					}
+					if (key.name === "return" || key.name === "enter") {
+						submitPrompt(promptState);
+						return;
+					}
+					if (key.name === "backspace") {
+						promptState.value = promptState.value.slice(0, -1);
+						render();
+						return;
+					}
+					if (str && !key.ctrl && !key.meta && str >= " ") {
+						promptState.value += str;
+						render();
+					}
+					return;
+				}
+
+				if (showHelpOverlay) {
+					if (key.name === "escape" || str === "?" || str === "q" || key.name === "return") {
+						showHelpOverlay = false;
+						render();
+					}
+					return;
+				}
+
+				if (str === "?") {
+					showHelpOverlay = true;
+					render();
+					return;
+				}
+
+				// Model picker overlay
+				if (mode === "models") {
+					const list = filteredModels();
+					if (key.name === "escape") {
+						if (modelPickerQuery.length > 0) {
+							modelPickerQuery = "";
+							modelPickerIndex = 0;
+						} else {
+							mode = modelPickerReturnMode;
+						}
+						render();
+						return;
+					}
+					if (key.name === "tab" && modelPickerTargetPrKey) {
+						modelPickerScope = modelPickerScope === "all" ? "pr" : "all";
+						const cur = activeModelForPicker();
+						const idx = list.findIndex((m) => m.provider === cur.provider && m.modelId === cur.modelId);
+						if (idx >= 0) modelPickerIndex = idx;
+						render();
+						return;
+					}
+					if (key.name === "up" || (key.ctrl && key.name === "p")) {
+						modelPickerIndex = Math.max(0, modelPickerIndex - 1);
+						render();
+						return;
+					}
+					if (key.name === "down" || (key.ctrl && key.name === "n")) {
+						modelPickerIndex = Math.min(Math.max(0, list.length - 1), modelPickerIndex + 1);
+						render();
+						return;
+					}
+					if (key.name === "backspace") {
+						modelPickerQuery = modelPickerQuery.slice(0, -1);
+						modelPickerIndex = 0;
+						render();
+						return;
+					}
+					if (key.name === "return" || key.name === "enter") {
+						const chosen = list[modelPickerIndex];
+						const scope = modelPickerScope;
+						const targetPr = modelPickerTargetPrKey;
+						mode = modelPickerReturnMode;
+						if (chosen) {
+							const ref: ModelRef = { provider: chosen.provider, modelId: chosen.modelId };
+							if (scope === "pr" && targetPr) {
+								runAsyncAction(`Setting model for ${targetPr} to ${ref.provider}/${ref.modelId}...`, async () => {
+									await options.shepherd.setPrModel(targetPr, ref, BACKGROUND_CONTEXT);
+									return `${GREEN}Model for ${targetPr} set to ${ref.provider}/${ref.modelId}.${RESET}`;
+								});
+							} else {
+								runAsyncAction(`Switching default model to ${ref.provider}/${ref.modelId}...`, async () => {
+									await options.shepherd.setModel(ref, BACKGROUND_CONTEXT);
+									options.onModelChanged(ref);
+									return `${GREEN}Default model set to ${ref.provider}/${ref.modelId} (saved & applied to all PRs).${RESET}`;
+								});
+							}
+						} else {
+							render();
+						}
+						return;
+					}
+					if (str && !key.ctrl && !key.meta && str >= " ") {
+						modelPickerQuery += str;
+						modelPickerIndex = 0;
+						render();
+					}
+					return;
+				}
+
+				// Shared global actions
+				if (str === "q") {
+					finish("quit");
+					return;
+				}
+				if (str === ":") {
+					finish("repl");
+					return;
+				}
+				if (str === "L") {
+					if (mode === "events") {
+						mode = eventsReturnMode;
+					} else {
+						eventsReturnMode = mode === "detail" ? "detail" : mode === "agents" ? "agents" : "table";
+						eventsScrollOffset = 0;
+						mode = "events";
+					}
+					render();
+					return;
+				}
+				if (mode === "events") {
+					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b") {
+						mode = eventsReturnMode;
+						render();
+						return;
+					}
+					if (key.name === "up" || str === "k") {
+						eventsScrollOffset = Math.max(0, eventsScrollOffset - 1);
+						render();
+						return;
+					}
+					if (key.name === "down" || str === "j") {
+						eventsScrollOffset += 1;
+						render();
+						return;
+					}
+					if (key.name === "pageup" || str === "u") {
+						eventsScrollOffset = Math.max(0, eventsScrollOffset - 12);
+						render();
+						return;
+					}
+					if (key.name === "pagedown" || str === " ") {
+						eventsScrollOffset += 12;
+						render();
+						return;
+					}
+					return;
+				}
+				if (str === "T") {
+					const nextLevel = nextThinkingLevel(options.shepherd.getThinkingLevel());
+					runAsyncAction(
+						nextLevel ? `Setting thinking level to ${nextLevel}...` : "Resetting thinking level to default...",
+						async () => {
+							await options.shepherd.setThinkingLevel(nextLevel, BACKGROUND_CONTEXT);
+							return nextLevel
+								? `${GREEN}Thinking level set to ${BOLD}${nextLevel}${RESET}${GREEN} (persisted in SQLite).${RESET}`
+								: `${YELLOW}Thinking level reset to provider default.${RESET}`;
+						},
+					);
+					return;
+				}
+				if (str === "C") {
+					const nextEnabled = !options.shepherd.getPostComments();
+					runAsyncAction(
+						nextEnabled ? "Enabling GitHub PR commenting..." : "Switching to local-only mode (no GitHub comments)...",
+						async () => {
+							await options.shepherd.setPostComments(nextEnabled, BACKGROUND_CONTEXT);
+							return nextEnabled
+								? `${GREEN}GitHub PR commenting enabled (post_github_review requires approval).${RESET}`
+								: `${YELLOW}GitHub PR commenting disabled (local-only reviews — no post_github_review drafts).${RESET}`;
+						},
+					);
+					return;
+				}
+				if (str === "N") {
+					notifyEnabled = !notifyEnabled;
+					statusMessage = notifyEnabled
+						? `${GREEN}Desktop & bell notifications enabled (approvals, critical findings & CI changes).${RESET}`
+						: `${DIM}Desktop & bell notifications disabled.${RESET}`;
+					render();
+					return;
+				}
+				if (str === "p") {
+					runAsyncAction("Waking poller task...", async () => {
+						const res = await options.shepherd.triggerPoll("tui-manual", BACKGROUND_CONTEXT);
+						return `${CYAN}Poll triggered (${res}).${RESET}`;
+					});
+					return;
+				}
+				if (str === "+") {
+					promptState = { kind: "add-repo", label: "Add local git repo path", value: "" };
+					render();
+					return;
+				}
+				if (str === "-") {
+					promptState = { kind: "remove-repo", label: "Remove watched repo (owner/repo or path)", value: "" };
+					render();
+					return;
+				}
+				if (str === "m") {
+					openModelPicker("all");
+					return;
+				}
+				if (str === "M") {
+					openModelPicker("pr");
+					return;
+				}
+				if (str === "g") {
+					if (mode === "agents") {
+						mode = agentsReturnMode;
+						render();
+					} else {
+						openAgentsView();
+					}
+					return;
+				}
+
+				const current =
+					mode === "agents"
+						? (() => {
+								const ag = selectedAgent();
+								return ag?.prKey ? rows.find((r) => r.ref.key === ag.prKey) : undefined;
+							})()
+						: selectedRow();
+
+				if (mode === "agents") {
+					const list = filteredAgents();
+					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b") {
+						mode = agentsReturnMode;
+						render();
+						return;
+					}
+					if (key.name === "up" || str === "k") {
+						if (list.length > 0) {
+							selectedAgentIndex = Math.max(0, selectedAgentIndex - 1);
+							render();
+						}
+						return;
+					}
+					if (key.name === "down" || str === "j") {
+						if (list.length > 0) {
+							selectedAgentIndex = Math.min(list.length - 1, selectedAgentIndex + 1);
+							render();
+						}
+						return;
+					}
+					if (key.name === "tab" || str === "v" || str === "/") {
+						agentsFilter = agentsFilter === "running" ? "all" : "running";
+						selectedAgentIndex = 0;
+						agentsScrollOffset = 0;
+						statusMessage =
+							agentsFilter === "running" ? "Agents view: running agents only" : "Agents view: all agents & cost";
+						render();
+						return;
+					}
+					if (key.name === "return" || key.name === "enter" || key.name === "right" || str === "l") {
+						const ag = selectedAgent();
+						if (ag?.prKey) {
+							const prIdx = filteredRows().findIndex((r) => r.ref.key === ag.prKey);
+							if (prIdx >= 0) {
+								selectedPrIndex = prIdx;
+							} else {
+								filterMode = "all";
+								const allIdx = rows.findIndex((r) => r.ref.key === ag.prKey);
+								if (allIdx >= 0) selectedPrIndex = allIdx;
+							}
+							mode = "detail";
+							detailTab = ag.status === "working" ? "transcript" : ag.status === "approval" ? "draft" : "findings";
+							selectedFindingIndex = 0;
+							findingScrollOffset = 0;
+							textScrollOffset = 0;
+							void ensurePrWatch(ag.prKey);
+							render();
+							void refreshData();
+						} else if (ag) {
+							statusMessage = `${DIM}${ag.label} is not a tracked PR conversation.${RESET}`;
+							render();
+						}
+						return;
+					}
+				} else if (mode === "table") {
+					const list = filteredRows();
+					if (key.name === "up" || str === "k") {
+						if (list.length > 0) {
+							selectedPrIndex = Math.max(0, selectedPrIndex - 1);
+							selectedFindingIndex = 0;
+							findingScrollOffset = 0;
+							render();
+							void refreshData();
+						}
+						return;
+					}
+					if (key.name === "down" || str === "j") {
+						if (list.length > 0) {
+							selectedPrIndex = Math.min(list.length - 1, selectedPrIndex + 1);
+							selectedFindingIndex = 0;
+							findingScrollOffset = 0;
+							render();
+							void refreshData();
+						}
+						return;
+					}
+					if (str === "v") {
+						const order: readonly FilterMode[] = ["all", "attention", "active", "ci-fail", "ready", "bots"];
+						filterMode = order[(order.indexOf(filterMode) + 1) % order.length]!;
+						selectedPrIndex = 0;
+						prScrollOffset = 0;
+						statusMessage = `Filter: ${filterMode}`;
+						render();
+						void refreshData();
+						return;
+					}
+					if (str === "/") {
+						promptState = {
+							kind: "search",
+							label: "Search PRs (number, title, author, branch; empty to clear)",
+							value: searchQuery,
+						};
+						render();
+						return;
+					}
+					if (key.name === "escape" && searchQuery) {
+						searchQuery = "";
+						selectedPrIndex = 0;
+						prScrollOffset = 0;
+						statusMessage = "Cleared search filter.";
+						render();
+						void refreshData();
+						return;
+					}
+					if ((key.name === "return" || key.name === "enter" || key.name === "right" || str === "l") && current) {
+						mode = "detail";
+						const curDetail = detailFor(current);
+						const curApproval = pendingApprovalFor(current);
+						detailTab = curApproval && (curDetail?.findings.length ?? 0) === 0 ? "draft" : "findings";
+						selectedFindingIndex = 0;
+						findingScrollOffset = 0;
+						textScrollOffset = 0;
+						if (current.ref.hasUnreadComments || current.state?.hasUnreadComments) {
+							void options.shepherd.markCommentsSeen(current.ref.key, BACKGROUND_CONTEXT).catch(() => {});
+						}
+						void ensurePrWatch(current.ref.key);
+						render();
+						void refreshData();
+						return;
+					}
+				} else if (mode === "detail") {
+					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b") {
+						mode = "table";
+						void stopPrWatch();
+						render();
+						return;
+					}
+					if (key.name === "tab") {
+						detailTab =
+							detailTab === "findings"
+								? "draft"
+								: detailTab === "draft"
+									? "transcript"
+									: detailTab === "transcript"
+										? "changes"
+										: detailTab === "changes"
+											? "ci"
+											: "findings";
+						textScrollOffset = 0;
+						render();
+						if (detailTab === "changes") void refreshData();
+						if (detailTab === "ci" && current && !detailFor(current)?.ciStatus) {
+							runAsyncAction(`Fetching CI checks & failure logs for ${current.ref.key}...`, async () => {
+								const { ciStatus } = await options.shepherd.getPrCiStatus(
+									current.ref.key,
+									{ refresh: true, includeLogs: true },
+									BACKGROUND_CONTEXT,
+								);
+								return ciStatus.failed > 0
+									? `${RED}CI failing on ${current.ref.key}: ${ciStatus.failed} check(s) failed.${RESET}`
+									: `${GREEN}CI on ${current.ref.key}: ${ciStatus.overall} (${ciStatus.passed}/${ciStatus.total} passed).${RESET}`;
+							});
+						}
+						return;
+					}
+					if (str === "1") {
+						detailTab = "findings";
+						render();
+						return;
+					}
+					if (str === "2") {
+						detailTab = "draft";
+						textScrollOffset = 0;
+						render();
+						return;
+					}
+					if (str === "3") {
+						detailTab = "transcript";
+						textScrollOffset = 0;
+						render();
+						return;
+					}
+					if (str === "4") {
+						detailTab = "changes";
+						textScrollOffset = 0;
+						render();
+						void refreshData();
+						return;
+					}
+					if (str === "5") {
+						detailTab = "ci";
+						textScrollOffset = 0;
+						render();
+						if (current && !detailFor(current)?.ciStatus) {
+							runAsyncAction(`Fetching CI checks & failure logs for ${current.ref.key}...`, async () => {
+								const { ciStatus } = await options.shepherd.getPrCiStatus(
+									current.ref.key,
+									{ refresh: true, includeLogs: true },
+									BACKGROUND_CONTEXT,
+								);
+								return ciStatus.failed > 0
+									? `${RED}CI failing on ${current.ref.key}: ${ciStatus.failed} check(s) failed.${RESET}`
+									: `${GREEN}CI on ${current.ref.key}: ${ciStatus.overall} (${ciStatus.passed}/${ciStatus.total} passed).${RESET}`;
+							});
+						}
+						return;
+					}
+					if (str === "e" && detailTab === "draft" && current) {
+						const pending = pendingApprovalFor(current);
+						if (!pending) {
+							statusMessage = `${DIM}No pending approval draft to edit on ${current.ref.key}.${RESET}`;
+							render();
+							return;
+						}
+						editPendingApprovalInEditor(pending);
+						return;
+					}
+					if (str === "w" && detailTab === "ci" && current) {
+						runAsyncAction(`Sending failing CI logs on ${current.ref.key} to agent...`, async () => {
+							const res = await options.shepherd.investigateCiFailure(current.ref.key, BACKGROUND_CONTEXT);
+							return `${CYAN}Agent started investigating CI failure on ${res.ref.key} (${res.mode}).${RESET}`;
+						});
+						return;
+					}
+					if (key.name === "up" || str === "k") {
+						if (detailTab === "findings") {
+							const prevIdx = selectedFindingIndex;
+							selectedFindingIndex = Math.max(0, selectedFindingIndex - 1);
+							if (selectedFindingIndex !== prevIdx) textScrollOffset = 0;
+						} else {
+							textScrollOffset = Math.max(0, textScrollOffset - 1);
+						}
+						render();
+						return;
+					}
+					if (key.name === "down" || str === "j") {
+						if (detailTab === "findings") {
+							const prevIdx = selectedFindingIndex;
+							const maxIdx = Math.max(0, (detail?.findings.length ?? 1) - 1);
+							selectedFindingIndex = Math.min(maxIdx, selectedFindingIndex + 1);
+							if (selectedFindingIndex !== prevIdx) textScrollOffset = 0;
+						} else {
+							textScrollOffset += 1;
+						}
+						render();
+						return;
+					}
+					if (key.name === "pageup" || str === "u") {
+						textScrollOffset = Math.max(0, textScrollOffset - (detailTab === "findings" ? 6 : 12));
+						render();
+						return;
+					}
+					if (key.name === "pagedown" || str === " ") {
+						textScrollOffset += detailTab === "findings" ? 6 : 12;
+						render();
+						return;
+					}
+					if (str === "[") {
+						textScrollOffset = Math.max(0, textScrollOffset - 2);
+						render();
+						return;
+					}
+					if (str === "]") {
+						textScrollOffset += 2;
+						render();
+						return;
+					}
+					if (
+						(key.name === "return" || key.name === "enter" || str === "w") &&
+						detailTab === "findings" &&
+						current &&
+						detail &&
+						detail.findings[selectedFindingIndex]
+					) {
+						const finding = detail.findings[selectedFindingIndex]!;
+						promptState = {
+							kind: "answer-finding",
+							label: `Answer ${finding.id} (${truncatePlain(finding.title, 45)})`,
+							targetPrKey: current.ref.key,
+							targetFindingId: finding.id,
+							value: "",
+						};
+						render();
+						return;
+					}
+					if (str === "d" && detailTab === "findings" && current && detail && detail.findings[selectedFindingIndex]) {
+						const finding = detail.findings[selectedFindingIndex]!;
+						const nextStatus: FindingStatus =
+							finding.status === "open" ? "dismissed" : finding.status === "dismissed" ? "resolved" : "open";
+						runAsyncAction(`Marking ${finding.id} as ${nextStatus}...`, async () => {
+							await options.shepherd.updateFindingStatus(current.ref.key, finding.id, nextStatus, BACKGROUND_CONTEXT);
+							return `${GREEN}Updated finding ${finding.id} -> ${nextStatus}.${RESET}`;
+						});
+						return;
+					}
+				}
+
+				// Actions on the selected PR (work in both table and detail views!)
+				if (!current) return;
+
+				if (str === "o") {
+					runAsyncAction(`Opening ${current.ref.key} in browser...`, async () => {
+						const opened = await options.shepherd.openPr(current.ref.key, BACKGROUND_CONTEXT);
+						return `${GREEN}Opened ${opened.url}${RESET}`;
+					});
+					return;
+				}
+				if (str === "D") {
+					const prIdx = filteredRows().findIndex((r) => r.ref.key === current.ref.key);
+					if (prIdx >= 0) {
+						selectedPrIndex = prIdx;
+					} else {
+						filterMode = "all";
+						const allIdx = rows.findIndex((r) => r.ref.key === current.ref.key);
+						if (allIdx >= 0) selectedPrIndex = allIdx;
+					}
+					mode = "detail";
+					detailTab = "changes";
+					textScrollOffset = 0;
+					void ensurePrWatch(current.ref.key);
+					render();
+					void refreshData();
+					return;
+				}
+				if (str === "i") {
+					const prIdx = filteredRows().findIndex((r) => r.ref.key === current.ref.key);
+					if (prIdx >= 0) {
+						selectedPrIndex = prIdx;
+					} else {
+						filterMode = "all";
+						const allIdx = rows.findIndex((r) => r.ref.key === current.ref.key);
+						if (allIdx >= 0) selectedPrIndex = allIdx;
+					}
+					mode = "detail";
+					detailTab = "ci";
+					textScrollOffset = 0;
+					void ensurePrWatch(current.ref.key);
+					runAsyncAction(`Fetching CI checks & failure logs for ${current.ref.key}...`, async () => {
+						const { ciStatus } = await options.shepherd.getPrCiStatus(
+							current.ref.key,
+							{ refresh: true, includeLogs: true },
+							BACKGROUND_CONTEXT,
+						);
+						return ciStatus.failed > 0
+							? `${RED}CI failing on ${current.ref.key}: ${ciStatus.failed} check(s) failed.${RESET}`
+							: `${GREEN}CI on ${current.ref.key}: ${ciStatus.overall} (${ciStatus.passed}/${ciStatus.total} passed).${RESET}`;
+					});
+					return;
+				}
+				if (str === "c") {
+					promptState = {
+						kind: "close-pr",
+						label: `Close ${current.ref.key} on GitHub (optional comment, Enter to close)`,
+						targetPrKey: current.ref.key,
+						value: "",
+					};
+					render();
+					return;
+				}
+				if (str === "U") {
+					const isBot = /^(renovate|dependabot)\//i.test(current.ref.headRef);
+					promptState = {
+						kind: "rebase-pr",
+						label: `Rebase ${current.ref.key} onto origin/<branch> & force-push with lease (Enter = ${current.ref.baseRef}${isBot ? " · ⚠ bot branch" : ""}, Esc = cancel)`,
+						targetPrKey: current.ref.key,
+						value: current.ref.baseRef,
+					};
+					render();
+					return;
+				}
+				if (str === "G") {
+					promptState = {
+						kind: "merge-pr",
+						label: `Merge ${current.ref.key} [squash|rebase|merge] [auto] [delete] (Enter = squash)`,
+						targetPrKey: current.ref.key,
+						value: "squash",
+					};
+					render();
+					return;
+				}
+				if (str === "K") {
+					runAsyncAction(`Aborting agent on ${current.ref.key}...`, async () => {
+						const ref = await options.shepherd.abortPr(current.ref.key, BACKGROUND_CONTEXT);
+						return `${YELLOW}Aborted active run/approval on ${ref.key}.${RESET}`;
+					});
+					return;
+				}
+				if (str === "X") {
+					runAsyncAction(`Resetting local worktree changes on ${current.ref.key}...`, async () => {
+						const ref = await options.shepherd.resetPrWorktree(current.ref.key, BACKGROUND_CONTEXT);
+						return `${YELLOW}Discarded uncommitted worktree changes on ${ref.key}.${RESET}`;
+					});
+					return;
+				}
+				if (str === "r") {
+					runAsyncAction(`Submitting review for ${current.ref.key}...`, async () => {
+						const ref = await options.shepherd.reviewPrNow(current.ref.key, BACKGROUND_CONTEXT);
+						return `${CYAN}Queued review for ${ref.key} @ ${ref.headSha.slice(0, 8)}.${RESET}`;
+					});
+					return;
+				}
+				if (str === "s") {
+					promptState = { kind: "steer", label: `Steer / message ${current.ref.key}`, targetPrKey: current.ref.key, value: "" };
+					render();
+					return;
+				}
+				if (str === "f") {
+					promptState = { kind: "fork", label: `Fork question for ${current.ref.key}`, targetPrKey: current.ref.key, value: "" };
+					render();
+					return;
+				}
+				if (str === "a") {
+					const pending = pendingApprovalFor(current);
+					if (pending) {
+						const actionLabel =
+							pending.kind === "push"
+								? `git push to ${pending.headRef ?? current.ref.headRef}`
+								: `${pending.event} review`;
+						runAsyncAction(`Approving ${actionLabel} on ${current.ref.key}...`, async () => {
+							const res = await options.shepherd.decideApproval(
+								String(pending.taskId),
+								{ allow: true },
+								BACKGROUND_CONTEXT,
+							);
+							const what = res.approval.kind === "push" ? "git push" : `${res.approval.event} review`;
+							return `${GREEN}Approved ${what} on ${res.approval.prKey} (${res.result}).${RESET}`;
+						});
+					} else {
+						promptState = {
+							kind: "approve-pr",
+							label: `Approve ${current.ref.key} on GitHub (optional comment, Enter to approve)`,
+							targetPrKey: current.ref.key,
+							value: "",
+						};
+						render();
+					}
+					return;
+				}
+				if (str === "x") {
+					const pending = pendingApprovalFor(current);
+					if (!pending) {
+						statusMessage = `${DIM}No pending review or git push approval on ${current.ref.key}.${RESET}`;
+						render();
+						return;
+					}
+					const what = pending.kind === "push" ? "git push" : "review draft";
+					promptState = {
+						kind: "reject",
+						label: `Reject ${what} on ${current.ref.key} (optional feedback)`,
+						targetPrKey: current.ref.key,
+						targetTaskId: String(pending.taskId),
+						value: "",
+					};
+					render();
+					return;
+				}
+			};
+
+			input.on("keypress", onKeypress);
+		});
+
+		await done;
+	} finally {
+		// Restore terminal cleanly even on unexpected errors
+		closed = true;
+		if (onKeypress) input.off("keypress", onKeypress);
+		if (refreshTimer) clearTimeout(refreshTimer);
+		if (spinnerTimer) clearInterval(spinnerTimer);
+		if (workingRefreshTimer) clearInterval(workingRefreshTimer);
+		output.off("resize", onResize);
+		unsubEvents?.();
+		await stopPrWatch();
+		await registryWatch?.stop().catch(() => {});
+		await taskWatch?.stop().catch(() => {});
+		if (input.isTTY) {
+			input.setRawMode(false);
+		}
+		output.write(`${ESC}[?25h${ESC}[?1049l`);
+	}
+
+	return exitAction;
+}

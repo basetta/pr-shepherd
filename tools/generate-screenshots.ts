@@ -514,6 +514,9 @@ const mockShepherd = {
 		watchTaskGraph: async () => inertWatch({ tasks: {} }),
 	},
 	getPostComments: () => true,
+	getThinkingLevel: () => "medium" as const,
+	setThinkingLevel: async () => {},
+	markCommentsSeen: async () => {},
 	listRepos: async () => [
 		{ ownerRepo: "acme/payments-api", localPath: "/Users/dev/repos/payments-api", addedAt: now - 86_400_000 },
 		{ ownerRepo: "acme/web-checkout", localPath: "/Users/dev/repos/web-checkout", addedAt: now - 86_400_000 },

@@ -50,10 +50,10 @@ Add `test/tui.test.ts` testing:
 - Agents dashboard rendering
 
 ### Acceptance Criteria
-- [ ] `src/tui.ts` cleanly decomposed into pure view renderers and terminal controller.
-- [ ] `test/tui.test.ts` adds fast deterministic unit tests covering ANSI helpers and all primary TUI views.
-- [ ] `npm run screenshots` continues to work cleanly.
-- [ ] `npm run typecheck && npm test` passes.
+- [x] `src/tui.ts` cleanly decomposed into pure view renderers and terminal controller.
+- [x] `test/tui.test.ts` adds fast deterministic unit tests covering ANSI helpers and all primary TUI views.
+- [x] `npm run screenshots` continues to work cleanly.
+- [x] `npm run typecheck && npm test` passes.
 
 ---
 

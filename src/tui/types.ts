@@ -1,0 +1,78 @@
+import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { LiveState, ModelRef } from "@earendil-works/pi-durable";
+import type { WorktreeChangesResult } from "../git.ts";
+import type { LoadedPiConfig } from "../pi-models.ts";
+import type { PendingApproval, PrShepherd, TranscriptMessage, UsageSummary } from "../shepherd.ts";
+import type { PrCiStatus, PrFinding } from "../state.ts";
+
+export type ViewMode = "table" | "detail" | "models" | "agents" | "events";
+export type DetailTab = "findings" | "draft" | "transcript" | "changes" | "ci";
+export type FilterMode = "all" | "attention" | "active" | "ci-fail" | "ready" | "bots";
+export type AgentsFilterMode = "running" | "all";
+
+export const THINKING_LEVEL_CYCLE: readonly (ModelThinkingLevel | undefined)[] = [
+	"off",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+	undefined,
+];
+
+export function nextThinkingLevel(current: ModelThinkingLevel | undefined): ModelThinkingLevel | undefined {
+	const idx = THINKING_LEVEL_CYCLE.indexOf(current);
+	if (idx < 0) return THINKING_LEVEL_CYCLE[0];
+	return THINKING_LEVEL_CYCLE[(idx + 1) % THINKING_LEVEL_CYCLE.length];
+}
+
+export interface EventLogEntry {
+	readonly at: number;
+	readonly message: string;
+}
+
+export interface InputPromptState {
+	readonly kind:
+		| "add-repo"
+		| "remove-repo"
+		| "search"
+		| "steer"
+		| "fork"
+		| "reject"
+		| "answer-finding"
+		| "approve-pr"
+		| "close-pr"
+		| "merge-pr"
+		| "rebase-pr";
+	readonly label: string;
+	readonly targetPrKey?: string;
+	readonly targetTaskId?: string;
+	readonly targetFindingId?: string;
+	value: string;
+}
+
+export interface DetailSnapshot {
+	readonly prKey: string;
+	readonly model?: ModelRef;
+	readonly usage?: UsageSummary;
+	readonly summary?: string;
+	readonly findings: readonly PrFinding[];
+	readonly pendingApproval?: PendingApproval;
+	readonly recentMessages: readonly TranscriptMessage[];
+	readonly live?: LiveState;
+	readonly lastReviewedSha?: string;
+	readonly agentChanges?: WorktreeChangesResult;
+	readonly ciStatus?: PrCiStatus;
+}
+
+export interface RunTuiOptions {
+	readonly shepherd: PrShepherd;
+	readonly models: Models;
+	readonly piConfig: LoadedPiConfig;
+	readonly currentModel: () => ModelRef;
+	readonly onModelChanged: (model: ModelRef) => void;
+	readonly subscribeEvents?: (listener: (message: string) => void) => () => void;
+	readonly getEventHistory?: () => readonly EventLogEntry[];
+	readonly initialNotify?: boolean;
+}
