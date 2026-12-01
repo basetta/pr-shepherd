@@ -9,6 +9,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 import { formatPrReviewMarkdown } from "../src/export.ts";
 import type { GitHubAdapter } from "../src/git.ts";
+import { formatPreflightReport, parseGitRemoteUrl, runStartupPreflight, type PreflightCmdRunner } from "../src/preflight.ts";
 import { PrShepherd } from "../src/shepherd.ts";
 import type { PrState, TrackedPrRef } from "../src/state.ts";
 import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
@@ -258,4 +259,87 @@ test("CLI one-shot subcommands: status --json, approvals --json, gc --json, and 
 	} finally {
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
+});
+
+test("startup preflight checks parse remotes, verify gh/ssh auth, and report actionable hints", async () => {
+	assert.deepEqual(parseGitRemoteUrl("git@github.com:emartech/me-cli.git"), {
+		protocol: "ssh",
+		host: "github.com",
+		sshTarget: "git@github.com",
+	});
+	assert.deepEqual(parseGitRemoteUrl("ssh://git@github.com/emartech/me-msg-generator.git"), {
+		protocol: "ssh",
+		host: "github.com",
+		sshTarget: "git@github.com",
+	});
+	assert.deepEqual(parseGitRemoteUrl("https://github.com/emartech/me-cli.git"), {
+		protocol: "https",
+		host: "github.com",
+	});
+
+	const repos = [
+		{ ownerRepo: "emartech/me-cli", localPath: "/repos/me-cli" },
+		{ ownerRepo: "emartech/me-msg-generator", localPath: "/repos/me-msg-generator" },
+	];
+
+	// 1) All healthy (GitHub SSH returns exit 1 with "successfully authenticated")
+	let sshCalls = 0;
+	const healthyRunner: PreflightCmdRunner = async (file, args) => {
+		if (file === "git" && args[0] === "remote") {
+			return { stdout: "git@github.com:emartech/me-cli.git\n", stderr: "", exitCode: 0 };
+		}
+		if (file === "gh" && args[0] === "auth") {
+			return { stdout: "gho_token\n", stderr: "", exitCode: 0 };
+		}
+		if (file === "ssh") {
+			sshCalls += 1;
+			return {
+				stdout: "",
+				stderr: "Hi basetta! You've successfully authenticated, but GitHub does not provide shell access.\n",
+				exitCode: 1,
+			};
+		}
+		return { stdout: "", stderr: "", exitCode: 0 };
+	};
+	const okReport = await runStartupPreflight({
+		repos,
+		modelConfigured: true,
+		modelLabel: "anthropic/claude-sonnet-4-5",
+		runner: healthyRunner,
+		pathExists: async () => true,
+	});
+	assert.equal(okReport.ok, true);
+	// Deduplicates SSH checks across repos sharing git@github.com
+	assert.equal(sshCalls, 1);
+
+	// 2) SSH agent empty + missing repo + unauthenticated gh
+	const failingRunner: PreflightCmdRunner = async (file, args) => {
+		if (file === "git" && args[0] === "remote") {
+			return { stdout: "ssh://git@github.com/emartech/me-msg-generator.git\n", stderr: "", exitCode: 0 };
+		}
+		if (file === "gh" && args[0] === "auth") {
+			return { stdout: "", stderr: "no oauth token found for github.com", exitCode: 1 };
+		}
+		if (file === "ssh") {
+			return { stdout: "", stderr: "git@github.com: Permission denied (publickey).\n", exitCode: 255 };
+		}
+		if (file === "ssh-add") {
+			return { stdout: "", stderr: "The agent has no identities.\n", exitCode: 1 };
+		}
+		return { stdout: "", stderr: "", exitCode: 0 };
+	};
+	const failReport = await runStartupPreflight({
+		repos,
+		modelConfigured: false,
+		runner: failingRunner,
+		pathExists: async (p) => p !== "/repos/me-cli",
+	});
+	assert.equal(failReport.ok, false);
+	assert.equal(failReport.hasWarnings, true);
+	const formatted = formatPreflightReport(failReport, false);
+	assert.match(formatted, /✗ Watched repos: Missing local path/);
+	assert.match(formatted, /✗ GitHub CLI \(github\.com\)/);
+	assert.match(formatted, /✗ SSH git auth \(git@github\.com\)/);
+	assert.match(formatted, /ssh-add/);
+	assert.match(formatted, /! AI model config:/);
 });

@@ -13,6 +13,7 @@ import {
 	writeStarterConfig,
 } from "./config.ts";
 import { VALID_THINKING_LEVELS, type LoadedPiConfig } from "./pi-models.ts";
+import { formatPreflightReport, runStartupPreflight } from "./preflight.ts";
 import { extractAssistantText, PrShepherd } from "./shepherd.ts";
 import type { MergeMethod } from "./state.ts";
 import { runInteractiveTui, type EventLogEntry } from "./tui.ts";
@@ -33,6 +34,7 @@ Usage:
   pr-shepherd <command> [args] [options]
 
 Commands (one-shot, non-interactive):
+  doctor [--json]            Run startup preflight checks (repos, gh CLI auth, SSH git auth, model config)
   status [--json]            Show watched repos, tracked PRs, findings, and pending approvals
   approvals [--json]         List parked GitHub review and git push approvals
   gc [--json]                Prune orphaned PR worktrees on disk
@@ -55,6 +57,7 @@ Options:
   --model <provider>/<id>    Override default model
   --thinking <level>         Set reasoning effort (off|minimal|low|medium|high|xhigh|max)
   --pi-agent-dir <dir>       Directory containing Pi settings.json/models.json/auth.json
+  --skip-preflight           Skip interactive startup preflight prompt on auth/repo errors
   --repl                     Launch in line-based command REPL instead of TUI`);
 }
 
@@ -96,14 +99,44 @@ function extractPositionalArgs(argv: readonly string[]): string[] {
 	return out;
 }
 
-const ONE_SHOT_COMMANDS = new Set(["status", "approvals", "gc", "export"]);
+const ONE_SHOT_COMMANDS = new Set(["doctor", "status", "approvals", "gc", "export"]);
 
 async function runOneShotCommand(
 	command: string,
 	args: readonly string[],
 	asJson: boolean,
 	shepherd: PrShepherd,
+	meta?: { readonly modelConfigured: boolean; readonly initialRepos: readonly string[] },
 ): Promise<void> {
+	if (command === "doctor") {
+		const storedRepos = await shepherd.listRepos(BACKGROUND_CONTEXT);
+		const seenPaths = new Set(storedRepos.map((r) => path.resolve(r.localPath)));
+		const repos = [
+			...storedRepos,
+			...(meta?.initialRepos ?? [])
+				.filter((p) => !seenPaths.has(path.resolve(p)))
+				.map((p) => ({
+					ownerRepo: path.basename(p),
+					localPath: path.resolve(p),
+				})),
+		];
+		const model = shepherd.getDefaultModel();
+		const report = await runStartupPreflight({
+			repos,
+			modelConfigured: meta?.modelConfigured ?? true,
+			modelLabel: `${model.provider}/${model.modelId}`,
+		});
+		if (asJson) {
+			console.log(JSON.stringify(report, null, 2));
+		} else {
+			console.log(formatPreflightReport(report, Boolean(output.isTTY)));
+		}
+		if (!report.ok) {
+			process.exitCode = 1;
+		}
+		return;
+	}
+
 	if (command === "status") {
 		const [repos, prs, approvals] = await Promise.all([
 			shepherd.listRepos(BACKGROUND_CONTEXT),
@@ -228,7 +261,7 @@ async function main(): Promise<void> {
 	if (oneShotCmd) {
 		const shepherd = await PrShepherd.open(
 			{
-				config,
+				config: oneShotCmd === "doctor" ? { ...config, initialRepos: [] } : config,
 				models,
 				startPoller: false,
 				resumeTasks: false,
@@ -236,7 +269,10 @@ async function main(): Promise<void> {
 			BACKGROUND_CONTEXT,
 		);
 		try {
-			await runOneShotCommand(oneShotCmd, positional.slice(1), argv.includes("--json"), shepherd);
+			await runOneShotCommand(oneShotCmd, positional.slice(1), argv.includes("--json"), shepherd, {
+				modelConfigured: detection.configured,
+				initialRepos: config.initialRepos,
+			});
 		} finally {
 			await shepherd.close(BACKGROUND_CONTEXT);
 		}
@@ -261,6 +297,72 @@ async function main(): Promise<void> {
 			listener(msg);
 		}
 	};
+
+	const skipPreflight = argv.includes("--skip-preflight");
+	if (!skipPreflight) {
+		// Probe stored repos without starting the poller or resuming durable tasks
+		const probe = await PrShepherd.open(
+			{
+				config: { ...config, initialRepos: [] },
+				models,
+				startPoller: false,
+				resumeTasks: false,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		let probeRepos: Awaited<ReturnType<PrShepherd["listRepos"]>> = [];
+		let probeModel: ModelRef = config.model;
+		try {
+			probeRepos = await probe.listRepos(BACKGROUND_CONTEXT);
+			probeModel = probe.getDefaultModel();
+		} finally {
+			await probe.close(BACKGROUND_CONTEXT);
+		}
+		const seenPaths = new Set(probeRepos.map((r) => path.resolve(r.localPath)));
+		const mergedRepos = [
+			...probeRepos,
+			...config.initialRepos
+				.filter((p) => !seenPaths.has(path.resolve(p)))
+				.map((p) => ({
+					ownerRepo: path.basename(p),
+					localPath: path.resolve(p),
+				})),
+		];
+		const preflight = await runStartupPreflight({
+			repos: mergedRepos,
+			modelConfigured: detection.configured,
+			modelLabel: `${probeModel.provider}/${probeModel.modelId}`,
+		});
+		if (!preflight.ok) {
+			console.log(formatPreflightReport(preflight, Boolean(output.isTTY)));
+			for (const c of preflight.checks.filter((item) => item.status === "fail")) {
+				emitEvent(`Preflight failed (${c.label}): ${c.hint ?? c.detail}`);
+			}
+			if (input.isTTY && output.isTTY) {
+				const rlCheck = readline.createInterface({ input, output });
+				let aborted = false;
+				const onAbort = () => {
+					aborted = true;
+					rlCheck.close();
+				};
+				process.once("SIGINT", onAbort);
+				try {
+					await rlCheck.question(
+						`\n${YELLOW}Press Enter to launch anyway, or Ctrl+C to exit and fix first...${RESET} `,
+					);
+				} catch {
+					aborted = true;
+				} finally {
+					process.off("SIGINT", onAbort);
+					rlCheck.close();
+				}
+				if (aborted) {
+					console.log("");
+					process.exit(1);
+				}
+			}
+		}
+	}
 
 	const shepherd = await PrShepherd.open(
 		{
@@ -420,6 +522,17 @@ async function runRepl(options: {
 					case "?":
 						printHelp();
 						break;
+					case "doctor": {
+						const repos = await shepherd.listRepos(BACKGROUND_CONTEXT);
+						const curModel = options.currentModel();
+						const report = await runStartupPreflight({
+							repos,
+							modelConfigured: options.configured,
+							modelLabel: `${curModel.provider}/${curModel.modelId}`,
+						});
+						console.log(formatPreflightReport(report, Boolean(output.isTTY)));
+						break;
+					}
 					case "config": {
 						const sub = rest[0]?.toLowerCase();
 						if (!sub || sub === "show") {
@@ -1289,6 +1402,7 @@ function printHelp(): void {
 	console.log(`
 ${BOLD}Commands:${RESET}
   ui / tui                       Open the interactive PR table & findings inspector
+  doctor                         Run preflight checks (repos, gh CLI auth, SSH git auth, model config)
   agents / status                Show how many agents are working right now and what they're doing
   repos                          List watched local git repositories
   add-repo <path>                Watch a local git repository and poll its open PRs
