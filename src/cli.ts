@@ -649,6 +649,37 @@ async function runRepl(options: {
 						console.log(`${GREEN}Sent failing CI logs to agent on ${res.ref.key} (${res.mode}).${RESET}`);
 						break;
 					}
+					case "comments": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: comments <pr-number|owner/repo#number>");
+							break;
+						}
+						const { ref, comments } = await shepherd.getPrComments(id, { refresh: true }, BACKGROUND_CONTEXT);
+						console.log(`\n${BOLD}${ref.key} — GitHub Comments & Reviews (${comments.comments.length})${RESET}`);
+						if (comments.error) {
+							console.log(`  ${RED}${comments.error}${RESET}`);
+						}
+						if (comments.comments.length === 0) {
+							console.log(`  ${DIM}No comments or reviews yet.${RESET}\n`);
+							break;
+						}
+						for (const c of comments.comments) {
+							const ts = c.createdAt ? ` ${DIM}${c.createdAt}${RESET}` : "";
+							const tag =
+								c.kind === "review"
+									? `[${c.state ?? "REVIEW"}]`
+									: c.kind === "review_comment"
+										? `[INLINE ${c.path ?? ""}${c.line ? `:${c.line}` : ""}]`
+										: "[COMMENT]";
+							console.log(`  ${CYAN}${tag}${RESET} @${c.author}${ts}`);
+							for (const bodyLine of c.body.split("\n")) {
+								console.log(`    ${bodyLine}`);
+							}
+						}
+						console.log("");
+						break;
+					}
 					case "diff":
 					case "changes": {
 						const id = rest[0];
@@ -1069,6 +1100,7 @@ ${BOLD}Commands:${RESET}
   diff / changes <pr>            Show code changes / git diff made by the agent in the PR worktree
   ci / checks <pr>               Show CI status and failing job log excerpts for a PR
   fix-ci <pr>                    Send failing CI logs to the PR agent to diagnose and fix
+  comments <pr>                  Show GitHub PR conversation comments, reviews, and inline threads
   review <pr>                    Manually submit a review run for a PR
   show <pr>                      Show findings, summary, pending approval, pushed commits, and transcript
   answer <pr> <id> <reply>       Answer a finding/question so the agent starts working on it immediately

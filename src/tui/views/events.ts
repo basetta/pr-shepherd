@@ -46,7 +46,7 @@ export function renderHelpPane(cols: number, height: number): string[] {
 		`  ${BOLD}↑ / ↓  (or j / k)${RESET}   Move selection in PR table, findings list, or scroll text`,
 		`  ${BOLD}Enter / →${RESET}           Inspect selected PR (findings, approval draft, live transcript)`,
 		`  ${BOLD}Esc / ← / b${RESET}         Back to PR table (or clear active search filter)`,
-		`  ${BOLD}Tab / 1 / 2 / 3 / 4 / 5${RESET} Switch tabs in PR inspector (Findings / Approval / Live / Changes / CI)`,
+		`  ${BOLD}Tab / 1 / 2 / 3 / 4 / 5 / 6${RESET} Switch tabs in PR inspector (Findings / Approval / Live / Changes / CI / Comments)`,
 		`  ${BOLD}D${RESET}                   Inspect code changes / git diff made by the agent in the PR worktree`,
 		`  ${BOLD}i${RESET}                   Inspect CI checks & failing job logs (press 'w' in CI tab to fix CI)`,
 		`  ${BOLD}PgUp/PgDn (u/Space)${RESET} Fast-scroll long diffs, CI logs, approval drafts, events, or transcripts`,
@@ -85,6 +85,8 @@ export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boo
 				? "e:edit($EDITOR)  PgUp/PgDn:scroll  "
 				: tab === "ci"
 					? "i:refresh-ci  w:fix-ci  PgUp/PgDn:scroll  "
-					: "PgUp/PgDn:scroll  ";
-	return `${DIM}Esc:back  Tab/1-5:tabs  ${extra}U:rebase  G:merge  K:abort  X:reset  a:approve  ${hasApproval ? "x:reject  " : ""}s:steer  L:log  ?:help${RESET}`;
+					: tab === "comments"
+						? "6:refresh-comments  o:github  PgUp/PgDn:scroll  "
+						: "PgUp/PgDn:scroll  ";
+	return `${DIM}Esc:back  Tab/1-6:tabs  ${extra}U:rebase  G:merge  K:abort  X:reset  a:approve  ${hasApproval ? "x:reject  " : ""}s:steer  L:log  ?:help${RESET}`;
 }

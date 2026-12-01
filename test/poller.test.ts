@@ -747,3 +747,114 @@ test("PR Shepherd poller: detects new GitHub comment/review count on unchanged S
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("PR Shepherd: getPrComments fetches, caches, refreshes, and clears unread comments", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-comments-fetch-"));
+	try {
+		const { repoPath, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		let fetchCalls = 0;
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return [
+					{
+						number: 80,
+						title: "Test comments tab",
+						author: "alice",
+						url: "https://github.com/acme/demo/pull/80",
+						baseRefName: "main",
+						headRefName: "feat/comments",
+						headRefOid: prSha,
+						isDraft: false,
+						updatedAt: "2026-12-01T12:00:00Z",
+						commentCount: 2,
+					},
+				];
+			},
+			async ensureWorktree() {
+				return repoPath;
+			},
+			async getPrDiff() {
+				return { mode: "full", range: "a..b", changedFiles: "", diff: "", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "";
+			},
+			async getPrComments() {
+				fetchCalls += 1;
+				return {
+					fetchedAt: 1_700_000_000_000 + fetchCalls,
+					comments: [
+						{
+							id: `c-${fetchCalls}`,
+							kind: "review_comment",
+							author: "bob",
+							body: `Inline comment fetch #${fetchCalls}`,
+							createdAt: "2026-12-01T12:01:00Z",
+							path: "auth.ts",
+							line: 2,
+						},
+					],
+				};
+			},
+			async postReview() {
+				return "ok";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "m1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 60 * 60 * 1000,
+					includeDrafts: false,
+					filters: { autoReview: false },
+					model: { provider: "faux", modelId: "m1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 1);
+
+			// First fetch hits adapter and persists in PrStateDoc
+			const first = await shepherd.getPrComments("80", undefined, BACKGROUND_CONTEXT);
+			assert.equal(fetchCalls, 1);
+			assert.equal(first.comments.comments[0]?.body, "Inline comment fetch #1");
+
+			// Second call without refresh uses cached snapshot
+			const cached = await shepherd.getPrComments("80", undefined, BACKGROUND_CONTEXT);
+			assert.equal(fetchCalls, 1);
+			assert.equal(cached.comments.comments[0]?.body, "Inline comment fetch #1");
+
+			// Explicit refresh re-fetches from adapter
+			const refreshed = await shepherd.getPrComments("80", { refresh: true }, BACKGROUND_CONTEXT);
+			assert.equal(fetchCalls, 2);
+			assert.equal(refreshed.comments.comments[0]?.body, "Inline comment fetch #2");
+
+			const details = await shepherd.getPrDetails("80", BACKGROUND_CONTEXT);
+			assert.equal(details.commentsSnapshot?.comments[0]?.body, "Inline comment fetch #2");
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

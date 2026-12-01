@@ -11,6 +11,7 @@ import { checkBlockedBashCommand, isDirectGitPushCommand } from "../src/extensio
 import {
 	extractFailureLogSnippet,
 	parseActionsRunAndJob,
+	parsePrCommentsSnapshot,
 	runCmd,
 	summarizeStatusCheckRollup,
 	type GitHubAdapter,
@@ -453,4 +454,67 @@ test("sendDesktopNotification supports macOS osascript, Linux notify-send, dedup
 			runner: () => Promise.reject(new Error("notify-send missing")),
 		});
 	});
+});
+
+test("parsePrCommentsSnapshot merges issue comments, reviews, and inline comments chronologically", () => {
+	const snap = parsePrCommentsSnapshot(
+		{
+			comments: [
+				{
+					id: "ic-1",
+					author: { login: "alice" },
+					body: "Could we add a regression test?",
+					createdAt: "2026-12-01T10:00:00Z",
+				},
+			],
+			reviews: [
+				{
+					id: "rev-empty",
+					author: { login: "bob" },
+					state: "COMMENTED",
+					body: "",
+					submittedAt: "2026-12-01T10:05:00Z",
+				},
+				{
+					id: "rev-1",
+					author: { login: "carol" },
+					state: "CHANGES_REQUESTED",
+					body: "Please handle empty input.",
+					submittedAt: "2026-12-01T10:15:00Z",
+				},
+			],
+		},
+		[
+			{
+				id: 901,
+				user: { login: "bob" },
+				body: "Check null deref here.",
+				path: "src/auth.ts",
+				line: 42,
+				created_at: "2026-12-01T10:05:01Z",
+			},
+			{
+				id: 902,
+				user: { login: "alice" },
+				body: "Good catch, fixed!",
+				path: "src/auth.ts",
+				original_line: 42,
+				in_reply_to_id: 901,
+				created_at: "2026-12-01T10:10:00Z",
+			},
+		],
+		1_700_000_000_000,
+	);
+
+	assert.equal(snap.fetchedAt, 1_700_000_000_000);
+	// Empty COMMENTED review wrapper should be filtered out
+	assert.equal(snap.comments.length, 4);
+	assert.deepEqual(
+		snap.comments.map((c) => `${c.kind}:${c.author}`),
+		["issue_comment:alice", "review_comment:bob", "review_comment:alice", "review:carol"],
+	);
+	assert.equal(snap.comments[1]?.path, "src/auth.ts");
+	assert.equal(snap.comments[1]?.line, 42);
+	assert.equal(snap.comments[2]?.inReplyToId, "901");
+	assert.equal(snap.comments[3]?.state, "CHANGES_REQUESTED");
 });

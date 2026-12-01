@@ -496,3 +496,67 @@ test("renderAgentsPane, renderModelPickerPane, renderEventsPane, and renderWorki
 	assert.match(eventPlain, /Approval posted for #42/);
 	assert.match(eventPlain, /Poller synced 3 PRs/);
 });
+
+test("renderDetailPane comments tab displays issue comments, reviews, and inline threads", () => {
+	const ref = makePrRef({ number: 91, title: "Add webhook retries", hasUnreadComments: true, commentCount: 3 });
+	const row = makePrRow(ref);
+	const detail: DetailSnapshot = {
+		prKey: ref.key,
+		findings: [],
+		recentMessages: [],
+		commentsSnapshot: {
+			fetchedAt: 1_700_000_000_000,
+			comments: [
+				{
+					id: "1",
+					kind: "issue_comment",
+					author: "alice",
+					body: "Looks close to ready!",
+					createdAt: "2026-12-01T11:00:00Z",
+				},
+				{
+					id: "2",
+					kind: "review_comment",
+					author: "bob",
+					body: "Guard against zero backoff.",
+					createdAt: "2026-12-01T11:05:00Z",
+					path: "src/retry.ts",
+					line: 27,
+				},
+				{
+					id: "3",
+					kind: "review",
+					author: "carol",
+					state: "CHANGES_REQUESTED",
+					body: "Please add retry jitter.",
+					createdAt: "2026-12-01T11:10:00Z",
+				},
+			],
+		},
+	};
+
+	const lines = renderDetailPane(
+		row,
+		detail,
+		DEFAULT_MODEL,
+		new Map(),
+		"⠋",
+		1_700_000_010_000,
+		"comments",
+		0,
+		0,
+		0,
+		110,
+		22,
+		() => {},
+	);
+	assert.equal(lines.length, 22);
+	const plain = lines.map(stripAnsi).join("\n");
+	assert.match(plain, /6:Comments \[new\]/);
+	assert.match(plain, /\[COMMENT\] @alice/);
+	assert.match(plain, /Looks close to ready!/);
+	assert.match(plain, /\[INLINE\] @bob src\/retry\.ts:27/);
+	assert.match(plain, /Guard against zero backoff\./);
+	assert.match(plain, /\[CHANGES_REQUESTED\] @carol/);
+	assert.match(plain, /Please add retry jitter\./);
+});

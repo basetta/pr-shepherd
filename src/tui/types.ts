@@ -3,10 +3,10 @@ import type { LiveState, ModelRef } from "@earendil-works/pi-durable";
 import type { WorktreeChangesResult } from "../git.ts";
 import type { LoadedPiConfig } from "../pi-models.ts";
 import type { PendingApproval, PrShepherd, TranscriptMessage, UsageSummary } from "../shepherd.ts";
-import type { PrCiStatus, PrFinding } from "../state.ts";
+import type { PrCiStatus, PrCommentsSnapshot, PrFinding } from "../state.ts";
 
 export type ViewMode = "table" | "detail" | "models" | "agents" | "events";
-export type DetailTab = "findings" | "draft" | "transcript" | "changes" | "ci";
+export type DetailTab = "findings" | "draft" | "transcript" | "changes" | "ci" | "comments";
 export type FilterMode = "all" | "attention" | "active" | "ci-fail" | "ready" | "bots";
 export type AgentsFilterMode = "running" | "all";
 
@@ -64,6 +64,7 @@ export interface DetailSnapshot {
 	readonly lastReviewedSha?: string;
 	readonly agentChanges?: WorktreeChangesResult;
 	readonly ciStatus?: PrCiStatus;
+	readonly commentsSnapshot?: PrCommentsSnapshot;
 }
 
 export interface RunTuiOptions {

@@ -48,6 +48,27 @@ export type PrCiStatus = {
 	error?: string;
 };
 
+export type PrCommentKind = "issue_comment" | "review" | "review_comment";
+
+export type PrCommentEntry = {
+	id: string;
+	kind: PrCommentKind;
+	author: string;
+	body: string;
+	createdAt: string;
+	state?: string;
+	path?: string;
+	line?: number;
+	inReplyToId?: string;
+	url?: string;
+};
+
+export type PrCommentsSnapshot = {
+	fetchedAt: number;
+	comments: PrCommentEntry[];
+	error?: string;
+};
+
 export type WatchedRepo = {
 	ownerRepo: string;
 	localPath: string;
@@ -144,6 +165,7 @@ export type PrState = {
 	reviewDecision?: string;
 	commentCount?: number;
 	hasUnreadComments?: boolean;
+	commentsSnapshot?: PrCommentsSnapshot;
 	forkedFromPrKey?: string;
 };
 

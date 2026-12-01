@@ -49,6 +49,7 @@ import {
 	type InlineReviewComment,
 	type MergeMethod,
 	type PrCiStatus,
+	type PrCommentsSnapshot,
 	type PrState,
 	type ReviewEvent,
 	type TrackedPrRef,
@@ -1649,6 +1650,48 @@ export class PrShepherd {
 		return this.steerPr(ref.key, prompt, context);
 	}
 
+	async getPrComments(
+		identifier: string,
+		options?: { readonly refresh?: boolean },
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{ readonly ref: TrackedPrRef; readonly comments: PrCommentsSnapshot }> {
+		const ref = await this.resolvePr(identifier, context);
+		const state = await this.harness.snapshot(PrStateDoc, ref.conversationId, context);
+		if (!options?.refresh && state?.commentsSnapshot) {
+			if (ref.hasUnreadComments || state.hasUnreadComments) {
+				await this.markCommentsSeen(ref.key, context);
+			}
+			return { ref, comments: state.commentsSnapshot };
+		}
+
+		let snapshot: PrCommentsSnapshot;
+		if (this.adapter.getPrComments) {
+			snapshot = await this.adapter.getPrComments(ref.localRepoPath, ref.ownerRepo, ref.number);
+		} else {
+			snapshot = {
+				fetchedAt: Date.now(),
+				comments: [],
+				error: "GitHub adapter does not support structured comment fetching.",
+			};
+		}
+
+		await this.#root.commit(async (tx) => {
+			const prDoc = await tx.doc(PrStateDoc, ref.conversationId);
+			prDoc.commentsSnapshot = snapshot;
+			prDoc.hasUnreadComments = false;
+			const reg = await tx.doc(ShepherdRegistryDoc);
+			const tracked = reg.prs[ref.key];
+			if (tracked) {
+				tracked.hasUnreadComments = false;
+				if (typeof tracked.commentCount === "number") {
+					tracked.lastSeenCommentCount = tracked.commentCount;
+				}
+			}
+		}, context);
+
+		return { ref, comments: snapshot };
+	}
+
 	async getPrDetails(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<{
 		readonly ref: TrackedPrRef;
 		readonly state: PrState | undefined;
@@ -1659,6 +1702,7 @@ export class PrShepherd {
 		readonly pendingApproval: PendingApproval | undefined;
 		readonly agentChanges: WorktreeChangesResult;
 		readonly ciStatus: PrCiStatus | undefined;
+		readonly commentsSnapshot: PrCommentsSnapshot | undefined;
 	}> {
 		const ref = await this.resolvePr(identifier, context);
 		const conv = await this.harness.conversation(ref.conversationId, context);
@@ -1746,6 +1790,7 @@ export class PrShepherd {
 			pendingApproval: approvals.find((a) => a.conversationId === ref.conversationId),
 			agentChanges,
 			ciStatus: state?.ciStatus,
+			commentsSnapshot: state?.commentsSnapshot,
 		};
 	}
 

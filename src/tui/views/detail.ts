@@ -133,8 +133,21 @@ export function renderDetailPane(
 					: ciOverall === "pass"
 						? ` ${GREEN}${tab5Label}${RESET} `
 						: ` ${DIM}${tab5Label}${RESET} `;
+	const commentTotal = detail.commentsSnapshot?.comments.length ?? row.ref.commentCount;
+	const hasUnread = Boolean(row.ref.hasUnreadComments || row.state?.hasUnreadComments);
+	const tab6Label = hasUnread
+		? `6:Comments [new]`
+		: typeof commentTotal === "number" && commentTotal > 0
+			? `6:Comments (${commentTotal})`
+			: `6:Comments`;
+	const tab6 =
+		tab === "comments"
+			? `${INVERSE}${BOLD} ${tab6Label} ${RESET}`
+			: hasUnread
+				? ` ${MAGENTA}${BOLD}${tab6Label}${RESET} `
+				: ` ${DIM}${tab6Label}${RESET} `;
 
-	lines.push(truncateAnsi(` ${tab1} ${tab2} ${tab3} ${tab4} ${tab5}`, cols));
+	lines.push(truncateAnsi(` ${tab1} ${tab2} ${tab3} ${tab4} ${tab5} ${tab6}`, cols));
 	lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
 
 	if (isWorkingNow) {
@@ -421,7 +434,7 @@ export function renderDetailPane(
 		for (const cl of ciLines.slice(offset, offset + contentHeight)) {
 			lines.push(` ${truncateAnsi(cl, cols - 1)}`);
 		}
-	} else {
+	} else if (tab === "transcript") {
 		const streamLines: string[] = [];
 		const live = detail.live;
 		if (!isWorkingNow) {
@@ -519,6 +532,56 @@ export function renderDetailPane(
 		const offset = Math.min(textScrollOffset, maxOffset);
 		for (const l of streamLines.slice(offset, offset + contentHeight)) {
 			lines.push(` ${truncateAnsi(l, cols - 1)}`);
+		}
+	} else if (tab === "comments") {
+		const snap = detail.commentsSnapshot;
+		const commentLines: string[] = [];
+		if (!snap) {
+			commentLines.push(`${DIM}Loading GitHub PR comments & review threads... (press '6' to refresh)${RESET}`);
+		} else {
+			const fetchedTs = new Date(snap.fetchedAt).toLocaleTimeString();
+			commentLines.push(
+				`${BOLD}GitHub PR Comments & Reviews${RESET}  ${DIM}(${snap.comments.length} item(s) · fetched ${fetchedTs} · press '6' to refresh, 'o' to open on GitHub)${RESET}`,
+			);
+			if (snap.error) {
+				commentLines.push(`${RED}${snap.error}${RESET}`);
+			}
+			commentLines.push(`${DIM}${"─".repeat(Math.min(72, cols - 2))}${RESET}`);
+			if (snap.comments.length === 0) {
+				commentLines.push(`${DIM}No comments or reviews on this PR yet.${RESET}`);
+			} else {
+				for (const entry of snap.comments) {
+					const ts = entry.createdAt ? ` ${DIM}${new Date(entry.createdAt).toLocaleString()}${RESET}` : "";
+					if (entry.kind === "review") {
+						const stateColor =
+							entry.state === "APPROVED"
+								? GREEN
+								: entry.state === "CHANGES_REQUESTED"
+									? RED
+									: YELLOW;
+						commentLines.push(
+							`${stateColor}${BOLD}[${entry.state ?? "REVIEW"}]${RESET} ${CYAN}@${entry.author}${RESET}${ts}`,
+						);
+					} else if (entry.kind === "review_comment") {
+						const loc = entry.path ? `${entry.path}${entry.line ? `:${entry.line}` : ""}` : "inline";
+						const replyTag = entry.inReplyToId ? ` ${DIM}(reply)${RESET}` : "";
+						commentLines.push(
+							`${MAGENTA}${BOLD}[INLINE]${RESET} ${CYAN}@${entry.author}${RESET} ${YELLOW}${loc}${RESET}${replyTag}${ts}`,
+						);
+					} else {
+						commentLines.push(`${BLUE}${BOLD}[COMMENT]${RESET} ${CYAN}@${entry.author}${RESET}${ts}`);
+					}
+					for (const wrapped of wrapText(entry.body, cols - 4)) {
+						commentLines.push(`  ${wrapped}`);
+					}
+					commentLines.push("");
+				}
+			}
+		}
+		const maxOffset = Math.max(0, commentLines.length - contentHeight);
+		const offset = Math.min(textScrollOffset, maxOffset);
+		for (const cl of commentLines.slice(offset, offset + contentHeight)) {
+			lines.push(` ${truncateAnsi(cl, cols - 1)}`);
 		}
 	}
 

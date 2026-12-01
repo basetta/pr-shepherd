@@ -9,6 +9,8 @@ import type {
 	MergeMethod,
 	PrCiCheck,
 	PrCiStatus,
+	PrCommentEntry,
+	PrCommentsSnapshot,
 	ReviewEvent,
 } from "./state.ts";
 
@@ -125,6 +127,11 @@ export interface GitHubAdapter {
 		prNumber: number,
 		options?: { readonly includeLogs?: boolean },
 	): Promise<PrCiStatus>;
+	getPrComments?(
+		localRepoPath: string,
+		ownerRepo: string,
+		prNumber: number,
+	): Promise<PrCommentsSnapshot>;
 	postReview(options: {
 		readonly localRepoPath: string;
 		readonly ownerRepo?: string;
@@ -517,6 +524,36 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 				checks,
 				fetchedAt,
 			};
+		},
+
+		async getPrComments(
+			localRepoPath: string,
+			ownerRepo: string,
+			prNumber: number,
+		): Promise<PrCommentsSnapshot> {
+			const fetchedAt = Date.now();
+			const [viewRes, inlineRes] = await Promise.all([
+				runCmd("gh", ["pr", "view", String(prNumber), "--json", "comments,reviews"], localRepoPath),
+				ownerRepo
+					? runCmd(
+							"gh",
+							["api", "--paginate", `repos/${ownerRepo}/pulls/${prNumber}/comments`],
+							localRepoPath,
+							{ allowExitCodes: [0, 1] },
+						).catch(() => ({ stdout: "[]", stderr: "", exitCode: 1 }))
+					: Promise.resolve({ stdout: "[]", stderr: "", exitCode: 0 }),
+			]);
+
+			const view = JSON.parse(viewRes.stdout || "{}") as RawPrViewComments;
+			let inlineRaw: RawInlineReviewComment[] = [];
+			if (inlineRes.exitCode === 0 && inlineRes.stdout.trim()) {
+				try {
+					inlineRaw = parsePaginatedJsonArray<RawInlineReviewComment>(inlineRes.stdout);
+				} catch {
+					inlineRaw = [];
+				}
+			}
+			return parsePrCommentsSnapshot(view, inlineRaw, fetchedAt);
 		},
 
 		async getPrChecksAndComments(localRepoPath: string, prNumber: number): Promise<string> {
@@ -1319,4 +1356,109 @@ async function pathExists(target: string): Promise<boolean> {
 	} catch {
 		return false;
 	}
+}
+
+export interface RawPrViewComments {
+	readonly comments?: ReadonlyArray<{
+		readonly id?: string;
+		readonly author?: { readonly login?: string };
+		readonly body?: string;
+		readonly createdAt?: string;
+		readonly url?: string;
+	}>;
+	readonly reviews?: ReadonlyArray<{
+		readonly id?: string;
+		readonly author?: { readonly login?: string };
+		readonly state?: string;
+		readonly body?: string;
+		readonly submittedAt?: string;
+		readonly url?: string;
+	}>;
+}
+
+export interface RawInlineReviewComment {
+	readonly id?: number | string;
+	readonly user?: { readonly login?: string };
+	readonly body?: string;
+	readonly path?: string;
+	readonly line?: number | null;
+	readonly original_line?: number | null;
+	readonly created_at?: string;
+	readonly in_reply_to_id?: number | string | null;
+	readonly html_url?: string;
+}
+
+function parsePaginatedJsonArray<T>(stdout: string): T[] {
+	const trimmed = stdout.trim();
+	if (!trimmed) return [];
+	// `gh api --paginate` concatenates JSON arrays when multiple pages exist: `[...][...]`
+	const normalized = trimmed.replace(/\]\s*\[/g, ",");
+	const parsed = JSON.parse(normalized);
+	return Array.isArray(parsed) ? (parsed as T[]) : [];
+}
+
+export function parsePrCommentsSnapshot(
+	view: RawPrViewComments,
+	inlineComments: readonly RawInlineReviewComment[],
+	fetchedAt = Date.now(),
+): PrCommentsSnapshot {
+	const entries: PrCommentEntry[] = [];
+
+	for (let i = 0; i < (view.comments ?? []).length; i++) {
+		const c = view.comments![i]!;
+		const body = (c.body ?? "").trim();
+		if (!body) continue;
+		entries.push({
+			id: c.id ?? `issue-${i}`,
+			kind: "issue_comment",
+			author: c.author?.login ?? "unknown",
+			body,
+			createdAt: c.createdAt ?? "",
+			url: c.url,
+		});
+	}
+
+	for (let i = 0; i < (view.reviews ?? []).length; i++) {
+		const r = view.reviews![i]!;
+		const body = (r.body ?? "").trim();
+		const state = r.state ?? "COMMENTED";
+		// Skip empty COMMENTED review wrappers (their inline comments are shown individually)
+		if (!body && state === "COMMENTED") continue;
+		entries.push({
+			id: r.id ?? `review-${i}`,
+			kind: "review",
+			author: r.author?.login ?? "unknown",
+			body: body || `Submitted review: ${state}`,
+			createdAt: r.submittedAt ?? "",
+			state,
+			url: r.url,
+		});
+	}
+
+	for (let i = 0; i < inlineComments.length; i++) {
+		const ic = inlineComments[i]!;
+		const body = (ic.body ?? "").trim();
+		if (!body) continue;
+		const line = typeof ic.line === "number" ? ic.line : typeof ic.original_line === "number" ? ic.original_line : undefined;
+		entries.push({
+			id: ic.id !== undefined ? String(ic.id) : `inline-${i}`,
+			kind: "review_comment",
+			author: ic.user?.login ?? "unknown",
+			body,
+			createdAt: ic.created_at ?? "",
+			path: ic.path,
+			line,
+			inReplyToId: ic.in_reply_to_id != null ? String(ic.in_reply_to_id) : undefined,
+			url: ic.html_url,
+		});
+	}
+
+	entries.sort((a, b) => {
+		const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
+		const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
+		if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+		return a.id.localeCompare(b.id);
+	});
+
+	return { fetchedAt, comments: entries };
 }

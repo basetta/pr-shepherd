@@ -550,6 +550,7 @@ const mockShepherd = {
 				source: "none" as const,
 			},
 			ciStatus: undefined,
+			commentsSnapshot: undefined,
 		};
 	},
 } as unknown as PrShepherd;

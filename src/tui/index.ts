@@ -465,6 +465,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					lastReviewedSha: d.state?.lastReviewedSha,
 					agentChanges: d.agentChanges,
 					ciStatus: d.ciStatus,
+					commentsSnapshot: d.commentsSnapshot,
 				};
 				if (selectedFindingIndex >= detail.findings.length) {
 					selectedFindingIndex = Math.max(0, detail.findings.length - 1);
@@ -1351,7 +1352,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 										? "changes"
 										: detailTab === "changes"
 											? "ci"
-											: "findings";
+											: detailTab === "ci"
+												? "comments"
+												: "findings";
 						textScrollOffset = 0;
 						render();
 						if (detailTab === "changes") void refreshData();
@@ -1365,6 +1368,16 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 								return ciStatus.failed > 0
 									? `${RED}CI failing on ${current.ref.key}: ${ciStatus.failed} check(s) failed.${RESET}`
 									: `${GREEN}CI on ${current.ref.key}: ${ciStatus.overall} (${ciStatus.passed}/${ciStatus.total} passed).${RESET}`;
+							});
+						}
+						if (detailTab === "comments" && current && !detailFor(current)?.commentsSnapshot) {
+							runAsyncAction(`Fetching GitHub comments for ${current.ref.key}...`, async () => {
+								const { comments } = await options.shepherd.getPrComments(
+									current.ref.key,
+									{ refresh: true },
+									BACKGROUND_CONTEXT,
+								);
+								return `${CYAN}Loaded ${comments.comments.length} comment(s)/review(s) on ${current.ref.key}.${RESET}`;
 							});
 						}
 						return;
@@ -1407,6 +1420,23 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 								return ciStatus.failed > 0
 									? `${RED}CI failing on ${current.ref.key}: ${ciStatus.failed} check(s) failed.${RESET}`
 									: `${GREEN}CI on ${current.ref.key}: ${ciStatus.overall} (${ciStatus.passed}/${ciStatus.total} passed).${RESET}`;
+							});
+						}
+						return;
+					}
+					if (str === "6") {
+						const alreadyOnComments = detailTab === "comments";
+						detailTab = "comments";
+						textScrollOffset = 0;
+						render();
+						if (current && (alreadyOnComments || !detailFor(current)?.commentsSnapshot)) {
+							runAsyncAction(`Fetching GitHub comments for ${current.ref.key}...`, async () => {
+								const { comments } = await options.shepherd.getPrComments(
+									current.ref.key,
+									{ refresh: true },
+									BACKGROUND_CONTEXT,
+								);
+								return `${CYAN}Loaded ${comments.comments.length} comment(s)/review(s) on ${current.ref.key}.${RESET}`;
 							});
 						}
 						return;
