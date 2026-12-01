@@ -852,3 +852,153 @@ test("runInteractiveTui: arrow navigation + immediate Enter renders PR detail wi
 	// Verify watchPr was NOT duplicated for the same PR
 	assert.deepEqual(watchCalls, ["acme/web#102"]);
 });
+
+test("runInteractiveTui: pressing Enter on an idle REVIEWING PR starts reviewPrNow while Right only inspects", async () => {
+	const prReviewedRef = makePrRef({ number: 201, title: "Already reviewed PR" });
+	const prReviewingRef = makePrRef({ number: 202, title: "Stalled reviewing PR", headSha: "deadbeef1234567890" });
+	const prRows: PrSummaryRow[] = [
+		makePrRow(prReviewedRef, { state: makePrState(prReviewedRef, { status: "reviewed", findings: [] }) }),
+		makePrRow(prReviewingRef, {
+			busy: false,
+			awaitingApproval: false,
+			state: makePrState(prReviewingRef, { status: "reviewing", findings: [] }),
+		}),
+	];
+
+	const reviewCalls: string[] = [];
+	const fakeWatch = <T,>(value: T) => ({
+		value,
+		start() {},
+		async stop() {},
+	});
+
+	const fakeShepherd = {
+		harness: {
+			async watchTaskGraph() {
+				return fakeWatch({ tasks: {} });
+			},
+			async watchDoc() {
+				return fakeWatch({ repos: {}, prs: {} });
+			},
+		},
+		config: { dbPath: "/tmp/test.sqlite", pollIntervalMs: 60_000 },
+		getDefaultModel: () => DEFAULT_MODEL,
+		getThinkingLevel: () => undefined,
+		getPostComments: () => true,
+		listRepos: async () => [],
+		listPrs: async () => prRows,
+		listPendingApprovals: async () => [],
+		getAgentActivity: async (): Promise<AgentActivity> => ({
+			workingCount: 0,
+			awaitingApprovalCount: 0,
+			polling: false,
+			workingConversationIds: new Set(),
+			workingAgents: [],
+		}),
+		getAgentsOverview: async (): Promise<AgentsOverview> => ({
+			agents: [],
+			sessionUsage: {
+				inputTokens: 0,
+				outputTokens: 0,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				totalTokens: 0,
+				totalCost: 0,
+				byModel: [],
+			},
+			workingCount: 0,
+			awaitingApprovalCount: 0,
+			polling: false,
+		}),
+		watchPr: async (identifier: string) => ({
+			ref: identifier === prReviewedRef.key ? prReviewedRef : prReviewingRef,
+			watch: fakeWatch({ docs: {} }),
+		}),
+		getPrDetails: async (identifier: string) => {
+			const found = prRows.find((r) => r.ref.key === identifier)!;
+			return {
+				ref: found.ref,
+				state: found.state,
+				model: DEFAULT_MODEL,
+				usage: {
+					inputTokens: 0,
+					outputTokens: 0,
+					cacheReadTokens: 0,
+					cacheWriteTokens: 0,
+					totalTokens: 0,
+					totalCost: 0,
+					byModel: [],
+				},
+				live: undefined,
+				recentMessages: [],
+				pendingApproval: undefined,
+				agentChanges: undefined,
+				ciStatus: undefined,
+				commentsSnapshot: undefined,
+			};
+		},
+		reviewPrNow: async (identifier: string) => {
+			reviewCalls.push(identifier);
+			return prReviewingRef;
+		},
+	} as unknown as PrShepherd;
+
+	const fakeInput = new PassThrough() as unknown as NodeJS.ReadStream;
+	Object.assign(fakeInput, { isTTY: true, setRawMode: () => fakeInput });
+	const chunks: string[] = [];
+	const fakeOutput = new PassThrough() as unknown as NodeJS.WriteStream;
+	Object.assign(fakeOutput, { isTTY: true, columns: 120, rows: 32 });
+	fakeOutput.on("data", (chunk: Buffer) => chunks.push(chunk.toString("utf8")));
+
+	const fakeModels = {
+		getProviders: () => [],
+		getModels: () => [],
+		getModel: () => undefined,
+	} as unknown as Models;
+	const fakePiConfig = {
+		agentDir: "/tmp/pi",
+		loadedProviders: [],
+		authProviders: [],
+		enabledModels: [],
+	} as unknown as LoadedPiConfig;
+
+	const tuiPromise = runInteractiveTui({
+		shepherd: fakeShepherd,
+		models: fakeModels,
+		piConfig: fakePiConfig,
+		currentModel: () => DEFAULT_MODEL,
+		onModelChanged: () => {},
+		input: fakeInput,
+		output: fakeOutput,
+	});
+
+	const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+	const lastFrame = () => stripAnsi(chunks[chunks.length - 1] ?? "");
+
+	await wait(40);
+	// 1) Pressing Enter on a REVIEWED PR (#201) opens detail without triggering reviewPrNow
+	fakeInput.write("\r");
+	await wait(30);
+	assert.deepEqual(reviewCalls, []);
+	fakeInput.write("\x1b");
+	await wait(80);
+
+	// 2) Move to REVIEWING PR (#202); Right arrow only inspects without starting review
+	fakeInput.write("\x1b[B");
+	await wait(10);
+	fakeInput.write("\x1b[C");
+	await wait(30);
+	assert.deepEqual(reviewCalls, []);
+	fakeInput.write("\x1b");
+	await wait(80);
+
+	// 3) Press Enter on REVIEWING PR (#202) -> opens detail on Transcript tab AND starts reviewPrNow
+	fakeInput.write("\r");
+	await wait(40);
+	assert.deepEqual(reviewCalls, ["acme/web#202"]);
+	assert.match(lastFrame(), /Started review for acme\/web#202 @ deadbeef/);
+
+	fakeInput.write("q");
+	const exitAction = await tuiPromise;
+	assert.equal(exitAction, "quit");
+});

@@ -1471,11 +1471,26 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						return;
 					}
 					if ((key.name === "return" || key.name === "enter" || key.name === "right" || str === "l") && current) {
+						const isEnterKey = key.name === "return" || key.name === "enter";
+						const isApproved = Boolean(
+							current.state?.postedReviews.some((r) => r.sha === current.ref.headSha && r.event === "APPROVE"),
+						);
+						const shouldStartReview =
+							isEnterKey &&
+							!current.busy &&
+							!current.awaitingApproval &&
+							!isApproved &&
+							current.state?.status === "reviewing";
 						mode = "detail";
 						activeDetailPrKey = current.ref.key;
 						const curDetail = detailFor(current);
 						const curApproval = pendingApprovalFor(current);
-						detailTab = curApproval && (curDetail?.findings.length ?? 0) === 0 ? "draft" : "findings";
+						detailTab =
+							curApproval && (curDetail?.findings.length ?? 0) === 0
+								? "draft"
+								: shouldStartReview && (curDetail?.findings.length ?? 0) === 0
+									? "transcript"
+									: "findings";
 						selectedFindingIndex = 0;
 						findingScrollOffset = 0;
 						textScrollOffset = 0;
@@ -1483,7 +1498,15 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							void options.shepherd.markCommentsSeen(current.ref.key, BACKGROUND_CONTEXT).catch(() => {});
 						}
 						void ensurePrWatch(current.ref.key);
-						render();
+						if (shouldStartReview) {
+							const targetKey = current.ref.key;
+							runAsyncAction(`Starting review for ${targetKey}...`, async () => {
+								const ref = await options.shepherd.reviewPrNow(targetKey, BACKGROUND_CONTEXT);
+								return `${CYAN}Started review for ${ref.key} @ ${ref.headSha.slice(0, 8)}.${RESET}`;
+							});
+						} else {
+							render();
+						}
 						void refreshDetail();
 						if (detailTab === "draft" && curApproval?.kind === "push") {
 							void refreshWorktreeChanges(current.ref.key);
