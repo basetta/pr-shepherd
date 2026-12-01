@@ -560,3 +560,68 @@ test("renderDetailPane comments tab displays issue comments, reviews, and inline
 	assert.match(plain, /\[CHANGES_REQUESTED\] @carol/);
 	assert.match(plain, /Please add retry jitter\./);
 });
+
+test("renderDetailPane and renderEventsPane clamp overscrolled offsets via callbacks", () => {
+	const ref = makePrRef({ number: 95, title: "Clamp scroll test" });
+	const row = makePrRow(ref);
+	const detail: DetailSnapshot = {
+		prKey: ref.key,
+		findings: [],
+		recentMessages: [{ role: "assistant", text: "Short response", timestamp: 1_700_000_000_000 }],
+	};
+
+	let clampedTextOffset = 999;
+	renderDetailPane(
+		row,
+		detail,
+		DEFAULT_MODEL,
+		new Map(),
+		"⠋",
+		1_700_000_010_000,
+		"transcript",
+		0,
+		0,
+		500,
+		100,
+		20,
+		() => {},
+		(next) => {
+			clampedTextOffset = next;
+		},
+	);
+	assert.equal(clampedTextOffset, 0);
+
+	// Empty draft tab also clamps textScrollOffset back to 0
+	clampedTextOffset = 999;
+	renderDetailPane(
+		row,
+		detail,
+		DEFAULT_MODEL,
+		new Map(),
+		"⠋",
+		1_700_000_010_000,
+		"draft",
+		0,
+		0,
+		500,
+		100,
+		20,
+		() => {},
+		(next) => {
+			clampedTextOffset = next;
+		},
+	);
+	assert.equal(clampedTextOffset, 0);
+
+	// Events pane clamps scroll offset to maxOffset (total - viewport)
+	let clampedEventsOffset = 999;
+	const events = Array.from({ length: 6 }, (_, i) => ({
+		at: 1_700_000_000_000 + i * 1_000,
+		message: `Event ${i + 1}`,
+	}));
+	// height=6 => viewport = 4 rows, 6 events => maxOffset = 2
+	renderEventsPane(events, 500, 100, 6, (next) => {
+		clampedEventsOffset = next;
+	});
+	assert.equal(clampedEventsOffset, 2);
+});

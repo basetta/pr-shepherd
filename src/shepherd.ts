@@ -1729,7 +1729,11 @@ export class PrShepherd {
 		return { ref, comments: snapshot };
 	}
 
-	async getPrDetails(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<{
+	async getPrDetails(
+		identifier: string,
+		context: Context = BACKGROUND_CONTEXT,
+		options?: { readonly includeWorktreeChanges?: boolean },
+	): Promise<{
 		readonly ref: TrackedPrRef;
 		readonly state: PrState | undefined;
 		readonly model: ModelRef | undefined;
@@ -1737,7 +1741,7 @@ export class PrShepherd {
 		readonly live: LiveState | undefined;
 		readonly recentMessages: readonly TranscriptMessage[];
 		readonly pendingApproval: PendingApproval | undefined;
-		readonly agentChanges: WorktreeChangesResult;
+		readonly agentChanges: WorktreeChangesResult | undefined;
 		readonly ciStatus: PrCiStatus | undefined;
 		readonly commentsSnapshot: PrCommentsSnapshot | undefined;
 	}> {
@@ -1754,11 +1758,14 @@ export class PrShepherd {
 			this.listPendingApprovals(context),
 		]);
 		const lastPushedSha = state?.pushedCommits?.[state.pushedCommits.length - 1]?.sha;
-		const agentChanges = await inspectWorktreeChanges({
-			worktreePath: ref.worktreePath,
-			baseHeadSha: state?.headSha || ref.headSha,
-			...(lastPushedSha ? { lastPushedSha } : {}),
-		});
+		const agentChanges =
+			options?.includeWorktreeChanges === false
+				? undefined
+				: await inspectWorktreeChanges({
+						worktreePath: ref.worktreePath,
+						baseHeadSha: state?.headSha || ref.headSha,
+						...(lastPushedSha ? { lastPushedSha } : {}),
+					});
 
 		const recentMessages: TranscriptMessage[] = [];
 		const orderedEntries = [...page.items].reverse();

@@ -190,7 +190,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let activePrWatch: ConversationWatch | undefined;
 	let watchedPrKey: string | undefined;
 	let refreshTimer: NodeJS.Timeout | undefined;
-	let refreshSeq = 0;
+	let detailTimer: NodeJS.Timeout | undefined;
+	let refreshInFlight = false;
+	let refreshQueued = false;
+	let detailSeq = 0;
 	let spinnerTimer: NodeJS.Timeout | undefined;
 	let workingRefreshTimer: NodeJS.Timeout | undefined;
 	let spinnerFrame = 0;
@@ -380,12 +383,75 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		render();
 	};
 
+	const shouldIncludeWorktreeChanges = (): boolean =>
+		mode === "detail" && (detailTab === "changes" || detailTab === "draft");
+
+	const refreshDetail = async (includeWorktreeChanges = shouldIncludeWorktreeChanges()) => {
+		if (closed) return;
+		const current = selectedRow();
+		if (!current) {
+			detail = undefined;
+			void stopPrWatch();
+			render();
+			return;
+		}
+		const targetKey = current.ref.key;
+		const seq = ++detailSeq;
+		try {
+			const d = await options.shepherd.getPrDetails(targetKey, BACKGROUND_CONTEXT, {
+				includeWorktreeChanges,
+			});
+			if (closed || seq !== detailSeq) return;
+			// Ignore stale detail responses if the user navigated to a different PR while loading
+			if (selectedRow()?.ref.key !== targetKey) return;
+			const prevLive = detail?.prKey === targetKey ? detail.live : undefined;
+			const prevAgentChanges = detail?.prKey === targetKey ? detail.agentChanges : undefined;
+			detail = {
+				prKey: targetKey,
+				model: d.model,
+				usage: d.usage,
+				summary: d.state?.summary,
+				findings: d.state?.findings ?? [],
+				pendingApproval: d.pendingApproval,
+				recentMessages: d.recentMessages,
+				live: d.live ?? prevLive,
+				lastReviewedSha: d.state?.lastReviewedSha,
+				agentChanges: d.agentChanges ?? prevAgentChanges,
+				ciStatus: d.ciStatus,
+				commentsSnapshot: d.commentsSnapshot,
+			};
+			if (selectedFindingIndex >= detail.findings.length) {
+				selectedFindingIndex = Math.max(0, detail.findings.length - 1);
+			}
+			if (mode === "detail" || current.busy) {
+				void ensurePrWatch(targetKey);
+			}
+			render();
+		} catch (error) {
+			if (!closed && seq === detailSeq) {
+				statusMessage = `Refresh error: ${error instanceof Error ? error.message : String(error)}`;
+				render();
+			}
+		}
+	};
+
+	const scheduleDetailRefresh = (delayMs = 60) => {
+		if (closed) return;
+		if (detailTimer) clearTimeout(detailTimer);
+		detailTimer = setTimeout(() => {
+			detailTimer = undefined;
+			void refreshDetail();
+		}, delayMs);
+	};
+
 	const refreshData = async () => {
 		if (closed) return;
-		const seq = ++refreshSeq;
+		if (refreshInFlight) {
+			refreshQueued = true;
+			return;
+		}
+		refreshInFlight = true;
 		try {
-			const prevSelectedKey = selectedRow()?.ref.key;
-			const prevDetailKey = mode === "detail" ? detail?.prKey : undefined;
 			const [nextRows, repos, approvals, nextActivity, nextOverview] = await Promise.all([
 				options.shepherd.listPrs(BACKGROUND_CONTEXT),
 				options.shepherd.listRepos(BACKGROUND_CONTEXT),
@@ -393,7 +459,13 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				options.shepherd.getAgentActivity(BACKGROUND_CONTEXT),
 				options.shepherd.getAgentsOverview(BACKGROUND_CONTEXT),
 			]);
-			if (closed || seq !== refreshSeq) return;
+			if (closed) return;
+
+			// Capture the user's CURRENT selection synchronously right before updating `rows`,
+			// so arrow-key navigation performed while async queries were in flight is never overwritten.
+			const currentSelectedKey = selectedRow()?.ref.key;
+			const currentDetailKey = mode === "detail" ? detail?.prKey : undefined;
+
 			rows = nextRows;
 			repoCount = repos.length;
 			pendingApprovals = approvals;
@@ -433,55 +505,32 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			syncActivityTimers();
 
 			// Keep selection pinned to the same PR if other PRs were added or closed/removed
-			if (prevSelectedKey) {
+			if (currentSelectedKey) {
 				const nextFiltered = filteredRows();
-				const sameIdx = nextFiltered.findIndex((r) => r.ref.key === prevSelectedKey);
+				const sameIdx = nextFiltered.findIndex((r) => r.ref.key === currentSelectedKey);
 				if (sameIdx >= 0) {
 					selectedPrIndex = sameIdx;
 				}
 			}
 
 			// If the PR currently open in Detail view was closed/merged and removed, return cleanly to table
-			if (mode === "detail" && prevDetailKey && !rows.some((r) => r.ref.key === prevDetailKey)) {
+			if (mode === "detail" && currentDetailKey && !rows.some((r) => r.ref.key === currentDetailKey)) {
 				mode = "table";
-				statusMessage = `PR ${prevDetailKey} was closed/merged and removed.`;
+				statusMessage = `PR ${currentDetailKey} was closed/merged and removed.`;
 				void stopPrWatch();
 			}
 
-			const current = selectedRow();
-			if (current) {
-				const d = await options.shepherd.getPrDetails(current.ref.key, BACKGROUND_CONTEXT);
-				if (closed || seq !== refreshSeq) return;
-				const prevLive = detail?.prKey === current.ref.key ? detail.live : undefined;
-				detail = {
-					prKey: current.ref.key,
-					model: d.model,
-					usage: d.usage,
-					summary: d.state?.summary,
-					findings: d.state?.findings ?? [],
-					pendingApproval: d.pendingApproval,
-					recentMessages: d.recentMessages,
-					live: d.live ?? prevLive,
-					lastReviewedSha: d.state?.lastReviewedSha,
-					agentChanges: d.agentChanges,
-					ciStatus: d.ciStatus,
-					commentsSnapshot: d.commentsSnapshot,
-				};
-				if (selectedFindingIndex >= detail.findings.length) {
-					selectedFindingIndex = Math.max(0, detail.findings.length - 1);
-				}
-				if (mode === "detail" || current.busy) {
-					void ensurePrWatch(current.ref.key);
-				}
-			} else {
-				detail = undefined;
-				void stopPrWatch();
-			}
+			render();
+			await refreshDetail(shouldIncludeWorktreeChanges());
 		} catch (error) {
 			statusMessage = `Refresh error: ${error instanceof Error ? error.message : String(error)}`;
-		}
-		if (!closed && seq === refreshSeq) {
-			render();
+			if (!closed) render();
+		} finally {
+			refreshInFlight = false;
+			if (refreshQueued && !closed) {
+				refreshQueued = false;
+				void refreshData();
+			}
 		}
 	};
 
@@ -563,7 +612,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		if (showHelpOverlay) {
 			lines.push(...renderHelpPane(cols, bodyHeight));
 		} else if (mode === "events") {
-			lines.push(...renderEventsPane(localEventLog, eventsScrollOffset, cols, bodyHeight));
+			lines.push(
+				...renderEventsPane(localEventLog, eventsScrollOffset, cols, bodyHeight, (nextOffset) => {
+					eventsScrollOffset = nextOffset;
+				}),
+			);
 		} else if (mode === "models") {
 			const filtered = filteredModels();
 			modelPickerIndex = Math.max(0, Math.min(modelPickerIndex, Math.max(0, filtered.length - 1)));
@@ -635,6 +688,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					(nextOffset) => {
 						findingScrollOffset = nextOffset;
 					},
+					(nextTextOffset) => {
+						textScrollOffset = nextTextOffset;
+					},
 				),
 			);
 		}
@@ -700,7 +756,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	const onResize = () => render();
 	output.on("resize", onResize);
 
-	await refreshData();
+	render();
 
 	const runAsyncAction = (label: string, fn: () => Promise<string>) => {
 		busyAction = true;
@@ -1262,7 +1318,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							textScrollOffset = 0;
 							void ensurePrWatch(ag.prKey);
 							render();
-							void refreshData();
+							void refreshDetail();
 						} else if (ag) {
 							statusMessage = `${DIM}${ag.label} is not a tracked PR conversation.${RESET}`;
 							render();
@@ -1276,8 +1332,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							selectedPrIndex = Math.max(0, selectedPrIndex - 1);
 							selectedFindingIndex = 0;
 							findingScrollOffset = 0;
+							textScrollOffset = 0;
 							render();
-							void refreshData();
+							scheduleDetailRefresh();
 						}
 						return;
 					}
@@ -1286,8 +1343,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							selectedPrIndex = Math.min(list.length - 1, selectedPrIndex + 1);
 							selectedFindingIndex = 0;
 							findingScrollOffset = 0;
+							textScrollOffset = 0;
 							render();
-							void refreshData();
+							scheduleDetailRefresh();
 						}
 						return;
 					}
@@ -1298,7 +1356,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						prScrollOffset = 0;
 						statusMessage = `Filter: ${filterMode}`;
 						render();
-						void refreshData();
+						scheduleDetailRefresh(0);
 						return;
 					}
 					if (str === "/") {
@@ -1316,7 +1374,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						prScrollOffset = 0;
 						statusMessage = "Cleared search filter.";
 						render();
-						void refreshData();
+						scheduleDetailRefresh(0);
 						return;
 					}
 					if ((key.name === "return" || key.name === "enter" || key.name === "right" || str === "l") && current) {
@@ -1332,7 +1390,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						}
 						void ensurePrWatch(current.ref.key);
 						render();
-						void refreshData();
+						void refreshDetail();
 						return;
 					}
 				} else if (mode === "detail") {
@@ -1357,7 +1415,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 												: "findings";
 						textScrollOffset = 0;
 						render();
-						if (detailTab === "changes") void refreshData();
+						if (detailTab === "changes" || detailTab === "draft") void refreshDetail(true);
 						if (detailTab === "ci" && current && !detailFor(current)?.ciStatus) {
 							runAsyncAction(`Fetching CI checks & failure logs for ${current.ref.key}...`, async () => {
 								const { ciStatus } = await options.shepherd.getPrCiStatus(
@@ -1391,6 +1449,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						detailTab = "draft";
 						textScrollOffset = 0;
 						render();
+						void refreshDetail(true);
 						return;
 					}
 					if (str === "3") {
@@ -1403,7 +1462,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						detailTab = "changes";
 						textScrollOffset = 0;
 						render();
-						void refreshData();
+						void refreshDetail(true);
 						return;
 					}
 					if (str === "5") {
@@ -1555,7 +1614,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					textScrollOffset = 0;
 					void ensurePrWatch(current.ref.key);
 					render();
-					void refreshData();
+					void refreshDetail(true);
 					return;
 				}
 				if (str === "i") {
@@ -1693,6 +1752,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			};
 
 			input.on("keypress", onKeypress);
+			void refreshData();
 		});
 
 		await done;
@@ -1701,6 +1761,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		closed = true;
 		if (onKeypress) input.off("keypress", onKeypress);
 		if (refreshTimer) clearTimeout(refreshTimer);
+		if (detailTimer) clearTimeout(detailTimer);
 		if (spinnerTimer) clearInterval(spinnerTimer);
 		if (workingRefreshTimer) clearInterval(workingRefreshTimer);
 		output.off("resize", onResize);

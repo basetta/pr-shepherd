@@ -46,6 +46,7 @@ export function renderDetailPane(
 	cols: number,
 	height: number,
 	setFindingScroll: (next: number) => void,
+	setTextScroll?: (next: number) => void,
 ): string[] {
 	const lines: string[] = [];
 	if (!row || !detail) {
@@ -180,6 +181,7 @@ export function renderDetailPane(
 
 		const remainingHeight = Math.max(4, height - lines.length);
 		if (detail.findings.length === 0) {
+			setTextScroll?.(0);
 			lines.push(` ${DIM}No structured findings recorded for this PR yet.${RESET}`);
 			while (lines.length < height) lines.push("");
 			return lines;
@@ -270,6 +272,7 @@ export function renderDetailPane(
 			const visibleBodyRows = needsScroll ? Math.max(1, availableBodyRows - 1) : availableBodyRows;
 			const maxOffset = Math.max(0, bodyLines.length - visibleBodyRows);
 			const offset = Math.min(textScrollOffset, maxOffset);
+			setTextScroll?.(offset);
 			for (const line of bodyLines.slice(offset, offset + visibleBodyRows)) {
 				lines.push(truncateAnsi(line, cols));
 			}
@@ -285,6 +288,7 @@ export function renderDetailPane(
 		}
 	} else if (tab === "draft") {
 		if (!detail.pendingApproval) {
+			setTextScroll?.(0);
 			lines.push(` ${DIM}No review or git push is currently awaiting approval for this PR.${RESET}`);
 		} else {
 			const a = detail.pendingApproval;
@@ -322,6 +326,7 @@ export function renderDetailPane(
 			);
 			const maxOffset = Math.max(0, bodyLines.length - Math.max(1, contentHeight - 3));
 			const offset = Math.min(textScrollOffset, maxOffset);
+			setTextScroll?.(offset);
 			for (const b of bodyLines.slice(offset, offset + Math.max(1, contentHeight - 3))) {
 				lines.push(`  ${b}`);
 			}
@@ -363,6 +368,7 @@ export function renderDetailPane(
 		}
 		const maxOffset = Math.max(0, diffLines.length - contentHeight);
 		const offset = Math.min(textScrollOffset, maxOffset);
+		setTextScroll?.(offset);
 		for (const dl of diffLines.slice(offset, offset + contentHeight)) {
 			lines.push(` ${truncateAnsi(dl, cols - 1)}`);
 		}
@@ -431,6 +437,7 @@ export function renderDetailPane(
 		}
 		const maxOffset = Math.max(0, ciLines.length - contentHeight);
 		const offset = Math.min(textScrollOffset, maxOffset);
+		setTextScroll?.(offset);
 		for (const cl of ciLines.slice(offset, offset + contentHeight)) {
 			lines.push(` ${truncateAnsi(cl, cols - 1)}`);
 		}
@@ -530,6 +537,7 @@ export function renderDetailPane(
 		}
 		const maxOffset = Math.max(0, streamLines.length - contentHeight);
 		const offset = Math.min(textScrollOffset, maxOffset);
+		setTextScroll?.(offset);
 		for (const l of streamLines.slice(offset, offset + contentHeight)) {
 			lines.push(` ${truncateAnsi(l, cols - 1)}`);
 		}
@@ -580,6 +588,7 @@ export function renderDetailPane(
 		}
 		const maxOffset = Math.max(0, commentLines.length - contentHeight);
 		const offset = Math.min(textScrollOffset, maxOffset);
+		setTextScroll?.(offset);
 		for (const cl of commentLines.slice(offset, offset + contentHeight)) {
 			lines.push(` ${truncateAnsi(cl, cols - 1)}`);
 		}

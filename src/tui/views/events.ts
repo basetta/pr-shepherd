@@ -6,6 +6,7 @@ export function renderEventsPane(
 	scrollOffset: number,
 	cols: number,
 	height: number,
+	setScrollOffset?: (next: number) => void,
 ): string[] {
 	const lines: string[] = [];
 	lines.push(
@@ -18,11 +19,13 @@ export function renderEventsPane(
 
 	const viewport = Math.max(1, height - 2);
 	if (events.length === 0) {
+		setScrollOffset?.(0);
 		lines.push(`  ${DIM}No events recorded yet.${RESET}`);
 	} else {
 		const newestFirst = [...events].reverse();
 		const maxOffset = Math.max(0, newestFirst.length - viewport);
 		const offset = Math.min(scrollOffset, maxOffset);
+		setScrollOffset?.(offset);
 		for (const ev of newestFirst.slice(offset, offset + viewport)) {
 			const ts = new Date(ev.at).toLocaleTimeString();
 			const color = /error|fail/i.test(ev.message)

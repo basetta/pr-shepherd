@@ -1154,6 +1154,15 @@ test("PR Shepherd: XDG TOML config (db_path, post_comments) and local-only mode 
 			assert.equal(postedCount, 0);
 			assert.equal((await shepherd.listPendingApprovals(BACKGROUND_CONTEXT)).length, 0);
 
+			// Verify lightweight getPrDetails skips worktree git inspection when requested
+			const prKey = (await shepherd.listPrs(BACKGROUND_CONTEXT))[0]!.ref.key;
+			const lightDetails = await shepherd.getPrDetails(prKey, BACKGROUND_CONTEXT, {
+				includeWorktreeChanges: false,
+			});
+			assert.equal(lightDetails.agentChanges, undefined);
+			const fullDetails = await shepherd.getPrDetails(prKey, BACKGROUND_CONTEXT);
+			assert.ok(fullDetails.agentChanges);
+
 			// Toggle on and verify durability across close/reopen
 			await shepherd.setPostComments(true, BACKGROUND_CONTEXT);
 			assert.equal(shepherd.getPostComments(), true);
