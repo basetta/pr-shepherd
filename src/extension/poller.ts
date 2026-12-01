@@ -1,5 +1,5 @@
 import { configure, defineTask, type ConversationId } from "@earendil-works/pi-durable";
-import { DEFAULT_MAX_OPEN_PRS, type GitHubPrSummary } from "../git.ts";
+import { DEFAULT_MAX_OPEN_PRS, isGitRemoteAuthError, type GitHubPrSummary } from "../git.ts";
 import {
 	makePrKey,
 	PollNowSignal,
@@ -321,7 +321,15 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 								signal: runtime.signal,
 							});
 						} catch (error) {
-							lastError = `${prKey}: ${error instanceof Error ? error.message : String(error)}`;
+							const errMsg = error instanceof Error ? error.message : String(error);
+							lastError = `${prKey}: ${errMsg}`;
+							if (isGitRemoteAuthError(errMsg)) {
+								options.onEvent?.(
+									`Git auth failed for ${repo.ownerRepo} (${errMsg.split("\n")[0]}). Run 'ssh-add --apple-use-keychain' (or check git remote credentials) and press 'p' to re-poll.`,
+								);
+								// Skip remaining PRs in this repo during this poll cycle instead of repeating failing fetches
+								break;
+							}
 							options.onEvent?.(`Worktree setup failed for ${lastError}`);
 							continue;
 						}

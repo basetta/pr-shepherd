@@ -10,6 +10,7 @@ import type { LiveState, UsageState } from "@earendil-works/pi-durable";
 import { checkBlockedBashCommand, isDirectGitPushCommand } from "../src/extension.ts";
 import {
 	extractFailureLogSnippet,
+	isGitRemoteAuthError,
 	parseActionsRunAndJob,
 	parsePrCommentsSnapshot,
 	runCmd,
@@ -517,4 +518,37 @@ test("parsePrCommentsSnapshot merges issue comments, reviews, and inline comment
 	assert.equal(snap.comments[1]?.line, 42);
 	assert.equal(snap.comments[2]?.inReplyToId, "901");
 	assert.equal(snap.comments[3]?.state, "CHANGES_REQUESTED");
+});
+
+test("runCmd detaches from controlling TTY and sets non-interactive git/ssh/gh env vars", async () => {
+	const envRes = await runCmd(
+		process.execPath,
+		[
+			"-e",
+			"console.log(JSON.stringify({ git: process.env.GIT_TERMINAL_PROMPT, gcm: process.env.GCM_INTERACTIVE, gh: process.env.GH_PROMPT_DISABLED, ssh: process.env.SSH_ASKPASS_REQUIRE }))",
+		],
+		process.cwd(),
+	);
+	assert.deepEqual(JSON.parse(envRes.stdout.trim()), {
+		git: "0",
+		gcm: "never",
+		gh: "1",
+		ssh: "never",
+	});
+
+	if (process.platform !== "win32") {
+		// Detached subprocess must NOT be able to open /dev/tty or steal TUI keystrokes
+		const ttyRes = await runCmd("sh", ["-c", "cat /dev/tty >/dev/null 2>&1"], process.cwd(), {
+			allowExitCodes: [0, 1],
+			timeoutMs: 2_000,
+		});
+		assert.notEqual(ttyRes.exitCode, 0);
+	}
+
+	assert.equal(
+		isGitRemoteAuthError("git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository."),
+		true,
+	);
+	assert.equal(isGitRemoteAuthError("fatal: Authentication failed for 'https://github.com/org/repo.git'"), true);
+	assert.equal(isGitRemoteAuthError("fatal: not a git repository"), false);
 });

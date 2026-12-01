@@ -858,3 +858,109 @@ test("PR Shepherd: getPrComments fetches, caches, refreshes, and clears unread c
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("PR Shepherd poller: short-circuits remaining PRs in repo when git remote auth fails", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-poller-auth-"));
+	try {
+		const { repoPath } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.db");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		let ensureCalls = 0;
+		const events: string[] = [];
+
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/private-app";
+			},
+			async listOpenPrs() {
+				return [
+					{
+						number: 1,
+						title: "PR one",
+						author: "alice",
+						url: "https://github.com/acme/private-app/pull/1",
+						baseRefName: "main",
+						headRefName: "feat/one",
+						headRefOid: "aaaa1111",
+						isDraft: false,
+						updatedAt: "2026-12-01T12:00:00Z",
+					},
+					{
+						number: 2,
+						title: "PR two",
+						author: "bob",
+						url: "https://github.com/acme/private-app/pull/2",
+						baseRefName: "main",
+						headRefName: "feat/two",
+						headRefOid: "bbbb2222",
+						isDraft: false,
+						updatedAt: "2026-12-01T12:01:00Z",
+					},
+					{
+						number: 3,
+						title: "PR three",
+						author: "carol",
+						url: "https://github.com/acme/private-app/pull/3",
+						baseRefName: "main",
+						headRefName: "feat/three",
+						headRefOid: "cccc3333",
+						isDraft: false,
+						updatedAt: "2026-12-01T12:02:00Z",
+					},
+				];
+			},
+			async ensureWorktree() {
+				ensureCalls += 1;
+				throw new Error(
+					"git fetch --no-tags --force origin +pull/1/head:refs/remotes/pr-shepherd/pr-1 failed (exit 128): git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+				);
+			},
+			async getPrDiff() {
+				return { mode: "full", range: "a..b", changedFiles: "", diff: "", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "";
+			},
+			async postReview() {
+				return "ok";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "m1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "m1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+				onEvent: (msg) => events.push(msg),
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			await waitUntil(async () => events.some((e) => e.includes("Git auth failed for acme/private-app")));
+			// Give a brief tick to verify no further PRs in the same repo were attempted
+			await new Promise((r) => setTimeout(r, 80));
+			assert.equal(ensureCalls, 1);
+			assert.equal(events.filter((e) => e.includes("Git auth failed")).length, 1);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

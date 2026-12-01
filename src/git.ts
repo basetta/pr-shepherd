@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -190,6 +190,42 @@ function defaultTimeoutForCommand(file: string, args: readonly string[]): number
 	return DEFAULT_GIT_LOCAL_TIMEOUT_MS;
 }
 
+const NON_INTERACTIVE_ENV_OVERRIDES: Record<string, string> = {
+	GIT_TERMINAL_PROMPT: "0",
+	GCM_INTERACTIVE: "never",
+	GH_PROMPT_DISABLED: "1",
+	SSH_ASKPASS_REQUIRE: "never",
+};
+
+function nonInteractiveChildEnv(): NodeJS.ProcessEnv {
+	return {
+		...process.env,
+		...NON_INTERACTIVE_ENV_OVERRIDES,
+	};
+}
+
+function killProcessTree(child: ChildProcess, detached: boolean): void {
+	if (detached && child.pid !== undefined && process.platform !== "win32") {
+		try {
+			process.kill(-child.pid, "SIGTERM");
+			return;
+		} catch {
+			// Fall back to direct child kill if process group already exited
+		}
+	}
+	try {
+		child.kill("SIGTERM");
+	} catch {
+		// ignore
+	}
+}
+
+export function isGitRemoteAuthError(message: string): boolean {
+	return /(Permission denied \(publickey\)|Could not read from remote repository|Authentication failed|Host key verification failed|terminal prompts disabled)/i.test(
+		message,
+	);
+}
+
 export async function runCmd(
 	file: string,
 	args: readonly string[],
@@ -202,40 +238,97 @@ export async function runCmd(
 	},
 ): Promise<{ readonly stdout: string; readonly stderr: string; readonly exitCode: number }> {
 	const timeoutMs = options?.timeoutMs ?? defaultTimeoutForCommand(file, args);
+	const maxBuffer = options?.maxBuffer ?? 16 * 1024 * 1024;
 	if (options?.signal?.aborted) {
 		throw new Error(`${file} ${args.join(" ")} aborted`);
 	}
-	try {
-		const { stdout, stderr } = await execFileAsync(file, [...args], {
-			cwd,
-			maxBuffer: options?.maxBuffer ?? 16 * 1024 * 1024,
-			encoding: "utf8",
-			timeout: timeoutMs,
-			...(options?.signal ? { signal: options.signal } : {}),
-		});
-		return { stdout, stderr, exitCode: 0 };
-	} catch (error) {
-		const err = error as NodeJS.ErrnoException & {
-			code?: number | string;
-			killed?: boolean;
-			signal?: string | null;
-			stdout?: string;
-			stderr?: string;
-		};
-		if (options?.signal?.aborted || err.name === "AbortError" || err.code === "ABORT_ERR") {
-			throw new Error(`${file} ${args.join(" ")} aborted`);
-		}
-		if (err.code === "ETIMEDOUT" || (err.killed && err.signal === "SIGTERM")) {
-			const secs = Math.max(1, Math.round(timeoutMs / 1000));
-			throw new Error(`${file} ${args.join(" ")} timed out after ${secs}s`);
-		}
-		const exitCode = typeof err.code === "number" ? err.code : 1;
-		if (options?.allowExitCodes?.includes(exitCode)) {
-			return { stdout: err.stdout ?? "", stderr: err.stderr ?? "", exitCode };
-		}
-		const details = [err.stderr?.trim(), err.stdout?.trim(), err.message].filter(Boolean).join("\n");
-		throw new Error(`${file} ${args.join(" ")} failed (exit ${exitCode}): ${details}`);
-	}
+	const detached = process.platform !== "win32";
+	return await new Promise<{ readonly stdout: string; readonly stderr: string; readonly exitCode: number }>(
+		(resolve, reject) => {
+			// Detach from the controlling terminal (/dev/tty) via setsid() on POSIX and disable
+			// interactive prompts so background git/ssh/gh calls can NEVER steal keystrokes from the TUI.
+			const child = spawn(file, [...args], {
+				cwd,
+				env: nonInteractiveChildEnv(),
+				detached,
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+
+			let stdout = "";
+			let stderr = "";
+			let stdoutBytes = 0;
+			let stderrBytes = 0;
+			let settled = false;
+			let timedOut = false;
+			let aborted = false;
+			let overflowed = false;
+
+			const cleanup = () => {
+				clearTimeout(timer);
+				if (options?.signal) {
+					options.signal.removeEventListener("abort", onAbort);
+				}
+			};
+			const finish = (
+				err?: Error,
+				result?: { readonly stdout: string; readonly stderr: string; readonly exitCode: number },
+			) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				if (err) reject(err);
+				else resolve(result!);
+			};
+			const onAbort = () => {
+				aborted = true;
+				killProcessTree(child, detached);
+				finish(new Error(`${file} ${args.join(" ")} aborted`));
+			};
+			if (options?.signal) {
+				options.signal.addEventListener("abort", onAbort, { once: true });
+			}
+			const timer = setTimeout(() => {
+				timedOut = true;
+				killProcessTree(child, detached);
+				const secs = Math.max(1, Math.round(timeoutMs / 1000));
+				finish(new Error(`${file} ${args.join(" ")} timed out after ${secs}s`));
+			}, timeoutMs);
+
+			child.stdout.on("data", (chunk: Buffer) => {
+				stdoutBytes += chunk.length;
+				if (stdoutBytes > maxBuffer) {
+					overflowed = true;
+					killProcessTree(child, detached);
+					finish(new Error(`${file} ${args.join(" ")} exceeded maxBuffer (${maxBuffer} bytes)`));
+					return;
+				}
+				stdout += chunk.toString("utf8");
+			});
+			child.stderr.on("data", (chunk: Buffer) => {
+				stderrBytes += chunk.length;
+				if (stderrBytes > maxBuffer) {
+					overflowed = true;
+					killProcessTree(child, detached);
+					finish(new Error(`${file} ${args.join(" ")} exceeded maxBuffer (${maxBuffer} bytes)`));
+					return;
+				}
+				stderr += chunk.toString("utf8");
+			});
+			child.on("error", (err) => {
+				finish(new Error(`${file} ${args.join(" ")} failed: ${err.message}`));
+			});
+			child.on("close", (code) => {
+				if (timedOut || aborted || overflowed) return;
+				const exitCode = typeof code === "number" ? code : 1;
+				if (exitCode === 0 || options?.allowExitCodes?.includes(exitCode)) {
+					finish(undefined, { stdout, stderr, exitCode });
+					return;
+				}
+				const details = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n");
+				finish(new Error(`${file} ${args.join(" ")} failed (exit ${exitCode}): ${details}`));
+			});
+		},
+	);
 }
 
 export function createCliGitHubAdapter(): GitHubAdapter {
@@ -848,8 +941,14 @@ async function runCmdWithStdin(
 	if (options?.signal?.aborted) {
 		throw new Error(`${file} ${args.join(" ")} aborted`);
 	}
+	const detached = process.platform !== "win32";
 	return await new Promise<string>((resolve, reject) => {
-		const child = spawn(file, [...args], { cwd, stdio: ["pipe", "pipe", "pipe"] });
+		const child = spawn(file, [...args], {
+			cwd,
+			env: nonInteractiveChildEnv(),
+			detached,
+			stdio: ["pipe", "pipe", "pipe"],
+		});
 		let stdout = "";
 		let stderr = "";
 		let settled = false;
@@ -871,7 +970,7 @@ async function runCmdWithStdin(
 		};
 		const onAbort = () => {
 			aborted = true;
-			child.kill("SIGTERM");
+			killProcessTree(child, detached);
 			finish(new Error(`${file} ${args.join(" ")} aborted`));
 		};
 		if (options?.signal) {
@@ -879,7 +978,7 @@ async function runCmdWithStdin(
 		}
 		const timer = setTimeout(() => {
 			timedOut = true;
-			child.kill("SIGTERM");
+			killProcessTree(child, detached);
 			const secs = Math.max(1, Math.round(timeoutMs / 1000));
 			finish(new Error(`${file} ${args.join(" ")} timed out after ${secs}s`));
 		}, timeoutMs);
