@@ -24,6 +24,14 @@ export interface SelectableModel {
 	readonly tag: string;
 }
 
+export interface PrFilterConfig {
+	readonly autoReview?: boolean;
+	readonly ignoreAuthors?: readonly string[];
+	readonly includeAuthors?: readonly string[];
+	readonly includeLabels?: readonly string[];
+	readonly ignoreLabels?: readonly string[];
+}
+
 export interface ShepherdConfigFile {
 	readonly dbPath?: string;
 	readonly worktreesDir?: string;
@@ -33,6 +41,7 @@ export interface ShepherdConfigFile {
 	readonly includeDrafts?: boolean;
 	readonly maxConcurrentReviews?: number;
 	readonly maxOpenPrs?: number;
+	readonly filters?: PrFilterConfig;
 	readonly notify?: boolean;
 	readonly model?: string;
 	readonly thinkingLevel?: ModelThinkingLevel;
@@ -53,6 +62,7 @@ export interface ShepherdConfig {
 	readonly includeDrafts: boolean;
 	readonly maxConcurrentReviews?: number;
 	readonly maxOpenPrs?: number;
+	readonly filters?: PrFilterConfig;
 	readonly notify?: boolean;
 	readonly model: ModelRef;
 	readonly explicitModel?: boolean;
@@ -342,6 +352,10 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		raw.model && typeof raw.model === "object" && !Array.isArray(raw.model)
 			? (raw.model as Record<string, unknown>)
 			: undefined;
+	const filtersTable =
+		raw.filters && typeof raw.filters === "object" && !Array.isArray(raw.filters)
+			? (raw.filters as Record<string, unknown>)
+			: undefined;
 
 	const pickString = (...vals: unknown[]): string | undefined => {
 		for (const v of vals) {
@@ -398,6 +412,52 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		poller?.max_open_prs,
 		poller?.maxOpenPrs,
 	);
+	const autoReview = pickBool(
+		filtersTable?.auto_review,
+		filtersTable?.autoReview,
+		raw.auto_review,
+		raw.autoReview,
+		review?.auto_review,
+		review?.autoReview,
+	);
+	const ignoreAuthors = pickStringArray(
+		filtersTable?.ignore_authors,
+		filtersTable?.ignoreAuthors,
+		raw.ignore_authors,
+		raw.ignoreAuthors,
+	);
+	const includeAuthors = pickStringArray(
+		filtersTable?.include_authors,
+		filtersTable?.includeAuthors,
+		raw.include_authors,
+		raw.includeAuthors,
+	);
+	const includeLabels = pickStringArray(
+		filtersTable?.include_labels,
+		filtersTable?.includeLabels,
+		raw.include_labels,
+		raw.includeLabels,
+	);
+	const ignoreLabels = pickStringArray(
+		filtersTable?.ignore_labels,
+		filtersTable?.ignoreLabels,
+		raw.ignore_labels,
+		raw.ignoreLabels,
+	);
+	const filters: PrFilterConfig | undefined =
+		autoReview !== undefined ||
+		ignoreAuthors !== undefined ||
+		includeAuthors !== undefined ||
+		includeLabels !== undefined ||
+		ignoreLabels !== undefined
+			? {
+					...(autoReview !== undefined ? { autoReview } : {}),
+					...(ignoreAuthors !== undefined ? { ignoreAuthors } : {}),
+					...(includeAuthors !== undefined ? { includeAuthors } : {}),
+					...(includeLabels !== undefined ? { includeLabels } : {}),
+					...(ignoreLabels !== undefined ? { ignoreLabels } : {}),
+				}
+			: undefined;
 	const notify = pickBool(raw.notify);
 
 	// Support `model = "provider/id"`, `provider` + `model_id`, or `[model]` table (`provider`, `id`).
@@ -440,6 +500,7 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		...(includeDrafts !== undefined ? { includeDrafts } : {}),
 		...(maxConcurrentReviews !== undefined ? { maxConcurrentReviews } : {}),
 		...(maxOpenPrs !== undefined ? { maxOpenPrs } : {}),
+		...(filters !== undefined ? { filters } : {}),
 		...(notify !== undefined ? { notify } : {}),
 		...(model !== undefined ? { model } : {}),
 		...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
@@ -528,6 +589,27 @@ export function writeStarterConfig(
 		repos.length > 0
 			? `repos = [\n${repos.map((r) => `  ${tomlQuote(r)},`).join("\n")}\n]`
 			: `repos = [\n  # "/path/to/local/git/repo",\n]`;
+	const formatStrArray = (vals: readonly string[]) => `[${vals.map((v) => tomlQuote(v)).join(", ")}]`;
+	const filters = current?.filters;
+	const filtersLines = [
+		"# Optional: selective PR watching & auto-review filter rules",
+		filters ? "[filters]" : "# [filters]",
+		filters?.autoReview !== undefined
+			? `auto_review = ${filters.autoReview}`
+			: "# auto_review = true   # set false to track PRs as queued and review on demand (r / review <pr>)",
+		filters?.ignoreAuthors
+			? `ignore_authors = ${formatStrArray(filters.ignoreAuthors)}`
+			: '# ignore_authors = ["dependabot[bot]", "renovate[bot]"]',
+		filters?.includeAuthors
+			? `include_authors = ${formatStrArray(filters.includeAuthors)}`
+			: "# include_authors = []",
+		filters?.includeLabels
+			? `include_labels = ${formatStrArray(filters.includeLabels)}`
+			: "# include_labels = []",
+		filters?.ignoreLabels
+			? `ignore_labels = ${formatStrArray(filters.ignoreLabels)}`
+			: '# ignore_labels = ["wip", "do-not-review"]',
+	];
 
 	const tomlText = [
 		"# PR Shepherd configuration (TOML)",
@@ -556,6 +638,8 @@ export function writeStarterConfig(
 		"",
 		"# Local git repositories to watch automatically on startup",
 		reposBlock,
+		"",
+		...filtersLines,
 		"",
 		"# Optional: define custom OpenAI/Anthropic/Gemini-compatible proxy providers directly here",
 		"# [providers.my-proxy]",
@@ -712,6 +796,11 @@ export function parseCliConfig(
 		env.PR_SHEPHERD_MAX_OPEN_PRS,
 		typeof file.maxOpenPrs === "number" && file.maxOpenPrs > 0 ? Math.floor(file.maxOpenPrs) : 200,
 	);
+	let autoReviewFilter: boolean | undefined = file.filters?.autoReview;
+	const envAutoReview = parseOptionalBool(env.PR_SHEPHERD_AUTO_REVIEW);
+	if (envAutoReview !== undefined) {
+		autoReviewFilter = envAutoReview;
+	}
 	const envNotify = parseOptionalBool(env.PR_SHEPHERD_NOTIFY);
 	let notify = envNotify ?? Boolean(file.notify);
 	let piAgentDir: string | undefined =
@@ -788,6 +877,10 @@ export function parseCliConfig(
 			}
 		} else if (arg === "--include-drafts") {
 			includeDrafts = true;
+		} else if (arg === "--no-auto-review") {
+			autoReviewFilter = false;
+		} else if (arg === "--auto-review") {
+			autoReviewFilter = true;
 		}
 	}
 
@@ -795,6 +888,18 @@ export function parseCliConfig(
 	if (dbPathExplicit && !worktreesExplicit) {
 		worktreesDir = path.join(path.dirname(dbPath), "worktrees");
 	}
+
+	const filters: PrFilterConfig | undefined =
+		autoReviewFilter !== undefined ||
+		file.filters?.ignoreAuthors !== undefined ||
+		file.filters?.includeAuthors !== undefined ||
+		file.filters?.includeLabels !== undefined ||
+		file.filters?.ignoreLabels !== undefined
+			? {
+					...(file.filters ?? {}),
+					...(autoReviewFilter !== undefined ? { autoReview: autoReviewFilter } : {}),
+				}
+			: undefined;
 
 	const enabledModels = [
 		...new Set([...(file.enabledModels ?? []), ...(piConfig?.enabledModels ?? [])]),
@@ -813,6 +918,7 @@ export function parseCliConfig(
 			includeDrafts,
 			maxConcurrentReviews,
 			maxOpenPrs,
+			...(filters ? { filters } : {}),
 			notify,
 			model,
 			explicitModel,

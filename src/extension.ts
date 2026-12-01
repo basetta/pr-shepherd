@@ -16,6 +16,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import type { PrFilterConfig } from "./config.ts";
 import { DEFAULT_MAX_OPEN_PRS, loadRepoGuidelines, type GitHubAdapter, type GitHubPrSummary } from "./git.ts";
 import {
 	approvalSignalKey,
@@ -40,6 +41,7 @@ export interface PrShepherdExtensionOptions {
 	readonly postComments?: () => boolean;
 	readonly maxConcurrentReviews?: number;
 	readonly maxOpenPrs?: number;
+	readonly filters?: PrFilterConfig;
 	readonly defaultModel: () => ModelRef;
 	readonly defaultThinkingLevel?: () => ModelThinkingLevel | undefined;
 	readonly appendSystem?: string;
@@ -976,6 +978,52 @@ export function isDirectGitPushCommand(command: string): boolean {
 	return checkBlockedBashCommand(command) === GIT_PUSH_BLOCK_MSG;
 }
 
+export function shouldAutoReviewPr(
+	pr: { readonly author: string; readonly labels?: readonly string[] },
+	filters?: PrFilterConfig,
+): { readonly autoReview: boolean; readonly reason?: string } {
+	if (!filters) return { autoReview: true };
+	if (filters.autoReview === false) {
+		return { autoReview: false, reason: "auto_review disabled" };
+	}
+
+	const normAuthor = pr.author.trim().toLowerCase();
+	if (filters.ignoreAuthors && filters.ignoreAuthors.length > 0) {
+		const ignored = new Set(filters.ignoreAuthors.map((a) => a.trim().toLowerCase()).filter(Boolean));
+		if (ignored.has(normAuthor)) {
+			return { autoReview: false, reason: `author @${pr.author} ignored` };
+		}
+	}
+
+	if (filters.includeAuthors && filters.includeAuthors.length > 0) {
+		const allowed = new Set(filters.includeAuthors.map((a) => a.trim().toLowerCase()).filter(Boolean));
+		if (allowed.size > 0 && !allowed.has(normAuthor)) {
+			return { autoReview: false, reason: `author @${pr.author} not in include_authors` };
+		}
+	}
+
+	const prLabels = (pr.labels ?? []).map((l) => l.trim().toLowerCase()).filter(Boolean);
+	const prLabelSet = new Set(prLabels);
+
+	if (filters.ignoreLabels && filters.ignoreLabels.length > 0) {
+		for (const raw of filters.ignoreLabels) {
+			const norm = raw.trim().toLowerCase();
+			if (norm && prLabelSet.has(norm)) {
+				return { autoReview: false, reason: `label "${raw.trim()}" ignored` };
+			}
+		}
+	}
+
+	if (filters.includeLabels && filters.includeLabels.length > 0) {
+		const required = filters.includeLabels.map((l) => l.trim().toLowerCase()).filter(Boolean);
+		if (required.length > 0 && !required.some((l) => prLabelSet.has(l))) {
+			return { autoReview: false, reason: "missing required include_labels" };
+		}
+	}
+
+	return { autoReview: true };
+}
+
 function createPollerTask(options: PrShepherdExtensionOptions) {
 	return defineTask<PollerInput, PollerCheckpoint, null>({
 		name: "pr-shepherd.poller",
@@ -1072,62 +1120,150 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 						const prKey = makePrKey(repo.ownerRepo, pr.number);
 						const currentReg = await runtime.snapshot(ShepherdRegistryDoc, context);
 						const existing = currentReg?.prs[prKey];
+						const nextLabels = pr.labels && pr.labels.length > 0 ? [...pr.labels] : undefined;
+						const nextFailedNames = pr.ciFailedNames ? [...pr.ciFailedNames] : undefined;
+
+						const syncMetadataIfChanged = async (target: typeof existing): Promise<void> => {
+							if (!target) return;
+							const ciChanged =
+								target.ciOverall !== pr.ciOverall ||
+								target.ciFailedCount !== pr.ciFailedCount ||
+								JSON.stringify(target.ciFailedNames ?? []) !== JSON.stringify(nextFailedNames ?? []);
+							const mergeChanged =
+								target.mergeable !== pr.mergeable ||
+								target.mergeStateStatus !== pr.mergeStateStatus ||
+								target.reviewDecision !== pr.reviewDecision;
+							const labelsChanged =
+								JSON.stringify(target.labels ?? []) !== JSON.stringify(nextLabels ?? []);
+							const metadataChanged =
+								target.title !== pr.title ||
+								target.baseRef !== pr.baseRefName ||
+								target.headRef !== pr.headRefName ||
+								target.headSha !== pr.headRefOid ||
+								target.isDraft !== pr.isDraft ||
+								target.updatedAt !== pr.updatedAt ||
+								target.url !== pr.url ||
+								ciChanged ||
+								mergeChanged ||
+								labelsChanged;
+							if (!metadataChanged) return;
+							const ciFlippedToFail = target.ciOverall !== "fail" && pr.ciOverall === "fail";
+							const ciFlippedToPass = target.ciOverall === "pending" && pr.ciOverall === "pass";
+							await runtime.commit(async (tx) => {
+								const reg = await tx.doc(ShepherdRegistryDoc);
+								const tracked = reg.prs[prKey];
+								if (tracked) {
+									tracked.title = pr.title;
+									tracked.baseRef = pr.baseRefName;
+									tracked.headRef = pr.headRefName;
+									tracked.headSha = pr.headRefOid;
+									tracked.isDraft = pr.isDraft;
+									tracked.updatedAt = pr.updatedAt;
+									tracked.url = pr.url;
+									if (pr.ciOverall !== undefined) tracked.ciOverall = pr.ciOverall;
+									if (pr.ciFailedCount !== undefined) tracked.ciFailedCount = pr.ciFailedCount;
+									if (nextFailedNames !== undefined) tracked.ciFailedNames = nextFailedNames;
+									if (pr.mergeable !== undefined) tracked.mergeable = pr.mergeable;
+									if (pr.mergeStateStatus !== undefined) tracked.mergeStateStatus = pr.mergeStateStatus;
+									if (pr.reviewDecision !== undefined) tracked.reviewDecision = pr.reviewDecision;
+									if (nextLabels !== undefined) tracked.labels = nextLabels;
+									else delete tracked.labels;
+									const prDoc = await tx.doc(PrStateDoc, tracked.conversationId);
+									prDoc.title = pr.title;
+									prDoc.baseRef = pr.baseRefName;
+									prDoc.headRef = pr.headRefName;
+									prDoc.headSha = pr.headRefOid;
+									prDoc.url = pr.url;
+									if (pr.mergeable !== undefined) prDoc.mergeable = pr.mergeable;
+									if (pr.mergeStateStatus !== undefined) prDoc.mergeStateStatus = pr.mergeStateStatus;
+									if (pr.reviewDecision !== undefined) prDoc.reviewDecision = pr.reviewDecision;
+								}
+								return undefined;
+							}, context);
+							if (ciFlippedToFail) {
+								options.onEvent?.(
+									`CI failed on ${prKey}: ${(nextFailedNames ?? []).join(", ") || "check failed"}`,
+								);
+							} else if (ciFlippedToPass) {
+								options.onEvent?.(`CI passed on ${prKey}`);
+							}
+						};
 
 						if (existing && existing.lastSubmittedSha === pr.headRefOid) {
-							const nextFailedNames = pr.ciFailedNames ? [...pr.ciFailedNames] : undefined;
-							const ciChanged =
-								existing.ciOverall !== pr.ciOverall ||
-								existing.ciFailedCount !== pr.ciFailedCount ||
-								JSON.stringify(existing.ciFailedNames ?? []) !== JSON.stringify(nextFailedNames ?? []);
-							const mergeChanged =
-								existing.mergeable !== pr.mergeable ||
-								existing.mergeStateStatus !== pr.mergeStateStatus ||
-								existing.reviewDecision !== pr.reviewDecision;
-							const metadataChanged =
-								existing.title !== pr.title ||
-								existing.baseRef !== pr.baseRefName ||
-								existing.headRef !== pr.headRefName ||
-								existing.isDraft !== pr.isDraft ||
-								existing.updatedAt !== pr.updatedAt ||
-								existing.url !== pr.url ||
-								ciChanged ||
-								mergeChanged;
-							if (metadataChanged) {
-								const ciFlippedToFail = existing.ciOverall !== "fail" && pr.ciOverall === "fail";
-								const ciFlippedToPass = existing.ciOverall === "pending" && pr.ciOverall === "pass";
+							await syncMetadataIfChanged(existing);
+							continue;
+						}
+
+						const filterDecision = shouldAutoReviewPr(pr, options.filters);
+						if (!filterDecision.autoReview) {
+							if (!existing) {
 								await runtime.commit(async (tx) => {
 									const reg = await tx.doc(ShepherdRegistryDoc);
-									const tracked = reg.prs[prKey];
-									if (tracked) {
-										tracked.title = pr.title;
-										tracked.baseRef = pr.baseRefName;
-										tracked.headRef = pr.headRefName;
-										tracked.isDraft = pr.isDraft;
-										tracked.updatedAt = pr.updatedAt;
-										tracked.url = pr.url;
-										if (pr.ciOverall !== undefined) tracked.ciOverall = pr.ciOverall;
-										if (pr.ciFailedCount !== undefined) tracked.ciFailedCount = pr.ciFailedCount;
-										if (nextFailedNames !== undefined) tracked.ciFailedNames = nextFailedNames;
-										if (pr.mergeable !== undefined) tracked.mergeable = pr.mergeable;
-										if (pr.mergeStateStatus !== undefined) tracked.mergeStateStatus = pr.mergeStateStatus;
-										if (pr.reviewDecision !== undefined) tracked.reviewDecision = pr.reviewDecision;
-										const prDoc = await tx.doc(PrStateDoc, tracked.conversationId);
-										prDoc.title = pr.title;
-										prDoc.baseRef = pr.baseRefName;
-										prDoc.headRef = pr.headRefName;
-										prDoc.url = pr.url;
-										if (pr.mergeable !== undefined) prDoc.mergeable = pr.mergeable;
-										if (pr.mergeStateStatus !== undefined) prDoc.mergeStateStatus = pr.mergeStateStatus;
-										if (pr.reviewDecision !== undefined) prDoc.reviewDecision = pr.reviewDecision;
-									}
+									if (reg.prs[prKey]) return undefined;
+									const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+									const thinkingLevel = options.defaultThinkingLevel?.();
+									await configure(tx, created.id, {
+										model: reg.defaultModel ?? options.defaultModel(),
+										...(thinkingLevel ? { thinkingLevel } : {}),
+										cwd: repo.localPath,
+									});
+									const prDoc = await tx.doc(PrStateDoc, created.id);
+									prDoc.key = prKey;
+									prDoc.ownerRepo = repo.ownerRepo;
+									prDoc.localRepoPath = repo.localPath;
+									prDoc.number = pr.number;
+									prDoc.title = pr.title;
+									prDoc.author = pr.author;
+									prDoc.url = pr.url;
+									prDoc.baseRef = pr.baseRefName;
+									prDoc.headRef = pr.headRefName;
+									prDoc.headSha = pr.headRefOid;
+									prDoc.worktreePath = "";
+									prDoc.status = "queued";
+									if (pr.mergeable !== undefined) prDoc.mergeable = pr.mergeable;
+									if (pr.mergeStateStatus !== undefined) prDoc.mergeStateStatus = pr.mergeStateStatus;
+									if (pr.reviewDecision !== undefined) prDoc.reviewDecision = pr.reviewDecision;
+
+									reg.prs[prKey] = {
+										key: prKey,
+										ownerRepo: repo.ownerRepo,
+										localRepoPath: repo.localPath,
+										number: pr.number,
+										conversationId: created.id,
+										title: pr.title,
+										author: pr.author,
+										url: pr.url,
+										baseRef: pr.baseRefName,
+										headRef: pr.headRefName,
+										headSha: pr.headRefOid,
+										isDraft: pr.isDraft,
+										worktreePath: "",
+										updatedAt: pr.updatedAt,
+										...(pr.ciOverall !== undefined ? { ciOverall: pr.ciOverall } : {}),
+										...(pr.ciFailedCount !== undefined ? { ciFailedCount: pr.ciFailedCount } : {}),
+										...(nextFailedNames !== undefined ? { ciFailedNames: nextFailedNames } : {}),
+										...(pr.mergeable !== undefined ? { mergeable: pr.mergeable } : {}),
+										...(pr.mergeStateStatus !== undefined ? { mergeStateStatus: pr.mergeStateStatus } : {}),
+										...(pr.reviewDecision !== undefined ? { reviewDecision: pr.reviewDecision } : {}),
+										...(nextLabels !== undefined ? { labels: nextLabels } : {}),
+									};
 									return undefined;
 								}, context);
-								if (ciFlippedToFail) {
+								options.onEvent?.(
+									`Tracked ${prKey} as queued (${filterDecision.reason ?? "filtered"}); press r or run review to start`,
+								);
+							} else {
+								const shaMoved = existing.headSha !== pr.headRefOid;
+								await syncMetadataIfChanged(existing);
+								if (shaMoved) {
+									await runtime.commit(async (tx) => {
+										const prDoc = await tx.doc(PrStateDoc, existing.conversationId);
+										prDoc.status = "queued";
+										return undefined;
+									}, context);
 									options.onEvent?.(
-										`CI failed on ${prKey}: ${(nextFailedNames ?? []).join(", ") || "check failed"}`,
+										`Updated queued PR ${prKey} @ ${pr.headRefOid.slice(0, 8)} (${filterDecision.reason ?? "filtered"})`,
 									);
-								} else if (ciFlippedToPass) {
-									options.onEvent?.(`CI passed on ${prKey}`);
 								}
 							}
 							continue;
@@ -1209,6 +1345,7 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 									...(pr.mergeable !== undefined ? { mergeable: pr.mergeable } : {}),
 									...(pr.mergeStateStatus !== undefined ? { mergeStateStatus: pr.mergeStateStatus } : {}),
 									...(pr.reviewDecision !== undefined ? { reviewDecision: pr.reviewDecision } : {}),
+									...(nextLabels !== undefined ? { labels: nextLabels } : {}),
 								};
 								conversationId = created.id;
 							} else {
@@ -1239,6 +1376,8 @@ function createPollerTask(options: PrShepherdExtensionOptions) {
 								if (pr.mergeable !== undefined) tracked.mergeable = pr.mergeable;
 								if (pr.mergeStateStatus !== undefined) tracked.mergeStateStatus = pr.mergeStateStatus;
 								if (pr.reviewDecision !== undefined) tracked.reviewDecision = pr.reviewDecision;
+								if (nextLabels !== undefined) tracked.labels = nextLabels;
+								else delete tracked.labels;
 							}
 							return undefined;
 						}, context);

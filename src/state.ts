@@ -75,6 +75,7 @@ export type TrackedPrRef = {
 	mergeable?: string;
 	mergeStateStatus?: string;
 	reviewDecision?: string;
+	labels?: string[];
 };
 
 export type ShepherdRegistryState = {

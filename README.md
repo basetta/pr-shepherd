@@ -79,6 +79,14 @@ repos = [
   "/path/to/local/git/repo",
 ]
 
+# Optional: selective PR watching & auto-review filters
+[filters]
+auto_review = true   # set false to track PRs as queued and review on demand (r / review <pr>)
+ignore_authors = ["dependabot[bot]", "renovate[bot]"]
+# include_authors = []
+# include_labels = []
+ignore_labels = ["wip", "do-not-review"]
+
 # Optional: define custom OpenAI/Anthropic/Gemini-compatible providers directly in config.toml
 [providers.my-proxy]
 base_url = "https://llm-proxy.example.com/v1"
@@ -110,6 +118,7 @@ You can also toggle GitHub PR commenting live at any time via `C` in the TUI or 
 | `--poll-ms <ms>` | `PR_SHEPHERD_POLL_MS` | `60000` | GitHub PR polling interval in ms |
 | `--max-concurrency <n>` | `PR_SHEPHERD_MAX_CONCURRENCY` | `3` | Max concurrent active PR reviews |
 | `--include-drafts` | `PR_SHEPHERD_INCLUDE_DRAFTS=1` | `false` | Also track and review draft PRs |
+| `--no-auto-review` / `--auto-review` | `PR_SHEPHERD_AUTO_REVIEW` (`0`/`1`) | `true` | Track PRs as queued without auto-submitting reviews until requested |
 | `--notify` | `PR_SHEPHERD_NOTIFY=1` | `false` | Ring terminal bell when new approvals arrive |
 | `--model <provider>/<id>` | `PR_SHEPHERD_PROVIDER` / `PR_SHEPHERD_MODEL` | auto-detected | Override default model |
 | `--thinking <level>` | `PR_SHEPHERD_THINKING_LEVEL` | — | Set reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |

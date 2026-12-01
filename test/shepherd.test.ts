@@ -20,7 +20,7 @@ import {
 	writeStarterConfig,
 	type ShepherdConfig,
 } from "../src/config.ts";
-import { checkBlockedBashCommand, isDirectGitPushCommand } from "../src/extension.ts";
+import { checkBlockedBashCommand, isDirectGitPushCommand, shouldAutoReviewPr } from "../src/extension.ts";
 import {
 	createCliGitHubAdapter,
 	extractFailureLogSnippet,
@@ -3161,6 +3161,275 @@ test("PR Shepherd: pruneOrphanWorktrees removes untracked worktrees while preser
 			assert.ok(!wtList.includes("acme_demo-pr-999"));
 		} finally {
 			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("config.toml parses [filters] and shouldAutoReviewPr evaluates author/label/auto_review rules", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-filters-cfg-"));
+	try {
+		const cfgPath = path.join(tmpDir, "config.toml");
+		await fs.writeFile(
+			cfgPath,
+			[
+				"[filters]",
+				"auto_review = false",
+				'ignore_authors = ["dependabot[bot]", "Renovate[bot]"]',
+				'include_authors = ["alice", "bob"]',
+				'include_labels = ["needs-review"]',
+				'ignore_labels = ["wip", "do-not-review"]',
+			].join("\n"),
+			"utf8",
+		);
+
+		const loaded = loadConfigFile({ configPath: cfgPath, env: {} });
+		assert.deepEqual(loaded.data.filters, {
+			autoReview: false,
+			ignoreAuthors: ["dependabot[bot]", "Renovate[bot]"],
+			includeAuthors: ["alice", "bob"],
+			includeLabels: ["needs-review"],
+			ignoreLabels: ["wip", "do-not-review"],
+		});
+
+		const parsedOverride = parseCliConfig(["--config", cfgPath, "--auto-review"], {});
+		assert.equal(parsedOverride.config.filters?.autoReview, true);
+		assert.deepEqual(parsedOverride.config.filters?.ignoreAuthors, ["dependabot[bot]", "Renovate[bot]"]);
+
+		// Unit checks on shouldAutoReviewPr
+		assert.equal(shouldAutoReviewPr({ author: "alice" }, { autoReview: false }).autoReview, false);
+		assert.equal(
+			shouldAutoReviewPr({ author: "Dependabot[bot]" }, { ignoreAuthors: ["dependabot[bot]"] }).autoReview,
+			false,
+		);
+		assert.equal(
+			shouldAutoReviewPr({ author: "charlie" }, { includeAuthors: ["alice", "bob"] }).autoReview,
+			false,
+		);
+		assert.equal(
+			shouldAutoReviewPr({ author: "Alice" }, { includeAuthors: ["alice", "bob"] }).autoReview,
+			true,
+		);
+		assert.equal(
+			shouldAutoReviewPr({ author: "alice", labels: ["bug", "WIP"] }, { ignoreLabels: ["wip"] }).autoReview,
+			false,
+		);
+		assert.equal(
+			shouldAutoReviewPr({ author: "alice", labels: ["bug"] }, { includeLabels: ["needs-review"] }).autoReview,
+			false,
+		);
+		assert.equal(
+			shouldAutoReviewPr({ author: "alice", labels: ["Needs-Review"] }, { includeLabels: ["needs-review"] })
+				.autoReview,
+			true,
+		);
+
+		// Starter config writes [filters] cleanly and round-trips through loadConfigFile
+		const starterPath = path.join(tmpDir, "starter.toml");
+		writeStarterConfig(starterPath, parsedOverride.config);
+		const roundTripped = loadConfigFile({ configPath: starterPath, env: {} });
+		assert.equal(roundTripped.data.filters?.autoReview, true);
+		assert.deepEqual(roundTripped.data.filters?.ignoreLabels, ["wip", "do-not-review"]);
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("PR Shepherd: filter rules (ignore_authors, ignore_labels, auto_review=false) queue PRs and allow on-demand reviewPr", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-filters-int-"));
+	try {
+		const repoPath = path.join(tmpDir, "repo");
+		await fs.mkdir(repoPath, { recursive: true });
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+		const ensuredPrNumbers: number[] = [];
+
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return [
+					{
+						number: 1,
+						title: "Human PR ready for review",
+						author: "alice",
+						url: "https://github.com/acme/demo/pull/1",
+						baseRefName: "main",
+						headRefName: "feat/one",
+						headRefOid: "sha-pr-1",
+						isDraft: false,
+						updatedAt: "2026-12-01T10:00:00Z",
+						labels: ["backend"],
+					},
+					{
+						number: 2,
+						title: "Bump deps",
+						author: "dependabot[bot]",
+						url: "https://github.com/acme/demo/pull/2",
+						baseRefName: "main",
+						headRefName: "dependabot/npm",
+						headRefOid: "sha-pr-2",
+						isDraft: false,
+						updatedAt: "2026-12-01T10:01:00Z",
+					},
+					{
+						number: 3,
+						title: "Experimental refactor",
+						author: "bob",
+						url: "https://github.com/acme/demo/pull/3",
+						baseRefName: "main",
+						headRefName: "feat/wip",
+						headRefOid: "sha-pr-3",
+						isDraft: false,
+						updatedAt: "2026-12-01T10:02:00Z",
+						labels: ["WIP"],
+					},
+				];
+			},
+			async ensureWorktree({ prNumber }) {
+				ensuredPrNumbers.push(prNumber);
+				const wt = path.join(worktreesDir, `acme_demo-pr-${prNumber}`);
+				await fs.mkdir(wt, { recursive: true });
+				return wt;
+			},
+			async getPrDiff({ baseRef, headSha }) {
+				return { mode: "full", range: `${baseRef}..${headSha}`, changedFiles: "M a.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "All green";
+			},
+			async postReview() {
+				return "Posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"record_findings",
+						{
+							summary: "PR #1 looks good",
+							findings: [],
+						},
+						{ id: "call-rec-pr1" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Done with PR #1"),
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"record_findings",
+						{
+							summary: "PR #3 reviewed on demand",
+							findings: [],
+						},
+						{ id: "call-rec-pr3" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Done with PR #3"),
+		]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					filters: {
+						ignoreAuthors: ["dependabot[bot]"],
+						ignoreLabels: ["wip"],
+					},
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 3);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+			const byNum = new Map(rows.map((r) => [r.ref.number, r]));
+			assert.equal(byNum.get(1)?.state?.status, "reviewed");
+			assert.equal(byNum.get(2)?.state?.status, "queued");
+			assert.equal(byNum.get(2)?.ref.worktreePath, "");
+			assert.equal(byNum.get(3)?.state?.status, "queued");
+			assert.deepEqual(byNum.get(3)?.ref.labels, ["WIP"]);
+			assert.deepEqual(ensuredPrNumbers, [1]);
+
+			// On-demand reviewPr() lazily creates the worktree and reviews the queued PR
+			await shepherd.reviewPr("3", BACKGROUND_CONTEXT);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+			const rowsAfter = await shepherd.listPrs(BACKGROUND_CONTEXT);
+			const pr3 = rowsAfter.find((r) => r.ref.number === 3);
+			assert.equal(pr3?.state?.status, "reviewed");
+			assert.ok(pr3?.ref.worktreePath.endsWith("pr-3"));
+			assert.deepEqual(ensuredPrNumbers, [1, 3]);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+
+		// Verify auto_review = false queues all PRs without creating any worktrees
+		const dbPath2 = path.join(tmpDir, "shepherd-manual.sqlite");
+		const ensuredManual: number[] = [];
+		const manualAdapter: GitHubAdapter = {
+			...adapter,
+			async ensureWorktree({ prNumber }) {
+				ensuredManual.push(prNumber);
+				const wt = path.join(worktreesDir, `manual-pr-${prNumber}`);
+				await fs.mkdir(wt, { recursive: true });
+				return wt;
+			},
+		};
+		const faux2 = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+		const models2 = createModels();
+		models2.setProvider(faux2.provider);
+		const shepherd2 = await PrShepherd.open(
+			{
+				config: {
+					dbPath: dbPath2,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					filters: { autoReview: false },
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models: models2,
+				adapter: manualAdapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			await waitUntil(async () => (await shepherd2.listPrs(BACKGROUND_CONTEXT)).length === 3);
+			await shepherd2.harness.waitForIdle(BACKGROUND_CONTEXT);
+			const rows2 = await shepherd2.listPrs(BACKGROUND_CONTEXT);
+			assert.ok(rows2.every((r) => r.state?.status === "queued"));
+			assert.deepEqual(ensuredManual, []);
+		} finally {
+			await shepherd2.close(BACKGROUND_CONTEXT);
 		}
 	} finally {
 		await fs.rm(tmpDir, { recursive: true, force: true });

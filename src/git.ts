@@ -43,6 +43,7 @@ export interface GitHubPrSummary {
 	readonly mergeable?: string;
 	readonly mergeStateStatus?: string;
 	readonly reviewDecision?: string;
+	readonly labels?: readonly string[];
 }
 
 export interface RebasePrResult {
@@ -255,7 +256,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					"--limit",
 					String(limit),
 					"--json",
-					"number,title,author,url,baseRefName,headRefName,headRefOid,isDraft,updatedAt,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision",
+					"number,title,author,url,baseRefName,headRefName,headRefOid,isDraft,updatedAt,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,labels",
 				],
 				localRepoPath,
 				{ signal: options?.signal },
@@ -274,9 +275,15 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 				mergeable?: string;
 				mergeStateStatus?: string;
 				reviewDecision?: string;
+				labels?: Array<{ name?: string } | string>;
 			}>;
 			return raw.map((pr) => {
 				const rollup = summarizeStatusCheckRollup(pr.statusCheckRollup);
+				const labels = Array.isArray(pr.labels)
+					? pr.labels
+							.map((l) => (typeof l === "string" ? l.trim() : typeof l?.name === "string" ? l.name.trim() : ""))
+							.filter(Boolean)
+					: undefined;
 				return {
 					number: pr.number,
 					title: pr.title,
@@ -293,6 +300,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					...(pr.mergeable ? { mergeable: pr.mergeable } : {}),
 					...(pr.mergeStateStatus ? { mergeStateStatus: pr.mergeStateStatus } : {}),
 					...(pr.reviewDecision ? { reviewDecision: pr.reviewDecision } : {}),
+					...(labels && labels.length > 0 ? { labels } : {}),
 				};
 			});
 		},

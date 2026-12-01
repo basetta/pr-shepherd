@@ -419,6 +419,7 @@ export class PrShepherd {
 			postComments: () => postCommentsRef.current,
 			maxConcurrentReviews: options.config.maxConcurrentReviews,
 			maxOpenPrs: options.config.maxOpenPrs,
+			filters: options.config.filters,
 			defaultModel: () => defaultModelRef.current,
 			defaultThinkingLevel: () => options.config.thinkingLevel,
 			appendSystem: options.config.appendSystem,
@@ -906,6 +907,10 @@ export class PrShepherd {
 		return sigResult === "delivered";
 	}
 
+	async reviewPr(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<TrackedPrRef> {
+		return await this.reviewPrNow(identifier, context);
+	}
+
 	async reviewPrNow(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<TrackedPrRef> {
 		const ref = await this.resolvePr(identifier, context);
 		const conv = await this.harness.conversation(ref.conversationId, context);
@@ -917,6 +922,33 @@ export class PrShepherd {
 			"Human requested a fresh review run for this PR.",
 			context,
 		);
+
+		// Lazily set up the PR worktree if this PR was tracked as queued/filtered without auto-reviewing.
+		let effectiveWorktreePath = ref.worktreePath;
+		if (!effectiveWorktreePath) {
+			effectiveWorktreePath = await this.adapter.ensureWorktree({
+				localRepoPath: ref.localRepoPath,
+				ownerRepo: ref.ownerRepo,
+				prNumber: ref.number,
+				headSha: ref.headSha,
+				baseRef: ref.baseRef,
+				worktreesDir: this.config.worktreesDir,
+			});
+			await conv.configure({ cwd: effectiveWorktreePath }, context);
+		}
+
+		await this.#root.commit(async (tx) => {
+			const reg = await tx.doc(ShepherdRegistryDoc);
+			const tracked = reg.prs[ref.key];
+			if (tracked) {
+				if (effectiveWorktreePath) tracked.worktreePath = effectiveWorktreePath;
+				tracked.lastSubmittedSha = ref.headSha;
+			}
+			const prDoc = await tx.doc(PrStateDoc, ref.conversationId);
+			if (effectiveWorktreePath) prDoc.worktreePath = effectiveWorktreePath;
+			prDoc.status = "reviewing";
+			return undefined;
+		}, context);
 
 		const state = await this.harness.snapshot(PrStateDoc, ref.conversationId, context);
 		const prompt = buildReviewPrompt({
@@ -939,7 +971,7 @@ export class PrShepherd {
 			},
 			context,
 		);
-		return ref;
+		return { ...ref, worktreePath: effectiveWorktreePath, lastSubmittedSha: ref.headSha };
 	}
 
 	async steerPr(identifier: string, message: string, context: Context = BACKGROUND_CONTEXT): Promise<{

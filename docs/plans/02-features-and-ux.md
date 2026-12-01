@@ -31,10 +31,10 @@ Every non-draft open PR in a watched repo automatically triggers a full LLM revi
 - `test/shepherd.test.ts`
 
 ### Acceptance Criteria
-- [ ] `config.toml` parses `[filters]` (`auto_review`, `ignore_authors`, `include_authors`, `include_labels`, `ignore_labels`).
-- [ ] Poller respects filter rules and skips auto-review for ignored authors/labels or when `auto_review = false`.
-- [ ] Integration test verifies `ignore_authors`, `ignore_labels`, and `auto_review = false` behavior + on-demand `reviewPr()`.
-- [ ] `npm run typecheck && npm test` passes.
+- [x] `config.toml` parses `[filters]` (`auto_review`, `ignore_authors`, `include_authors`, `include_labels`, `ignore_labels`).
+- [x] Poller respects filter rules and skips auto-review for ignored authors/labels or when `auto_review = false`.
+- [x] Integration test verifies `ignore_authors`, `ignore_labels`, and `auto_review = false` behavior + on-demand `reviewPr()`.
+- [x] `npm run typecheck && npm test` passes.
 
 ---
 
