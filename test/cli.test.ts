@@ -348,6 +348,71 @@ test("startup preflight checks parse remotes, verify gh/ssh auth, and report act
 	assert.match(formatted, /✗ SSH git auth \(git@github\.com\)/);
 	assert.match(formatted, /ssh-add/);
 	assert.match(formatted, /! AI model config:/);
-	assert.match(formatted, /✗ AI model endpoint \(hai-proxy\): cannot connect to http:\/\/localhost:6655 \(ECONNREFUSED\)/);
+	assert.match(formatted, /✗ AI model \(hai-proxy\): cannot connect to http:\/\/localhost:6655 \(ECONNREFUSED\)/);
 	assert.match(formatted, /Local proxy at http:\/\/localhost:6655 is not running/);
+
+	// 3) Full live model verification via Models registry (success, 401 auth error, TCP short-circuit)
+	let completeCalls = 0;
+	const fakeModelDef = {
+		id: "anthropic--claude-4.6-sonnet",
+		provider: "hai-proxy",
+		baseUrl: "http://localhost:6655/anthropic",
+	};
+	const makeFakeModels = (reply: { stopReason: string; errorMessage?: string }, hasAuth = true) =>
+		({
+			getModel: (p: string, id: string) => (p === "hai-proxy" && id === fakeModelDef.id ? fakeModelDef : undefined),
+			getAuth: async () => (hasAuth ? { auth: { apiKey: "dummy" }, source: "models.json" } : undefined),
+			completeSimple: async () => {
+				completeCalls += 1;
+				return reply;
+			},
+		}) as unknown as Parameters<typeof runStartupPreflight>[0]["models"];
+
+	// 3a) Live completion succeeds
+	const verifiedReport = await runStartupPreflight({
+		repos,
+		modelConfigured: true,
+		modelLabel: "hai-proxy/anthropic--claude-4.6-sonnet",
+		models: makeFakeModels({ stopReason: "stop" }),
+		modelRef: { provider: "hai-proxy", modelId: "anthropic--claude-4.6-sonnet" },
+		runner: healthyRunner,
+		pathExists: async () => true,
+		probeEndpoint: async () => ({ ok: true }),
+	});
+	assert.equal(verifiedReport.ok, true);
+	assert.equal(completeCalls, 1);
+	assert.match(
+		formatPreflightReport(verifiedReport, false),
+		/✓ AI model \(hai-proxy\): verified \(anthropic--claude-4\.6-sonnet, \d+ms, http:\/\/localhost:6655\)/,
+	);
+
+	// 3b) Live completion returns 401 auth error
+	const authErrReport = await runStartupPreflight({
+		repos,
+		modelConfigured: true,
+		modelLabel: "hai-proxy/anthropic--claude-4.6-sonnet",
+		models: makeFakeModels({ stopReason: "error", errorMessage: "401 Unauthorized: expired token" }),
+		modelRef: { provider: "hai-proxy", modelId: "anthropic--claude-4.6-sonnet" },
+		runner: healthyRunner,
+		pathExists: async () => true,
+		probeEndpoint: async () => ({ ok: true }),
+	});
+	assert.equal(authErrReport.ok, false);
+	assert.match(formatPreflightReport(authErrReport, false), /✗ AI model \(hai-proxy\): verification failed: 401 Unauthorized/);
+	assert.match(formatPreflightReport(authErrReport, false), /Authentication rejected by hai-proxy/);
+
+	// 3c) TCP ECONNREFUSED short-circuits before calling completeSimple
+	const callsBefore = completeCalls;
+	const refusedReport = await runStartupPreflight({
+		repos,
+		modelConfigured: true,
+		modelLabel: "hai-proxy/anthropic--claude-4.6-sonnet",
+		models: makeFakeModels({ stopReason: "stop" }),
+		modelRef: { provider: "hai-proxy", modelId: "anthropic--claude-4.6-sonnet" },
+		runner: healthyRunner,
+		pathExists: async () => true,
+		probeEndpoint: async () => ({ ok: false, code: "ECONNREFUSED", error: "ECONNREFUSED" }),
+	});
+	assert.equal(refusedReport.ok, false);
+	assert.equal(completeCalls, callsBefore);
 });

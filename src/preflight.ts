@@ -1,5 +1,7 @@
 import fs from "node:fs/promises";
 import net from "node:net";
+import type { Models } from "@earendil-works/pi-ai";
+import type { ModelRef } from "@earendil-works/pi-durable";
 import { runCmd } from "./git.ts";
 import type { WatchedRepo } from "./state.ts";
 
@@ -123,6 +125,9 @@ export async function runStartupPreflight(options: {
 	readonly modelConfigured?: boolean;
 	readonly modelLabel?: string;
 	readonly modelBaseUrl?: string;
+	readonly models?: Models;
+	readonly modelRef?: ModelRef;
+	readonly modelVerifyTimeoutMs?: number;
 	readonly runner?: PreflightCmdRunner;
 	readonly pathExists?: (p: string) => Promise<boolean>;
 	readonly probeEndpoint?: PreflightEndpointProbe;
@@ -316,49 +321,154 @@ export async function runStartupPreflight(options: {
 
 	const probeEndpoint = options.probeEndpoint ?? probeTcpEndpoint;
 
-	const modelEndpointPromise: Promise<PreflightCheck | undefined> = (async () => {
-		const rawUrl = options.modelBaseUrl?.trim();
-		if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return undefined;
-		let origin = rawUrl;
+	const modelVerifyPromise: Promise<PreflightCheck | undefined> = (async () => {
+		const modelRef = options.modelRef;
+		const modelDef = options.models && modelRef ? options.models.getModel(modelRef.provider, modelRef.modelId) : undefined;
+		const providerName = modelRef?.provider ?? options.modelLabel?.split("/")[0] ?? "model";
+		const rawUrl = (options.modelBaseUrl ?? modelDef?.baseUrl)?.trim();
+
+		let origin = "";
 		let isLocal = false;
-		try {
-			const parsed = new URL(rawUrl);
-			origin = parsed.origin;
-			isLocal = isLocalHostname(parsed.hostname);
-		} catch {
-			// handled by probeEndpoint
+		if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
+			origin = rawUrl;
+			try {
+				const parsed = new URL(rawUrl);
+				origin = parsed.origin;
+				isLocal = isLocalHostname(parsed.hostname);
+			} catch {
+				// handled by probeEndpoint
+			}
 		}
-		const providerName = options.modelLabel?.split("/")[0] || "model";
-		const res = await probeEndpoint(rawUrl, 4_000);
-		if (res.ok) {
+
+		// 3a. Verify model exists in catalog when Models registry is provided
+		if (options.models && modelRef && !modelDef) {
 			return {
-				id: "model-endpoint",
+				id: "model-verify",
+				label: `AI model (${providerName})`,
+				status: "fail",
+				detail: `Model '${modelRef.provider}/${modelRef.modelId}' is not registered.`,
+				hint: "Check ~/.pi/agent/models.json or switch models with --model / Ctrl+M.",
+			};
+		}
+
+		// 3b. Verify provider credentials resolve cleanly
+		if (options.models && modelDef) {
+			try {
+				const auth = await options.models.getAuth(modelDef);
+				if (!auth) {
+					return {
+						id: "model-verify",
+						label: `AI model (${providerName})`,
+						status: "fail",
+						detail: `No credentials resolved for provider '${providerName}'.`,
+						hint: "Set an API key env var, run provider login, or configure ~/.pi/agent/models.json.",
+					};
+				}
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				return {
+					id: "model-verify",
+					label: `AI model (${providerName})`,
+					status: "fail",
+					detail: `Credential resolution failed: ${msg}`,
+					hint: `Re-authenticate '${providerName}' or check your API key / ~/.pi/agent/auth.json.`,
+				};
+			}
+		}
+
+		// 3c. Fast TCP reachability probe before making any HTTP/LLM call (catches ECONNREFUSED in <5ms)
+		if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
+			const res = await probeEndpoint(rawUrl, 4_000);
+			if (!res.ok) {
+				const isRefused = res.code === "ECONNREFUSED" || /ECONNREFUSED/i.test(res.error);
+				return {
+					id: "model-verify",
+					label: `AI model (${providerName})`,
+					status: "fail",
+					detail: `cannot connect to ${origin} (${res.code ?? res.error})`,
+					hint:
+						isLocal && isRefused
+							? `Local proxy at ${origin} is not running. Start your ${providerName} service first, or switch models with --model / Ctrl+M.`
+							: `Check network/VPN access to ${origin}, or switch models with --model / Ctrl+M.`,
+				};
+			}
+		}
+
+		// 3d. End-to-end live verification request (auth + upstream + model ID)
+		if (options.models && modelDef) {
+			const timeoutMs = options.modelVerifyTimeoutMs ?? 12_000;
+			const startedAt = Date.now();
+			try {
+				const reply = await options.models.completeSimple(
+					modelDef,
+					{
+						messages: [{ role: "user", content: "Reply with OK.", timestamp: startedAt }],
+					},
+					{
+						maxTokens: 32,
+						cacheRetention: "none",
+						disableContinuation: true,
+						signal: AbortSignal.timeout(timeoutMs),
+					},
+				);
+				const elapsedMs = Date.now() - startedAt;
+				if (reply.stopReason === "error" || reply.stopReason === "aborted") {
+					const rawErr = (reply.errorMessage ?? reply.stopReason).trim();
+					const firstLine = rawErr.split(/\r?\n/).find((l) => l.trim().length > 0) ?? rawErr;
+					let hint = `Check your ${providerName} proxy/service health, or switch models with --model / Ctrl+M.`;
+					if (/401|403|unauthoriz|forbidden|invalid.*key|expired|token/i.test(rawErr)) {
+						hint = `Authentication rejected by ${providerName}. Check your API key / proxy credentials or re-login.`;
+					} else if (/404|not found|unknown model|does not exist/i.test(rawErr)) {
+						hint = `Model '${modelDef.id}' was rejected by ${providerName}. Switch models with --model / Ctrl+M.`;
+					} else if (/ECONNREFUSED/i.test(rawErr) && isLocal) {
+						hint = `Local proxy at ${origin} refused the connection. Start your ${providerName} service first, or switch models with --model / Ctrl+M.`;
+					}
+					return {
+						id: "model-verify",
+						label: `AI model (${providerName})`,
+						status: "fail",
+						detail: `verification failed: ${firstLine}`,
+						hint,
+					};
+				}
+				return {
+					id: "model-verify",
+					label: `AI model (${providerName})`,
+					status: "ok",
+					detail: `verified (${modelDef.id}, ${elapsedMs}ms${origin ? `, ${origin}` : ""})`,
+				};
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				return {
+					id: "model-verify",
+					label: `AI model (${providerName})`,
+					status: "fail",
+					detail: `verification error: ${msg}`,
+					hint: `Check your ${providerName} proxy/service health, or switch models with --model / Ctrl+M.`,
+				};
+			}
+		}
+
+		// Fallback when only modelBaseUrl was provided (no Models registry)
+		if (origin) {
+			return {
+				id: "model-verify",
 				label: `AI model endpoint (${providerName})`,
 				status: "ok",
 				detail: `reachable (${origin})`,
 			};
 		}
-		const isRefused = res.code === "ECONNREFUSED" || /ECONNREFUSED/i.test(res.error);
-		return {
-			id: "model-endpoint",
-			label: `AI model endpoint (${providerName})`,
-			status: "fail",
-			detail: `cannot connect to ${origin} (${res.code ?? res.error})`,
-			hint:
-				isLocal && isRefused
-					? `Local proxy at ${origin} is not running. Start your ${providerName} service first, or switch models with --model / Ctrl+M.`
-					: `Check network/VPN access to ${origin}, or switch models with --model / Ctrl+M.`,
-		};
+		return undefined;
 	})();
 
-	const [ghChecks, sshChecks, modelEndpointCheck] = await Promise.all([
+	const [ghChecks, sshChecks, modelVerifyCheck] = await Promise.all([
 		ghChecksPromise,
 		sshChecksPromise,
-		modelEndpointPromise,
+		modelVerifyPromise,
 	]);
 	checks.push(...ghChecks, ...sshChecks);
 
-	// 3. Model / provider configuration & endpoint reachability check
+	// 3. Model / provider configuration & verification check
 	if (options.modelConfigured !== undefined) {
 		checks.push(
 			options.modelConfigured
@@ -377,8 +487,8 @@ export async function runStartupPreflight(options: {
 					},
 		);
 	}
-	if (modelEndpointCheck) {
-		checks.push(modelEndpointCheck);
+	if (modelVerifyCheck) {
+		checks.push(modelVerifyCheck);
 	}
 
 	const ok = checks.every((c) => c.status !== "fail");
