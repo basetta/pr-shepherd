@@ -5,9 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, } from "@earendil-works/pi-ai/providers/faux";
 import type { LiveState, UsageState } from "@earendil-works/pi-durable";
-import type { ShepherdConfig } from "../src/config.ts";
 import { checkBlockedBashCommand, isDirectGitPushCommand } from "../src/extension.ts";
 import {
 	extractFailureLogSnippet,
@@ -15,8 +14,6 @@ import {
 	runCmd,
 	summarizeStatusCheckRollup,
 	type GitHubAdapter,
-	type GitHubPrSummary,
-	type PrDiffResult,
 } from "../src/git.ts";
 import { resetNotificationDedupeCache, sendDesktopNotification } from "../src/notify.ts";
 import { extractLiveDetail, PrShepherd, resolvePrUrl, summarizeUsageState } from "../src/shepherd.ts";
@@ -283,7 +280,7 @@ test("PR Shepherd CI helpers & failure investigation: rollup parsing, log extrac
 			// Persisted in PrStateDoc so getPrDetails immediately includes it
 			const details = await shepherd.getPrDetails("305", BACKGROUND_CONTEXT);
 			assert.equal(details.ciStatus?.failed, 1);
-			assert.ok(details.ciStatus?.checks[0]!.failureLog?.includes("debug bypass still active"));
+			assert.ok(details.ciStatus?.checks[0]?.failureLog?.includes("debug bypass still active"));
 
 			// investigateCiFailure sends the failure log to the agent
 			await shepherd.investigateCiFailure("305", BACKGROUND_CONTEXT);

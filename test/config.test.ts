@@ -14,13 +14,11 @@ import {
 	loadShepherdRuntimeConfig,
 	parseCliConfig,
 	writeStarterConfig,
-	type ShepherdConfig,
 } from "../src/config.ts";
 import { shouldAutoReviewPr } from "../src/extension.ts";
-import type { GitHubAdapter, GitHubPrSummary, PrDiffResult } from "../src/git.ts";
+import type { GitHubAdapter, } from "../src/git.ts";
 import { PrShepherd } from "../src/shepherd.ts";
-import { ShepherdRegistryDoc } from "../src/state.ts";
-import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
+import { execFileAsync, waitUntil } from "./helpers.ts";
 
 test("Pi models.json loader: registers hai-proxy and hai-proxy-openai with mixed APIs and default model", async () => {
 	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-pi-config-"));

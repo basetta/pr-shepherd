@@ -9,7 +9,7 @@ This roadmap tracks four sequential phases of reliability, UX, architectural mod
 | **1** | [`01-reliability-and-safety.md`](./01-reliability-and-safety.md) | Pagination/safe polling, subprocess timeouts + abort signals, bash/gh write-gate hardening, orphan worktree GC | Completed |
 | **2** | [`02-features-and-ux.md`](./02-features-and-ux.md) | Selective PR watching & filters, TUI/REPL thinking level & config source visibility, new GitHub comment/review detection, native desktop notifications | Completed |
 | **3** | [`03-architecture-and-modularity.md`](./03-architecture-and-modularity.md) | Modularize `src/tui/` (+ unit/render tests), modularize `src/extension/`, split `test/` by domain | Completed |
-| **4** | [`04-packaging-and-dx.md`](./04-packaging-and-dx.md) | Global `pr-shepherd` CLI binary (`package.json` `bin`, shebang, `engines`), `.gitignore` polish, linting/formatting, GitHub Actions CI | In Progress |
+| **4** | [`04-packaging-and-dx.md`](./04-packaging-and-dx.md) | Global `pr-shepherd` CLI binary (`package.json` `bin`, shebang, `engines`), `.gitignore` polish, linting/formatting, GitHub Actions CI | Completed |
 
 ## Execution & Commit Discipline
 

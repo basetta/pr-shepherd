@@ -6,8 +6,7 @@ import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import type { ShepherdConfig } from "../src/config.ts";
-import { createCliGitHubAdapter, type GitHubAdapter, type GitHubPrSummary, type PrDiffResult } from "../src/git.ts";
+import { createCliGitHubAdapter, type GitHubAdapter, type PrDiffResult } from "../src/git.ts";
 import { PrShepherd } from "../src/shepherd.ts";
 import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
 

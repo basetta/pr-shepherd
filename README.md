@@ -259,7 +259,9 @@ tools/
 ## Development
 
 ```bash
-npm run check         # Run typecheck + tests
+npm run check         # Run lint + typecheck + tests
+npm run lint          # Run Biome linter
+npm run format        # Format code with Biome
 npm run typecheck
 npm test
 npm run screenshots   # Regenerate docs/screenshots/*.png via headless Chrome/Chromium

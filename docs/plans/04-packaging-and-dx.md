@@ -52,5 +52,5 @@ There is no automated linter or CI workflow verifying PRs and pushes to `main`.
 - `.github/workflows/ci.yml`
 
 ### Acceptance Criteria
-- [ ] `npm run lint`, `npm run typecheck`, and `npm test` all pass cleanly with zero errors.
-- [ ] `.github/workflows/ci.yml` is valid and runs lint + typecheck + test on Node 24.
+- [x] `npm run lint`, `npm run typecheck`, and `npm test` all pass cleanly with zero errors.
+- [x] `.github/workflows/ci.yml` is valid and runs lint + typecheck + test on Node 24.

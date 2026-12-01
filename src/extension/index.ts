@@ -9,11 +9,11 @@ import {
 } from "@earendil-works/pi-durable";
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import { approvalSignalKey, PostReviewApproval, PrStateDoc, PushChangesApproval } from "../state.ts";
-import { checkBlockedBashCommand, isDirectGitPushCommand } from "./guards.ts";
+import { checkBlockedBashCommand, } from "./guards.ts";
 import { createPollerTask } from "./poller.ts";
-import { buildPrContextSection, buildReviewPrompt, buildReviewRubric } from "./prompts.ts";
+import { buildPrContextSection, buildReviewRubric } from "./prompts.ts";
 import { createPrShepherdTools } from "./tools.ts";
-import type { PollerCheckpoint, PollerInput, PrShepherdExtensionOptions } from "./types.ts";
+import type { PrShepherdExtensionOptions } from "./types.ts";
 
 export { shouldAutoReviewPr } from "./filters.ts";
 export { checkBlockedBashCommand, isDirectGitPushCommand } from "./guards.ts";

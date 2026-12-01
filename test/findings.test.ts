@@ -6,11 +6,10 @@ import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import type { ShepherdConfig } from "../src/config.ts";
 import { isDirectGitPushCommand } from "../src/extension.ts";
-import type { GitHubAdapter, GitHubPrSummary, PrDiffResult } from "../src/git.ts";
+import type { GitHubAdapter, } from "../src/git.ts";
 import { compactUserPrompt, extractFindingAgentReplies, PrShepherd } from "../src/shepherd.ts";
-import { ShepherdRegistryDoc, type ReviewEvent } from "../src/state.ts";
+import { ShepherdRegistryDoc, } from "../src/state.ts";
 import { createTempGitRepo, waitUntil } from "./helpers.ts";
 
 test("PR Shepherd: answering a finding wakes parked approval, preserves userResponse, and redrafts review", async () => {
