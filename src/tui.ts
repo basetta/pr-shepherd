@@ -5,7 +5,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { stdin as input, stdout as output } from "node:process";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { AssistantMessage, Models } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type {
 	ConversationId,
 	ConversationView,
@@ -42,6 +42,23 @@ import {
 	type ReviewEvent,
 	type ShepherdRegistryState,
 } from "./state.ts";
+
+const THINKING_LEVEL_CYCLE: readonly (ModelThinkingLevel | undefined)[] = [
+	"off",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+	undefined,
+];
+
+function nextThinkingLevel(current: ModelThinkingLevel | undefined): ModelThinkingLevel | undefined {
+	const idx = THINKING_LEVEL_CYCLE.indexOf(current);
+	if (idx < 0) return THINKING_LEVEL_CYCLE[0];
+	return THINKING_LEVEL_CYCLE[(idx + 1) % THINKING_LEVEL_CYCLE.length];
+}
 
 const ESC = "\x1b";
 const RESET = `${ESC}[0m`;
@@ -541,12 +558,16 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				? ` ${YELLOW}${BOLD}[${pendingApprovals.length} approval${pendingApprovals.length === 1 ? "" : "s"}]${RESET}${BG_BLUE}${WHITE}${BOLD}`
 				: "";
 		const costBadge = ` ${GREEN}cost:${formatCost(agentsOverview.sessionUsage.totalCost)}${RESET}${BG_BLUE}${WHITE}${BOLD}`;
+		const curThinking = options.shepherd.getThinkingLevel();
+		const thinkingBadge = curThinking
+			? ` ${CYAN}[thinking:${curThinking}]${RESET}${BG_BLUE}${WHITE}${BOLD}`
+			: "";
 		const commentsBadge = !options.shepherd.getPostComments()
 			? ` ${YELLOW}[no-comment]${RESET}${BG_BLUE}${WHITE}${BOLD}`
 			: "";
 		const bellBadge = notifyEnabled ? ` ${YELLOW}[bell]${RESET}${BG_BLUE}${WHITE}${BOLD}` : "";
 		const headerLeft = ` PR Shepherd  ${model.provider}/${model.modelId}  repos:${repoCount}  prs:${rows.length}`;
-		const headerBadges = `${workingBadge}${pollingBadge}${approvalBadge}${costBadge}${commentsBadge}${bellBadge}`;
+		const headerBadges = `${workingBadge}${pollingBadge}${approvalBadge}${costBadge}${thinkingBadge}${commentsBadge}${bellBadge}`;
 		const searchChip = searchQuery ? `/${searchQuery} ` : "";
 		const headerRight =
 			mode === "agents"
@@ -1152,6 +1173,19 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						render();
 						return;
 					}
+					return;
+				}
+				if (str === "T") {
+					const nextLevel = nextThinkingLevel(options.shepherd.getThinkingLevel());
+					runAsyncAction(
+						nextLevel ? `Setting thinking level to ${nextLevel}...` : "Resetting thinking level to default...",
+						async () => {
+							await options.shepherd.setThinkingLevel(nextLevel, BACKGROUND_CONTEXT);
+							return nextLevel
+								? `${GREEN}Thinking level set to ${BOLD}${nextLevel}${RESET}${GREEN} (persisted in SQLite).${RESET}`
+								: `${YELLOW}Thinking level reset to provider default.${RESET}`;
+						},
+					);
 					return;
 				}
 				if (str === "C") {
@@ -2825,7 +2859,7 @@ function renderHelpPane(cols: number, height: number): string[] {
 		`  ${BOLD}U / G / c${RESET}           Rebase PR onto main/master (confirm) / Merge PR / Close PR`,
 		`  ${BOLD}K / X${RESET}               Abort running agent on PR / Discard uncommitted worktree edits`,
 		`  ${BOLD}s / f / r / o${RESET}       Steer agent / Fork question / Trigger review / Open PR in browser`,
-		`  ${BOLD}g / L / N / C${RESET}       Agents & Cost / Event log / Toggle bell / Toggle GitHub PR commenting`,
+		`  ${BOLD}g / L / N / C / T${RESET}   Agents & Cost / Event log / Toggle bell / Toggle comments / Cycle thinking level`,
 		`  ${BOLD}v / /${RESET}               Cycle PR filter (all→attention→active→ci-fail→ready→bots) / Search PRs`,
 		`  ${BOLD}+ / - / p${RESET}           Add watched repo / Remove watched repo / Poll now`,
 		`  ${BOLD}m / M${RESET}               Choose model (m: default & all PRs, M: selected PR only)`,

@@ -1,7 +1,7 @@
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { AssistantMessage, Models } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ConversationView, LiveState, ModelRef } from "@earendil-works/pi-durable";
 import {
 	collectAvailableModels,
@@ -9,7 +9,7 @@ import {
 	loadShepherdRuntimeConfig,
 	writeStarterConfig,
 } from "./config.ts";
-import type { LoadedPiConfig } from "./pi-models.ts";
+import { VALID_THINKING_LEVELS, type LoadedPiConfig } from "./pi-models.ts";
 import { extractAssistantText, PrShepherd } from "./shepherd.ts";
 import type { MergeMethod } from "./state.ts";
 import { runInteractiveTui, type EventLogEntry } from "./tui.ts";
@@ -220,21 +220,25 @@ async function runRepl(options: {
 						const sub = rest[0]?.toLowerCase();
 						if (!sub || sub === "show") {
 							const curModel = options.currentModel();
+							const curThinking = shepherd.getThinkingLevel();
+							const sources = shepherd.getConfigSources();
 							console.log(`${BOLD}Active Configuration:${RESET}`);
 							console.log(`  configPath:           ${shepherd.config.configPath ?? "(none — using CLI/env/defaults)"}`);
 							console.log(`  dbPath:               ${shepherd.config.dbPath}`);
 							console.log(`  worktreesDir:         ${shepherd.config.worktreesDir}`);
 							console.log(
-								`  postComments:         ${shepherd.getPostComments() ? `${GREEN}true${RESET} (approval-gated GitHub reviews)` : `${YELLOW}false${RESET} (local-only reviews)`}`,
+								`  postComments:         ${shepherd.getPostComments() ? `${GREEN}true${RESET} (approval-gated GitHub reviews)` : `${YELLOW}false${RESET} (local-only reviews)`}  ${DIM}[source: ${sources.postComments}]${RESET}`,
 							);
 							console.log(`  pollIntervalMs:       ${shepherd.config.pollIntervalMs}`);
 							console.log(`  maxConcurrentReviews: ${shepherd.config.maxConcurrentReviews ?? 3}`);
 							console.log(`  includeDrafts:        ${shepherd.config.includeDrafts}`);
 							console.log(`  notify:               ${Boolean(shepherd.config.notify)}`);
-							console.log(`  model:                ${curModel.provider}/${curModel.modelId}`);
-							if (shepherd.config.thinkingLevel) {
-								console.log(`  thinkingLevel:        ${shepherd.config.thinkingLevel}`);
-							}
+							console.log(
+								`  model:                ${curModel.provider}/${curModel.modelId}  ${DIM}[source: ${sources.model}]${RESET}`,
+							);
+							console.log(
+								`  thinkingLevel:        ${curThinking ?? "(default)"}  ${DIM}[source: ${sources.thinkingLevel}]${RESET}`,
+							);
 							if (shepherd.config.enabledModels && shepherd.config.enabledModels.length > 0) {
 								console.log(`  enabledModels:        ${shepherd.config.enabledModels.join(", ")}`);
 							}
@@ -263,12 +267,14 @@ async function runRepl(options: {
 							const target = flags.find((t) => !t.startsWith("-")) ?? defaultUserConfigPath(process.env);
 							const watched = await shepherd.listRepos(BACKGROUND_CONTEXT);
 							const curModel = options.currentModel();
+							const curThinking = shepherd.getThinkingLevel();
 							const written = writeStarterConfig(
 								target,
 								{
 									...shepherd.config,
 									postComments: shepherd.getPostComments(),
 									model: curModel,
+									...(curThinking ? { thinkingLevel: curThinking } : {}),
 									initialRepos: watched.map((r) => r.localPath),
 								},
 								{ force },
@@ -277,6 +283,31 @@ async function runRepl(options: {
 							break;
 						}
 						console.log("Usage: config [show] | config comments on|off | config init [path] [--force]");
+						break;
+					}
+					case "thinking": {
+						const val = rest[0]?.trim().toLowerCase();
+						if (!val) {
+							const cur = shepherd.getThinkingLevel();
+							const src = shepherd.getConfigSources().thinkingLevel;
+							console.log(
+								`Current thinking level: ${BOLD}${cur ?? "(default)"}${RESET} ${DIM}[source: ${src}]${RESET}`,
+							);
+							break;
+						}
+						if (val === "default" || val === "reset" || val === "none" || val === "clear") {
+							await shepherd.setThinkingLevel(undefined, BACKGROUND_CONTEXT);
+							console.log(`${YELLOW}Thinking level reset to provider default.${RESET}`);
+							break;
+						}
+						if (!VALID_THINKING_LEVELS.has(val)) {
+							console.log(
+								`Invalid thinking level "${val}". Allowed: ${[...VALID_THINKING_LEVELS].join(", ")}, or default.`,
+							);
+							break;
+						}
+						await shepherd.setThinkingLevel(val as ModelThinkingLevel, BACKGROUND_CONTEXT);
+						console.log(`${GREEN}Thinking level set to ${BOLD}${val}${RESET}${GREEN} (persisted in SQLite).${RESET}`);
 						break;
 					}
 					case "ui":
@@ -1019,7 +1050,8 @@ ${BOLD}Commands:${RESET}
   reject <pr|taskId> [feedback]  Reject the parked review/push and send feedback to the agent
   models [filter]                List available models (proxy, OAuth, and env-keyed providers)
   model [pr] <provider>/<id>     Show or switch model globally (persisted) or for a single PR
-  config [comments on|off|init]  Show config, toggle GitHub PR commenting, or write starter config.toml
+  thinking [level|default]       Show or set reasoning effort (off|minimal|low|medium|high|xhigh|max|default)
+  config [comments on|off|init]  Show config & sources, toggle PR commenting, or write starter config.toml
   gc / prune-worktrees           Remove orphaned PR worktrees and run git worktree prune
   tasks                          Inspect live durable tasks (poller, runs, parked approvals)
   usage                          Show session token & cost totals

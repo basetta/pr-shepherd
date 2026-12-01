@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
 	defineDoc,
 	defineSignal,
@@ -82,6 +83,7 @@ export type ShepherdRegistryState = {
 	repos: Record<string, WatchedRepo>;
 	prs: Record<string, TrackedPrRef>;
 	defaultModel?: ModelRef;
+	thinkingLevel?: ModelThinkingLevel;
 	postComments?: boolean;
 	pollerTaskId?: TaskId;
 	pollCycle: number;

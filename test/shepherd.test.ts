@@ -3435,3 +3435,182 @@ test("PR Shepherd: filter rules (ignore_authors, ignore_labels, auto_review=fals
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("PR Shepherd: setThinkingLevel persists to SQLite, updates conversations, and reports configSources with override precedence", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-thinking-"));
+	try {
+		const repoPath = path.join(tmpDir, "repo");
+		await fs.mkdir(repoPath, { recursive: true });
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		// 1) Check parseCliConfig configSources tracking across config.toml, env, and cli
+		const cfgPath = path.join(tmpDir, "config.toml");
+		await fs.writeFile(
+			cfgPath,
+			['model = "faux/reviewer-1"', 'thinking_level = "low"', "post_comments = false"].join("\n"),
+			"utf8",
+		);
+		const fromToml = parseCliConfig(["--config", cfgPath], {});
+		assert.equal(fromToml.config.configSources?.model, "config.toml");
+		assert.equal(fromToml.config.configSources?.thinkingLevel, "config.toml");
+		assert.equal(fromToml.config.configSources?.postComments, "config.toml");
+		assert.equal(fromToml.config.explicitThinkingLevel, true);
+
+		const fromEnv = parseCliConfig(["--config", cfgPath], {
+			PR_SHEPHERD_THINKING_LEVEL: "high",
+			PR_SHEPHERD_POST_COMMENTS: "1",
+		});
+		assert.equal(fromEnv.config.thinkingLevel, "high");
+		assert.equal(fromEnv.config.configSources?.thinkingLevel, "env");
+		assert.equal(fromEnv.config.configSources?.postComments, "env");
+
+		const fromCli = parseCliConfig(
+			["--config", cfgPath, "--thinking", "xhigh", "--model", "faux/reviewer-1", "--no-comment"],
+			{ PR_SHEPHERD_THINKING_LEVEL: "high" },
+		);
+		assert.equal(fromCli.config.thinkingLevel, "xhigh");
+		assert.equal(fromCli.config.configSources?.thinkingLevel, "cli");
+		assert.equal(fromCli.config.configSources?.model, "cli");
+		assert.equal(fromCli.config.configSources?.postComments, "cli");
+
+		// 2) Runtime setThinkingLevel persists across restart and updates PR conversations
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return [
+					{
+						number: 11,
+						title: "Thinking test PR",
+						author: "alice",
+						url: "https://github.com/acme/demo/pull/11",
+						baseRefName: "main",
+						headRefName: "feat/think",
+						headRefOid: "sha-think-1",
+						isDraft: false,
+						updatedAt: "2026-12-01T10:00:00Z",
+					},
+				];
+			},
+			async ensureWorktree() {
+				const wt = path.join(worktreesDir, "acme_demo-pr-11");
+				await fs.mkdir(wt, { recursive: true });
+				return wt;
+			},
+			async getPrDiff({ baseRef, headSha }) {
+				return { mode: "full", range: `${baseRef}..${headSha}`, changedFiles: "M a.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "All green";
+			},
+			async postReview() {
+				return "Posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const makeModels = () => {
+			const faux = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+			const models = createModels();
+			models.setProvider(faux.provider);
+			faux.setResponses([fauxAssistantMessage("Reviewed #11")]);
+			return models;
+		};
+
+		const s1 = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models: makeModels(),
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			await waitUntil(async () => (await s1.listPrs(BACKGROUND_CONTEXT)).length === 1);
+			await s1.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			assert.equal(s1.getThinkingLevel(), undefined);
+			assert.equal(s1.getConfigSources().thinkingLevel, "auto");
+
+			await s1.setThinkingLevel("high", BACKGROUND_CONTEXT);
+			assert.equal(s1.getThinkingLevel(), "high");
+			assert.equal(s1.getConfigSources().thinkingLevel, "sqlite (persisted override)");
+		} finally {
+			await s1.close(BACKGROUND_CONTEXT);
+		}
+
+		// 3) Restart without explicit thinkingLevel -> restores "high" from SQLite
+		const s2 = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [],
+				},
+				models: makeModels(),
+				adapter,
+				startPoller: false,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			assert.equal(s2.getThinkingLevel(), "high");
+			assert.equal(s2.getConfigSources().thinkingLevel, "sqlite (persisted override)");
+		} finally {
+			await s2.close(BACKGROUND_CONTEXT);
+		}
+
+		// 4) Restart with explicit CLI thinkingLevel -> overrides SQLite
+		const s3 = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					postComments: false,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					thinkingLevel: "minimal",
+					explicitThinkingLevel: true,
+					configSources: { model: "auto", thinkingLevel: "cli", postComments: "auto" },
+					initialRepos: [],
+				},
+				models: makeModels(),
+				adapter,
+				startPoller: false,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			assert.equal(s3.getThinkingLevel(), "minimal");
+			assert.equal(s3.getConfigSources().thinkingLevel, "cli");
+
+			// Clearing thinking level resets it back to undefined
+			await s3.setThinkingLevel(undefined, BACKGROUND_CONTEXT);
+			assert.equal(s3.getThinkingLevel(), undefined);
+		} finally {
+			await s3.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

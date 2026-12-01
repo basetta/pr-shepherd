@@ -51,6 +51,14 @@ export interface ShepherdConfigFile {
 	readonly repos?: readonly string[];
 }
 
+export type ConfigValueSource = "cli" | "env" | "config.toml" | "pi" | "sqlite (persisted override)" | "auto";
+
+export interface ShepherdConfigSources {
+	readonly model: ConfigValueSource;
+	readonly thinkingLevel: ConfigValueSource;
+	readonly postComments: ConfigValueSource;
+}
+
 export interface ShepherdConfig {
 	readonly configPath?: string;
 	readonly dbPath: string;
@@ -67,6 +75,8 @@ export interface ShepherdConfig {
 	readonly model: ModelRef;
 	readonly explicitModel?: boolean;
 	readonly thinkingLevel?: ModelThinkingLevel;
+	readonly explicitThinkingLevel?: boolean;
+	readonly configSources?: ShepherdConfigSources;
 	readonly enabledModels?: readonly string[];
 	readonly customProviders?: readonly string[];
 	readonly appendSystem?: string;
@@ -764,14 +774,17 @@ export function parseCliConfig(
 
 	let postComments = true;
 	let explicitPostComments = false;
+	let postCommentsSource: ConfigValueSource = "auto";
 	if (typeof file.postComments === "boolean") {
 		postComments = file.postComments;
 		explicitPostComments = true;
+		postCommentsSource = "config.toml";
 	}
 	const envPostComments = parseOptionalBool(env.PR_SHEPHERD_POST_COMMENTS);
 	if (envPostComments !== undefined) {
 		postComments = envPostComments;
 		explicitPostComments = true;
+		postCommentsSource = "env";
 	}
 
 	let pollIntervalMs = parsePositiveInt(
@@ -809,18 +822,32 @@ export function parseCliConfig(
 	let detection = detectModelFromEnv(env, piConfig, models);
 	let model: ModelRef = detection.model;
 	let explicitModel = Boolean(env.PR_SHEPHERD_PROVIDER?.trim() || env.PR_SHEPHERD_MODEL?.trim());
+	let modelSource: ConfigValueSource = explicitModel
+		? "env"
+		: piConfig?.defaultModel || (piConfig && piConfig.loadedProviders.length > 0 && models?.getModels(piConfig.loadedProviders[0]!)[0])
+			? "pi"
+			: "auto";
 
 	if (!explicitModel && typeof file.model === "string" && file.model.includes("/")) {
 		const slash = file.model.indexOf("/");
 		model = { provider: file.model.slice(0, slash).trim(), modelId: file.model.slice(slash + 1).trim() };
 		detection = { model, configured: true, source: loadedFile.path ?? "config file" };
 		explicitModel = true;
+		modelSource = "config.toml";
 	}
 
 	let thinkingLevel: ModelThinkingLevel | undefined = file.thinkingLevel ?? piConfig?.defaultThinkingLevel;
+	let explicitThinkingLevel = Boolean(file.thinkingLevel);
+	let thinkingLevelSource: ConfigValueSource = file.thinkingLevel
+		? "config.toml"
+		: piConfig?.defaultThinkingLevel
+			? "pi"
+			: "auto";
 	const envThinking = env.PR_SHEPHERD_THINKING_LEVEL?.trim();
 	if (envThinking && VALID_THINKING_LEVELS.has(envThinking)) {
 		thinkingLevel = envThinking as ModelThinkingLevel;
+		explicitThinkingLevel = true;
+		thinkingLevelSource = "env";
 	}
 
 	for (let i = 0; i < argv.length; i++) {
@@ -845,9 +872,11 @@ export function parseCliConfig(
 		} else if (arg === "--no-comment" || arg === "--no-comments") {
 			postComments = false;
 			explicitPostComments = true;
+			postCommentsSource = "cli";
 		} else if (arg === "--comment" || arg === "--comments") {
 			postComments = true;
 			explicitPostComments = true;
+			postCommentsSource = "cli";
 		} else if (arg === "--poll-ms") {
 			const next = argv[++i];
 			if (next) pollIntervalMs = parsePositiveInt(next, pollIntervalMs);
@@ -866,6 +895,8 @@ export function parseCliConfig(
 			const next = argv[++i]?.trim();
 			if (next && VALID_THINKING_LEVELS.has(next)) {
 				thinkingLevel = next as ModelThinkingLevel;
+				explicitThinkingLevel = true;
+				thinkingLevelSource = "cli";
 			}
 		} else if (arg === "--model") {
 			const next = argv[++i];
@@ -874,6 +905,7 @@ export function parseCliConfig(
 				model = { provider: next.slice(0, slash), modelId: next.slice(slash + 1) };
 				detection = { model, configured: true, source: "--model flag" };
 				explicitModel = true;
+				modelSource = "cli";
 			}
 		} else if (arg === "--include-drafts") {
 			includeDrafts = true;
@@ -923,6 +955,12 @@ export function parseCliConfig(
 			model,
 			explicitModel,
 			...(thinkingLevel ? { thinkingLevel } : {}),
+			...(explicitThinkingLevel ? { explicitThinkingLevel } : {}),
+			configSources: {
+				model: modelSource,
+				thinkingLevel: thinkingLevelSource,
+				postComments: postCommentsSource,
+			},
 			...(enabledModels.length > 0 ? { enabledModels } : {}),
 			...(customProviders && customProviders.length > 0 ? { customProviders } : {}),
 			appendSystem: piConfig?.appendSystem,

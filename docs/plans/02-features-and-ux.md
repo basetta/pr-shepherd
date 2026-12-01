@@ -61,11 +61,11 @@ Every non-draft open PR in a watched repo automatically triggers a full LLM revi
 - `test/shepherd.test.ts`
 
 ### Acceptance Criteria
-- [ ] `setThinkingLevel()` persists to SQLite, restores on restart unless overridden by CLI/env/explicit config, and updates conversations.
-- [ ] TUI `T` cycles thinking level and displays it in the header/status bar.
-- [ ] REPL `thinking` and `config show` display effective values and sources.
-- [ ] Unit/integration test verifies thinking level persistence and override precedence.
-- [ ] `npm run typecheck && npm test` passes.
+- [x] `setThinkingLevel()` persists to SQLite, restores on restart unless overridden by CLI/env/explicit config, and updates conversations.
+- [x] TUI `T` cycles thinking level and displays it in the header/status bar.
+- [x] REPL `thinking` and `config show` display effective values and sources.
+- [x] Unit/integration test verifies thinking level persistence and override precedence.
+- [x] `npm run typecheck && npm test` passes.
 
 ---
 

@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { AssistantMessage, Models, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Models, ModelThinkingLevel, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import {
 	AgentDoc,
 	AssistantEntry,
@@ -23,7 +23,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { ShepherdConfig } from "./config.ts";
+import type { ConfigValueSource, ShepherdConfig, ShepherdConfigSources } from "./config.ts";
 import { buildReviewPrompt, createPrShepherdExtension } from "./extension.ts";
 import {
 	createCliGitHubAdapter,
@@ -383,7 +383,13 @@ export class PrShepherd {
 	readonly #root: Conversation;
 	readonly #pollerTask: ReturnType<typeof createPrShepherdExtension>["pollerTask"];
 	readonly #defaultModelRef: { current: ModelRef };
+	readonly #thinkingLevelRef: { current: ModelThinkingLevel | undefined };
 	readonly #postCommentsRef: { current: boolean };
+	readonly #configSources: {
+		model: ConfigValueSource;
+		thinkingLevel: ConfigValueSource;
+		postComments: ConfigValueSource;
+	};
 
 	private constructor(
 		harness: Harness,
@@ -392,7 +398,13 @@ export class PrShepherd {
 		adapter: GitHubAdapter,
 		pollerTask: ReturnType<typeof createPrShepherdExtension>["pollerTask"],
 		defaultModelRef: { current: ModelRef },
+		thinkingLevelRef: { current: ModelThinkingLevel | undefined },
 		postCommentsRef: { current: boolean },
+		configSources: {
+			model: ConfigValueSource;
+			thinkingLevel: ConfigValueSource;
+			postComments: ConfigValueSource;
+		},
 	) {
 		this.harness = harness;
 		this.#root = root;
@@ -400,14 +412,28 @@ export class PrShepherd {
 		this.adapter = adapter;
 		this.#pollerTask = pollerTask;
 		this.#defaultModelRef = defaultModelRef;
+		this.#thinkingLevelRef = thinkingLevelRef;
 		this.#postCommentsRef = postCommentsRef;
+		this.#configSources = configSources;
 	}
 
 	static async open(options: OpenShepherdOptions, context: Context = BACKGROUND_CONTEXT): Promise<PrShepherd> {
 		const adapter = options.adapter ?? createCliGitHubAdapter();
 		const storage = options.storage ?? (await openSqliteAtPath(options.config.dbPath));
 		const defaultModelRef = { current: options.config.model };
+		const thinkingLevelRef = { current: options.config.thinkingLevel };
 		const postCommentsRef = { current: options.config.postComments ?? true };
+		const configSources: {
+			model: ConfigValueSource;
+			thinkingLevel: ConfigValueSource;
+			postComments: ConfigValueSource;
+		} = {
+			model: options.config.configSources?.model ?? (options.config.explicitModel ? "config.toml" : "auto"),
+			thinkingLevel:
+				options.config.configSources?.thinkingLevel ?? (options.config.explicitThinkingLevel ? "config.toml" : "auto"),
+			postComments:
+				options.config.configSources?.postComments ?? (options.config.explicitPostComments ? "config.toml" : "auto"),
+		};
 		const harnessRef: { current?: Harness } = {};
 
 		const { extension, pollerTask } = createPrShepherdExtension({
@@ -421,7 +447,7 @@ export class PrShepherd {
 			maxOpenPrs: options.config.maxOpenPrs,
 			filters: options.config.filters,
 			defaultModel: () => defaultModelRef.current,
-			defaultThinkingLevel: () => options.config.thinkingLevel,
+			defaultThinkingLevel: () => thinkingLevelRef.current,
 			appendSystem: options.config.appendSystem,
 			onEvent: options.onEvent,
 			getWorkingCount: async (ctx) => {
@@ -495,6 +521,7 @@ export class PrShepherd {
 			options.models.getModel(existingReg.defaultModel.provider, existingReg.defaultModel.modelId)
 		) {
 			defaultModelRef.current = existingReg.defaultModel;
+			configSources.model = "sqlite (persisted override)";
 		} else if (options.config.explicitModel) {
 			await root.commit(async (tx) => {
 				const doc = await tx.doc(ShepherdRegistryDoc);
@@ -503,9 +530,24 @@ export class PrShepherd {
 			await root.configure({ model: options.config.model }, context);
 		}
 
+		// Restore persisted thinking level unless explicitly set via CLI, env, or config file.
+		if (!options.config.explicitThinkingLevel && existingReg?.thinkingLevel) {
+			thinkingLevelRef.current = existingReg.thinkingLevel;
+			configSources.thinkingLevel = "sqlite (persisted override)";
+			await root.configure({ thinkingLevel: existingReg.thinkingLevel }, context);
+		} else if (options.config.explicitThinkingLevel) {
+			await root.commit(async (tx) => {
+				const doc = await tx.doc(ShepherdRegistryDoc);
+				if (thinkingLevelRef.current) doc.thinkingLevel = thinkingLevelRef.current;
+				else delete doc.thinkingLevel;
+			}, context);
+			await root.configure({ thinkingLevel: thinkingLevelRef.current ?? null }, context);
+		}
+
 		// Restore persisted postComments preference unless explicitly set via CLI, env, or config file.
 		if (!options.config.explicitPostComments && typeof existingReg?.postComments === "boolean") {
 			postCommentsRef.current = existingReg.postComments;
+			configSources.postComments = "sqlite (persisted override)";
 		} else if (options.config.explicitPostComments) {
 			await root.commit(async (tx) => {
 				const doc = await tx.doc(ShepherdRegistryDoc);
@@ -522,7 +564,9 @@ export class PrShepherd {
 			adapter,
 			pollerTask,
 			defaultModelRef,
+			thinkingLevelRef,
 			postCommentsRef,
+			configSources,
 		);
 
 		for (const repoPath of options.config.initialRepos) {
@@ -568,12 +612,49 @@ export class PrShepherd {
 		return this.#defaultModelRef.current;
 	}
 
+	getThinkingLevel(): ModelThinkingLevel | undefined {
+		return this.#thinkingLevelRef.current;
+	}
+
+	async setThinkingLevel(
+		level: ModelThinkingLevel | undefined,
+		context: Context = BACKGROUND_CONTEXT,
+		options?: { readonly applyToExistingPrs?: boolean },
+	): Promise<ModelThinkingLevel | undefined> {
+		this.#thinkingLevelRef.current = level;
+		this.#configSources.thinkingLevel = level
+			? "sqlite (persisted override)"
+			: (this.config.configSources?.thinkingLevel ?? "auto");
+		await this.#root.commit(async (tx) => {
+			const doc = await tx.doc(ShepherdRegistryDoc);
+			if (level) {
+				doc.thinkingLevel = level;
+			} else {
+				delete doc.thinkingLevel;
+			}
+		}, context);
+		await this.#root.configure({ thinkingLevel: level ?? null }, context);
+		if (options?.applyToExistingPrs !== false) {
+			const reg = await this.harness.snapshot(ShepherdRegistryDoc, context);
+			for (const ref of Object.values(reg?.prs ?? {})) {
+				const conv = await this.harness.conversation(ref.conversationId, context);
+				await conv?.configure({ thinkingLevel: level ?? null }, context);
+			}
+		}
+		return level;
+	}
+
+	getConfigSources(): ShepherdConfigSources {
+		return { ...this.#configSources };
+	}
+
 	getPostComments(): boolean {
 		return this.#postCommentsRef.current;
 	}
 
 	async setPostComments(enabled: boolean, context: Context = BACKGROUND_CONTEXT): Promise<boolean> {
 		this.#postCommentsRef.current = enabled;
+		this.#configSources.postComments = "sqlite (persisted override)";
 		await this.#root.commit(async (tx) => {
 			const doc = await tx.doc(ShepherdRegistryDoc);
 			doc.postComments = enabled;
@@ -1180,6 +1261,7 @@ export class PrShepherd {
 		options?: { readonly applyToExistingPrs?: boolean },
 	): Promise<void> {
 		this.#defaultModelRef.current = model;
+		this.#configSources.model = "sqlite (persisted override)";
 		await this.#root.commit(async (tx) => {
 			const doc = await tx.doc(ShepherdRegistryDoc);
 			doc.defaultModel = model;
