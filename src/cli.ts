@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -22,8 +23,38 @@ const YELLOW = "\x1b[33m";
 const RED = "\x1b[31m";
 const RESET = "\x1b[0m";
 
+function printCliUsage(): void {
+	console.log(`pr-shepherd — stateful local AI pull-request review and fix shepherd
+
+Usage:
+  pr-shepherd [options]
+
+Options:
+  -h, --help                 Show this help message and exit
+  -c, --config <path>        Path to TOML config file (default: $XDG_CONFIG_HOME/pr-shepherd/config.toml)
+  --init-config [path]       Write a starter config.toml (add --force to overwrite)
+  -r, --repo <path>          Local git repository to watch (repeatable)
+  --db <path>                SQLite database path (default: .pr-shepherd/shepherd.sqlite)
+  --worktrees <dir>          Directory for isolated PR git worktrees
+  --comment / --no-comment   Enable or disable GitHub PR review commenting
+  --auto-review / --no-auto-review
+                             Auto-review newly discovered PRs or track them as queued
+  --poll-ms <ms>             GitHub PR polling interval in ms (default: 60000)
+  --max-concurrency <n>      Max concurrent active PR reviews (default: 3)
+  --include-drafts           Also track and review draft PRs
+  --notify                   Enable desktop + bell notifications
+  --model <provider>/<id>    Override default model
+  --thinking <level>         Set reasoning effort (off|minimal|low|medium|high|xhigh|max)
+  --pi-agent-dir <dir>       Directory containing Pi settings.json/models.json/auth.json
+  --repl                     Launch in line-based command REPL instead of TUI`);
+}
+
 async function main(): Promise<void> {
 	const argv = process.argv.slice(2);
+	if (argv.includes("--help") || argv.includes("-h")) {
+		printCliUsage();
+		return;
+	}
 	const forceRepl = argv.includes("--repl");
 	const initConfigIdx = argv.indexOf("--init-config");
 

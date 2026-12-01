@@ -20,7 +20,7 @@ import { shouldAutoReviewPr } from "../src/extension.ts";
 import type { GitHubAdapter, GitHubPrSummary, PrDiffResult } from "../src/git.ts";
 import { PrShepherd } from "../src/shepherd.ts";
 import { ShepherdRegistryDoc } from "../src/state.ts";
-import { createTempGitRepo, waitUntil } from "./helpers.ts";
+import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
 
 test("Pi models.json loader: registers hai-proxy and hai-proxy-openai with mixed APIs and default model", async () => {
 	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-pi-config-"));
@@ -486,4 +486,12 @@ test("PR Shepherd: setThinkingLevel persists to SQLite, updates conversations, a
 	} finally {
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
+});
+
+test("CLI binary executes directly via shebang and handles --help", async () => {
+	const cliPath = path.resolve(import.meta.dirname, "../src/cli.ts");
+	const { stdout } = await execFileAsync(cliPath, ["--help"]);
+	assert.match(stdout, /Usage:\s+pr-shepherd \[options\]/);
+	assert.match(stdout, /--init-config/);
+	assert.match(stdout, /--thinking <level>/);
 });

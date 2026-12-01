@@ -25,9 +25,9 @@ Running `pr-shepherd` currently requires `cd`ing into the repo and running `npm 
 - `README.md`
 
 ### Acceptance Criteria
-- [ ] `./src/cli.ts --help` executes directly via shebang on Node >= 24.
-- [ ] `package.json` declares `bin` and `engines`.
-- [ ] `npm run check` succeeds.
+- [x] `./src/cli.ts --help` executes directly via shebang on Node >= 24.
+- [x] `package.json` declares `bin` and `engines`.
+- [x] `npm run check` succeeds.
 
 ---
 

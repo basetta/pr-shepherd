@@ -38,6 +38,16 @@ npm start -- --repo /path/to/repo-a --repo /path/to/repo-b --max-concurrency 3 -
 npm start -- --repl
 ```
 
+### Global CLI Install
+
+To run `pr-shepherd` from any directory without `cd`ing into this repo:
+
+```bash
+npm link
+pr-shepherd --help
+pr-shepherd --repo /path/to/your/repo
+```
+
 Once running, watched repositories are stored durably in `.pr-shepherd/shepherd.sqlite` — subsequent runs (`npm start`) automatically resume watching them.
 
 ## Configuration (`config.toml`)
@@ -109,6 +119,7 @@ You can also toggle GitHub PR commenting live at any time via `C` in the TUI or 
 
 | Flag | Environment Variable | Default | Description |
 |---|---|---|---|
+| `--help, -h` | — | — | Print CLI usage and options |
 | `--config, -c <path>` | `PR_SHEPHERD_CONFIG` | `$XDG_CONFIG_HOME/pr-shepherd/config.toml` | Path to TOML config file |
 | `--init-config [path]` | — | `$XDG_CONFIG_HOME/pr-shepherd/config.toml` | Write a starter TOML config file (add `--force` to overwrite) |
 | `--repo, -r <path>` | — | — | Local git repo path to watch (repeatable) |
@@ -221,16 +232,26 @@ gh search prs --state=open --author=@me --limit 50 --json repository,number,titl
 
 ```text
 src/
-  cli.ts        Entry point, CLI startup, and command REPL
-  tui.ts        Full-screen terminal UI (PR table, 5-tab inspector, agents & event panes)
-  shepherd.ts   Durable harness orchestration, PR lifecycle actions, approvals, usage stats
-  extension.ts  Pi Durable extension: reviewer tools, approval hooks, and poller task
-  git.ts        Git & GitHub CLI adapter (worktrees, diffs, CI logs, reviews, rebase, merge)
-  state.ts      Durable document schemas and approval/poller signal tokens
-  config.ts     CLI/env parsing and multi-provider model catalog discovery
-  pi-models.ts  Loader for ~/.pi/agent/models.json, settings.json, auth.json, and pricing fallback
+  cli.ts         Executable entry point (`pr-shepherd`), CLI startup, and command REPL
+  tui.ts         Public barrel re-exporting `src/tui/`
+  tui/           Full-screen terminal UI (ANSI utils, pure view renderers, terminal controller)
+  shepherd.ts    Durable harness orchestration, PR lifecycle actions, approvals, usage stats
+  extension.ts   Public barrel re-exporting `src/extension/`
+  extension/     Pi Durable extension (bash guards, prompts, reviewer tools, PR poller)
+  git.ts         Git & GitHub CLI adapter (worktrees, diffs, CI logs, reviews, rebase, merge)
+  state.ts       Durable document schemas and approval/poller signal tokens
+  config.ts      CLI/env/TOML parsing, filter rules, and multi-provider model discovery
+  pi-models.ts   Loader for ~/.pi/agent/models.json, settings.json, auth.json, and pricing fallback
+  notify.ts      Native macOS (osascript) & Linux (notify-send) desktop notifications
 test/
-  shepherd.test.ts  End-to-end durable workflow and real-git integration tests
+  helpers.ts     Shared git repo and async polling fixtures
+  config.test.ts Config TOML, filter rules, thinking level, and Pi models.json tests
+  git.test.ts    Subprocess timeouts, CI log helpers, bash guards, and desktop notifications
+  findings.test.ts Finding Q&A, cross-resolution, and fix/push gating tests
+  rebase-push.test.ts Real git rebase and force-with-lease push approval tests
+  poller.test.ts Poller eviction protection, comment delta detection, filters, and worktree GC
+  shepherd.test.ts Core durable workflow, crash/restart, approvals, and local-only mode tests
+  tui.test.ts    Deterministic ANSI and pure TUI view renderer tests
 tools/
   generate-screenshots.ts  Captures Retina PNG screenshots of the live TUI with demo data
 ```
@@ -238,6 +259,7 @@ tools/
 ## Development
 
 ```bash
+npm run check         # Run typecheck + tests
 npm run typecheck
 npm test
 npm run screenshots   # Regenerate docs/screenshots/*.png via headless Chrome/Chromium
