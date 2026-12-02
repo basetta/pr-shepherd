@@ -63,6 +63,7 @@ import {
 	type InputPromptState,
 	type RunTuiOptions,
 	type SortMode,
+	type StatusFilterMode,
 	type ViewMode,
 } from "./types.ts";
 import { filterAgentRows, renderAgentsPane } from "./views/agents.ts";
@@ -71,6 +72,8 @@ import { renderEventsPane, renderHelpPane, renderKeyLegend } from "./views/event
 import { renderModelPickerPane } from "./views/models.ts";
 import {
 	filterPrRows,
+	getEffectivePrStatus,
+	renderPrFilterBar,
 	renderPrTable,
 	renderTablePreviewPane,
 	renderWorkingAgentsBanner,
@@ -106,6 +109,7 @@ export {
 	type InputPromptState,
 	type RunTuiOptions,
 	type SortMode,
+	type StatusFilterMode,
 	type ViewMode,
 } from "./types.ts";
 export { filterAgentRows, renderAgentsPane } from "./views/agents.ts";
@@ -114,6 +118,9 @@ export { renderEventsPane, renderHelpPane, renderKeyLegend } from "./views/event
 export { renderModelPickerPane } from "./views/models.ts";
 export {
 	filterPrRows,
+	getEffectivePrStatus,
+	isBotPr,
+	renderPrFilterBar,
 	renderPrTable,
 	renderTablePreviewPane,
 	renderWorkingAgentsBanner,
@@ -130,6 +137,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let mode: ViewMode = "table";
 	let detailTab: DetailTab = "findings";
 	let filterMode: FilterMode = "all";
+	let statusFilter: StatusFilterMode = "all";
+	let repoFilter: string | undefined;
 	let sortMode: SortMode = "default";
 	let searchQuery = "";
 	let selectedPrIndex = 0;
@@ -177,6 +186,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 	let rows: PrSummaryRow[] = [];
 	let repoCount = 0;
+	let watchedRepoNames: string[] = [];
 	let pendingApprovals: PendingApproval[] = [];
 	let agentActivity: AgentActivity = {
 		workingCount: 0,
@@ -293,7 +303,20 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		render();
 	};
 
-	const filteredRows = (): PrSummaryRow[] => sortPrRows(filterPrRows(rows, filterMode, searchQuery), sortMode);
+	const availableFilterRepos = (): string[] => {
+		const set = new Set<string>(watchedRepoNames);
+		for (const r of rows) set.add(r.ref.ownerRepo);
+		return [...set].sort();
+	};
+
+	const filteredRows = (): PrSummaryRow[] =>
+		sortPrRows(
+			filterPrRows(rows, filterMode, searchQuery, {
+				statusFilter,
+				...(repoFilter ? { repoFilter } : {}),
+			}),
+			sortMode,
+		);
 
 	const selectedRow = (): PrSummaryRow | undefined => {
 		if (mode === "detail" && activeDetailPrKey) {
@@ -576,6 +599,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 			rows = nextRows;
 			repoCount = repos.length;
+			watchedRepoNames = repos.map((r) => r.ownerRepo);
+			if (repoFilter && !availableFilterRepos().includes(repoFilter)) {
+				repoFilter = undefined;
+			}
 			pendingApprovals = approvals;
 			const nextApprovalIds = new Set(approvals.map((a) => String(a.taskId)));
 			const nextCriticalKeys = new Set<string>();
@@ -691,13 +718,15 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		const headerLeft = ` PR Shepherd  ${model.provider}/${model.modelId}  repos:${repoCount}  prs:${rows.length}`;
 		const headerBadges = `${workingBadge}${pollingBadge}${approvalBadge}${costBadge}${thinkingBadge}${commentsBadge}${bellBadge}`;
 		const searchChip = searchQuery ? `/${searchQuery} ` : "";
+		const statusChip = statusFilter !== "all" ? `status:${statusFilter} ` : "";
+		const repoChip = repoFilter ? `repo:${repoFilter.includes("/") ? repoFilter.split("/")[1]! : repoFilter} ` : "";
 		const sortChip = sortMode !== "default" ? `sort:${sortMode} ` : "";
 		const headerRight =
 			mode === "agents"
 				? `agents:${agentsFilter} `
 				: mode === "events"
 					? `events:${localEventLog.length} `
-					: `${searchChip}${sortChip}filter:${filterMode} `;
+					: `${searchChip}${statusChip}${repoChip}${sortChip}filter:${filterMode} `;
 		const maxLeftWidth = Math.max(20, cols - visibleLength(headerBadges) - visibleLength(headerRight) - 1);
 		const clippedLeft = truncateAnsi(headerLeft, maxLeftWidth);
 		const padLen = Math.max(1, cols - visibleLength(clippedLeft) - visibleLength(headerBadges) - visibleLength(headerRight));
@@ -772,9 +801,32 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			);
 		} else if (mode === "table") {
 			const list = filteredRows();
-			const hasPreview = bodyHeight >= 14 && list.length > 0;
-			const previewHeight = hasPreview ? Math.min(10, Math.floor(bodyHeight * 0.44)) : 0;
-			const tableHeight = bodyHeight - previewHeight;
+			const filterBarLine = renderPrFilterBar({
+				allRows: rows,
+				filterMode,
+				statusFilter,
+				...(repoFilter ? { repoFilter } : {}),
+				repoCount: Math.max(repoCount, availableFilterRepos().length),
+				sortMode,
+				searchQuery,
+				cols,
+			});
+			lines.push(filterBarLine);
+
+			const tableAreaHeight = Math.max(5, bodyHeight - 1);
+			const hasPreview = tableAreaHeight >= 13 && list.length > 0;
+			const previewHeight = hasPreview ? Math.min(10, Math.floor(tableAreaHeight * 0.44)) : 0;
+			const tableHeight = tableAreaHeight - previewHeight;
+
+			const activeFilterParts: string[] = [];
+			if (filterMode !== "all") activeFilterParts.push(`filter:${filterMode}`);
+			if (statusFilter !== "all") activeFilterParts.push(`status:${statusFilter}`);
+			if (repoFilter) activeFilterParts.push(`repo:${repoFilter}`);
+			if (searchQuery.trim()) activeFilterParts.push(`/${searchQuery.trim()}`);
+			const emptyHint =
+				activeFilterParts.length > 0
+					? `No PRs match (${activeFilterParts.join(" · ")}). Press Esc to clear filters.`
+					: undefined;
 
 			const tableLines = renderPrTable(
 				list,
@@ -787,6 +839,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					prScrollOffset = nextOffset;
 				},
 				now,
+				emptyHint,
 			);
 			lines.push(...tableLines);
 
@@ -1178,6 +1231,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				// Inline text prompt input handling
 				if (promptState) {
 					if (key.name === "escape") {
+						if (promptState.kind === "search") {
+							searchQuery = promptState.previousValue ?? "";
+							selectedPrIndex = 0;
+							prScrollOffset = 0;
+						}
 						promptState = undefined;
 						statusMessage = "Cancelled.";
 						render();
@@ -1187,13 +1245,33 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						submitPrompt(promptState);
 						return;
 					}
+					if (key.ctrl && key.name === "u") {
+						promptState.value = "";
+						if (promptState.kind === "search") {
+							searchQuery = "";
+							selectedPrIndex = 0;
+							prScrollOffset = 0;
+						}
+						render();
+						return;
+					}
 					if (key.name === "backspace") {
 						promptState.value = promptState.value.slice(0, -1);
+						if (promptState.kind === "search") {
+							searchQuery = promptState.value;
+							selectedPrIndex = 0;
+							prScrollOffset = 0;
+						}
 						render();
 						return;
 					}
 					if (str && !key.ctrl && !key.meta && str >= " ") {
 						promptState.value += str;
+						if (promptState.kind === "search") {
+							searchQuery = promptState.value;
+							selectedPrIndex = 0;
+							prScrollOffset = 0;
+						}
 						render();
 					}
 					return;
@@ -1503,14 +1581,63 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						}
 						return;
 					}
-					if (str === "v") {
-						const order: readonly FilterMode[] = ["all", "attention", "active", "ci-fail", "ready", "bots"];
-						filterMode = order[(order.indexOf(filterMode) + 1) % order.length]!;
+					const filterOrder: readonly FilterMode[] = ["all", "attention", "active", "ci-fail", "ready", "human", "bots"];
+					if (str >= "1" && str <= "7") {
+						const nextFilter = filterOrder[Number(str) - 1];
+						if (nextFilter) {
+							filterMode = nextFilter;
+							selectedPrIndex = 0;
+							prScrollOffset = 0;
+							statusMessage = `Filter: ${filterMode} (${filteredRows().length} PR(s))`;
+							render();
+							scheduleDetailRefresh(0);
+							return;
+						}
+					}
+					if (str === "v" || key.name === "tab") {
+						const delta = key.name === "tab" && key.shift ? -1 : 1;
+						filterMode = filterOrder[(filterOrder.indexOf(filterMode) + delta + filterOrder.length) % filterOrder.length]!;
 						selectedPrIndex = 0;
 						prScrollOffset = 0;
-						statusMessage = `Filter: ${filterMode}`;
+						statusMessage = `Filter: ${filterMode} (${filteredRows().length} PR(s))`;
 						render();
 						scheduleDetailRefresh(0);
+						return;
+					}
+					if (str === "t") {
+						const statusOrder: readonly StatusFilterMode[] = [
+							"all",
+							"working",
+							"approval",
+							"reviewing",
+							"reviewed",
+							"approved",
+							"queued",
+						];
+						statusFilter = statusOrder[(statusOrder.indexOf(statusFilter) + 1) % statusOrder.length]!;
+						selectedPrIndex = 0;
+						prScrollOffset = 0;
+						statusMessage =
+							statusFilter === "all"
+								? `Status filter: all (${filteredRows().length} PR(s))`
+								: `Status filter: ${statusFilter} (${filteredRows().length} PR(s))`;
+						render();
+						scheduleDetailRefresh(0);
+						return;
+					}
+					if (str === "R") {
+						const repoList = availableFilterRepos();
+						if (repoList.length > 0) {
+							const idx = repoFilter ? repoList.indexOf(repoFilter) : -1;
+							repoFilter = idx === repoList.length - 1 ? undefined : repoList[idx + 1];
+							selectedPrIndex = 0;
+							prScrollOffset = 0;
+							statusMessage = repoFilter
+								? `Repo filter: ${repoFilter} (${filteredRows().length} PR(s))`
+								: `Repo filter: all (${filteredRows().length} PR(s))`;
+							render();
+							scheduleDetailRefresh(0);
+						}
 						return;
 					}
 					if (str === "S") {
@@ -1526,32 +1653,38 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					if (str === "/") {
 						promptState = {
 							kind: "search",
-							label: "Search PRs (number, title, author, branch; empty to clear)",
+							label: "Search PRs (text, -negate, status:, repo:, @author, ci:, label:, is:draft|bot|human|stalled)",
+							previousValue: searchQuery,
 							value: searchQuery,
 						};
 						render();
 						return;
 					}
-					if (key.name === "escape" && searchQuery) {
-						searchQuery = "";
-						selectedPrIndex = 0;
-						prScrollOffset = 0;
-						statusMessage = "Cleared search filter.";
-						render();
-						scheduleDetailRefresh(0);
-						return;
+					if (key.name === "escape") {
+						if (searchQuery) {
+							searchQuery = "";
+							selectedPrIndex = 0;
+							prScrollOffset = 0;
+							statusMessage = "Cleared search filter.";
+							render();
+							scheduleDetailRefresh(0);
+							return;
+						}
+						if (filterMode !== "all" || statusFilter !== "all" || repoFilter !== undefined) {
+							filterMode = "all";
+							statusFilter = "all";
+							repoFilter = undefined;
+							selectedPrIndex = 0;
+							prScrollOffset = 0;
+							statusMessage = "Cleared all filters.";
+							render();
+							scheduleDetailRefresh(0);
+							return;
+						}
 					}
 					if ((key.name === "return" || key.name === "enter" || key.name === "right" || str === "l") && current) {
 						const isEnterKey = key.name === "return" || key.name === "enter";
-						const isApproved = Boolean(
-							current.state?.postedReviews.some((r) => r.sha === current.ref.headSha && r.event === "APPROVE"),
-						);
-						const shouldStartReview =
-							isEnterKey &&
-							!current.busy &&
-							!current.awaitingApproval &&
-							!isApproved &&
-							current.state?.status === "reviewing";
+						const shouldStartReview = isEnterKey && getEffectivePrStatus(current) === "reviewing";
 						mode = "detail";
 						activeDetailPrKey = current.ref.key;
 						const curDetail = detailFor(current);

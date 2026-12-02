@@ -14,12 +14,14 @@ import {
 	formatElapsed,
 	formatMergeBadge,
 	formatTokens,
+	getEffectivePrStatus,
 	nextThinkingLevel,
 	padRight,
 	renderAgentsPane,
 	renderDetailPane,
 	renderEventsPane,
 	renderModelPickerPane,
+	renderPrFilterBar,
 	renderPrTable,
 	renderTablePreviewPane,
 	renderWorkingAgentsBanner,
@@ -1254,4 +1256,78 @@ test("formatAge, sortPrRows, responsive PR table with AGE/DRAFT, and enriched Ag
 	assert.match(agentsPlain, /t3/);
 	assert.match(agentsPlain, /502 Bad Gateway/);
 	assert.match(agentsPlain, /⚙ bash: npm test/);
+});
+
+test("status filtering, repo filtering, human/bot filter, smart search tokens, and renderPrFilterBar", () => {
+	const rWorking = makePrRow(
+		{ number: 1, ownerRepo: "acme/cli", title: "Working PR", author: "alice", ciOverall: "pending" },
+		{ busy: true },
+	);
+	const rApproval = makePrRow(
+		{ number: 2, ownerRepo: "acme/cli", title: "Approval PR", author: "bob", ciOverall: "pass", labels: ["security"] },
+		{ awaitingApproval: true },
+	);
+	const rReviewing = makePrRow(
+		{ number: 3, ownerRepo: "acme/api", title: "Stalled reviewing PR", author: "app/renovate", headRef: "renovate/foo", isDraft: true },
+		{ state: makePrState(makePrRef({ number: 3, ownerRepo: "acme/api", headSha: "1111111" }), { status: "reviewing", lastReviewedSha: "0000000" }) },
+	);
+	const rApprovedRef = makePrRef({ number: 4, ownerRepo: "acme/api", title: "Approved PR", author: "carol", headSha: "aaaa111" });
+	const rApproved = makePrRow(rApprovedRef, {
+		state: makePrState(rApprovedRef, {
+			status: "reviewed",
+			postedReviews: [{ sha: "aaaa111", event: "APPROVE", body: "LGTM", postedAt: 1 }],
+		}),
+	});
+	const rQueued = makePrRow(
+		{ number: 5, ownerRepo: "acme/api", title: "Queued PR", author: "dave", ciOverall: "fail" },
+		{ state: makePrState(makePrRef({ number: 5, ownerRepo: "acme/api" }), { status: "queued" }) },
+	);
+
+	const rows = [rWorking, rApproval, rReviewing, rApproved, rQueued];
+
+	assert.equal(getEffectivePrStatus(rWorking), "working");
+	assert.equal(getEffectivePrStatus(rApproval), "approval");
+	assert.equal(getEffectivePrStatus(rReviewing), "reviewing");
+	assert.equal(getEffectivePrStatus(rApproved), "approved");
+	assert.equal(getEffectivePrStatus(rQueued), "queued");
+
+	// Human vs Bots filter
+	assert.deepEqual(filterPrRows(rows, "human", "").map((r) => r.ref.number), [1, 2, 4, 5]);
+	assert.deepEqual(filterPrRows(rows, "bots", "").map((r) => r.ref.number), [3]);
+
+	// Status & repo filter options
+	assert.deepEqual(filterPrRows(rows, "all", "", { statusFilter: "reviewing" }).map((r) => r.ref.number), [3]);
+	assert.deepEqual(filterPrRows(rows, "all", "", { statusFilter: "approved" }).map((r) => r.ref.number), [4]);
+	assert.deepEqual(filterPrRows(rows, "all", "", { repoFilter: "acme/cli" }).map((r) => r.ref.number), [1, 2]);
+	assert.deepEqual(
+		filterPrRows(rows, "all", "", { statusFilter: "approval", repoFilter: "acme/cli" }).map((r) => r.ref.number),
+		[2],
+	);
+
+	// Smart search tokens & negation
+	assert.deepEqual(filterPrRows(rows, "all", "status:queued").map((r) => r.ref.number), [5]);
+	assert.deepEqual(filterPrRows(rows, "all", "-renovate repo:api").map((r) => r.ref.number), [4, 5]);
+	assert.deepEqual(filterPrRows(rows, "all", "label:security @bob").map((r) => r.ref.number), [2]);
+	assert.deepEqual(filterPrRows(rows, "all", "is:draft is:stalled").map((r) => r.ref.number), [3]);
+	assert.deepEqual(filterPrRows(rows, "all", "-is:bot ci:fail").map((r) => r.ref.number), [5]);
+
+	// Filter bar renders counts and active status/repo/search chips
+	const bar = stripAnsi(
+		renderPrFilterBar({
+			allRows: rows,
+			filterMode: "human",
+			statusFilter: "approval",
+			repoFilter: "acme/cli",
+			repoCount: 2,
+			sortMode: "oldest",
+			searchQuery: "@bob",
+			cols: 140,
+		}),
+	);
+	assert.match(bar, /1:All 1/);
+	assert.match(bar, /6:Human 1/);
+	assert.match(bar, /\[t:approval\]/);
+	assert.match(bar, /\[R:cli\]/);
+	assert.match(bar, /\[S:oldest\]/);
+	assert.match(bar, /\[\/@bob\]/);
 });

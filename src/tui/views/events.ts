@@ -60,7 +60,8 @@ export function renderHelpPane(cols: number, height: number): string[] {
 		`  ${BOLD}K / X${RESET}               Abort running agent on PR / Discard uncommitted worktree edits`,
 		`  ${BOLD}s / f / r / o${RESET}       Steer agent / Fork question / Trigger review / Open PR in browser`,
 		`  ${BOLD}g / L / N / C / T${RESET}   Agents & Cost / Event log / Toggle bell / Toggle comments / Cycle thinking level`,
-		`  ${BOLD}v / S / /${RESET}           Cycle PR filter / Cycle PR sort (updated→oldest→newest→findings→status) / Search`,
+		`  ${BOLD}1-7 / Tab / v${RESET}       Filter PRs (All / Attn / Active / CI-Fail / Ready / Human / Bots)`,
+		`  ${BOLD}t / R / S / /${RESET}       Filter by status / Filter by repo / Cycle sort / Live search (status:, repo:, -negate)`,
 		`  ${BOLD}+ / - / p${RESET}           Add watched repo / Remove watched repo / Poll now`,
 		`  ${BOLD}m / M${RESET}               Choose model (m: default & all PRs, M: selected PR only)`,
 		`  ${BOLD}: / Ctrl+C${RESET}          Switch to command REPL / Quit cleanly (twice within 2s if agents are working)`,
@@ -79,7 +80,7 @@ export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boo
 		return `${DIM}Esc/g/q:back  ↑/↓:nav  Tab/v:filter  Enter:inspect/start  r:retry  s:steer  a:approve  ${hasApproval ? "x:reject  " : ""}K:abort  M:model  ?:help  Ctrl+C:quit${RESET}`;
 	}
 	if (mode === "table") {
-		return `${DIM}↑/↓:nav  Enter:inspect  i:ci  D:diff  U:rebase  G:merge  a:approve  ${hasApproval ? "x:reject  " : ""}c:close  /:search  v:filter  S:sort  g:agents  L:log  ?:help  Ctrl+C:quit${RESET}`;
+		return `${DIM}↑/↓:nav  Enter:inspect  1-7/Tab:filter  t:status  R:repo  S:sort  /:search  i:ci  a:approve  ${hasApproval ? "x:reject  " : ""}g:agents  L:log  ?:help  Ctrl+C:quit${RESET}`;
 	}
 	const extra =
 		tab === "findings"

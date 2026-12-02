@@ -27,12 +27,90 @@ import {
 	truncatePlain,
 	YELLOW,
 } from "../ansi.ts";
-import type { DetailSnapshot, FilterMode, SortMode } from "../types.ts";
+import type { DetailSnapshot, FilterMode, SortMode, StatusFilterMode } from "../types.ts";
+
+export function isBotPr(row: PrSummaryRow): boolean {
+	return /renovate|dependabot/i.test(row.ref.author) || /^(renovate|dependabot)\//i.test(row.ref.headRef);
+}
+
+export function getEffectivePrStatus(row: PrSummaryRow): Exclude<StatusFilterMode, "all"> {
+	if (row.busy) return "working";
+	if (row.awaitingApproval) return "approval";
+	const isApproved = Boolean(
+		row.state?.postedReviews.some((r) => r.sha === row.ref.headSha && r.event === "APPROVE"),
+	);
+	if (isApproved) return "approved";
+	const raw = row.state?.status ?? "queued";
+	if (raw === "reviewing") return "reviewing";
+	if (raw === "reviewed") return "reviewed";
+	return "queued";
+}
+
+function isStalledReviewing(row: PrSummaryRow): boolean {
+	return (
+		!row.busy &&
+		!row.awaitingApproval &&
+		row.state?.status === "reviewing" &&
+		row.state.lastReviewedSha !== row.ref.headSha
+	);
+}
+
+function matchesSearchToken(row: PrSummaryRow, rawTerm: string): boolean {
+	const negated = rawTerm.startsWith("-") && rawTerm.length > 1;
+	const term = negated ? rawTerm.slice(1) : rawTerm;
+	const status = getEffectivePrStatus(row);
+	const ci = row.ref.ciOverall ?? row.state?.ciStatus?.overall ?? "none";
+
+	let matched: boolean;
+	if (term.startsWith("@") && term.length > 1) {
+		matched = row.ref.author.toLowerCase().includes(term.slice(1));
+	} else if (term.includes(":")) {
+		const colon = term.indexOf(":");
+		const field = term.slice(0, colon);
+		const val = term.slice(colon + 1);
+		if (!val) {
+			matched = true;
+		} else if (field === "status" || field === "st") {
+			matched = status.includes(val);
+		} else if (field === "repo") {
+			matched = row.ref.ownerRepo.toLowerCase().includes(val);
+		} else if (field === "author") {
+			matched = row.ref.author.toLowerCase().includes(val);
+		} else if (field === "ci") {
+			matched = ci.toLowerCase().includes(val);
+		} else if (field === "label") {
+			matched = (row.ref.labels ?? []).some((l) => l.toLowerCase().includes(val));
+		} else if (field === "is") {
+			if (val === "draft") matched = row.ref.isDraft;
+			else if (val === "bot") matched = isBotPr(row);
+			else if (val === "human") matched = !isBotPr(row);
+			else if (val === "unread") matched = Boolean(row.ref.hasUnreadComments || row.state?.hasUnreadComments);
+			else if (val === "approved") matched = status === "approved" || row.ref.reviewDecision === "APPROVED";
+			else if (val === "stalled") matched = isStalledReviewing(row);
+			else if (val === "open" || val === "findings") {
+				matched = (row.state?.findings.some((f) => f.status === "open") ?? false);
+			} else {
+				matched = false;
+			}
+		} else {
+			const hay = `${row.ref.number} #${row.ref.number} ${row.ref.key} ${row.ref.title} ${row.ref.author} ${row.ref.headRef} ${(row.ref.labels ?? []).join(" ")} ${status} ${ci} ${row.ref.mergeStateStatus ?? ""} ${row.ref.reviewDecision ?? ""}`.toLowerCase();
+			matched = hay.includes(term);
+		}
+	} else {
+		const hay = `${row.ref.number} #${row.ref.number} ${row.ref.key} ${row.ref.title} ${row.ref.author} ${row.ref.headRef} ${(row.ref.labels ?? []).join(" ")} ${status} ${ci} ${row.ref.mergeStateStatus ?? ""} ${row.ref.reviewDecision ?? ""}`.toLowerCase();
+		matched = hay.includes(term);
+	}
+	return negated ? !matched : matched;
+}
 
 export function filterPrRows(
 	rows: readonly PrSummaryRow[],
 	filterMode: FilterMode,
 	searchQuery: string,
+	options?: {
+		readonly statusFilter?: StatusFilterMode;
+		readonly repoFilter?: string;
+	},
 ): PrSummaryRow[] {
 	let list: readonly PrSummaryRow[];
 	if (filterMode === "all") {
@@ -46,6 +124,7 @@ export function filterPrRows(
 				r.ref.mergeStateStatus === "BLOCKED" ||
 				r.ref.mergeStateStatus === "DIRTY" ||
 				Boolean(r.ref.hasUnreadComments || r.state?.hasUnreadComments) ||
+				isStalledReviewing(r) ||
 				(r.state?.findings.some((f) => f.status === "open") ?? false),
 		);
 	} else if (filterMode === "active") {
@@ -61,18 +140,104 @@ export function filterPrRows(
 			const notBlocked = r.ref.mergeable !== "CONFLICTING" && r.ref.mergeStateStatus !== "BLOCKED";
 			return approved && ciOk && notBlocked;
 		});
+	} else if (filterMode === "human") {
+		list = rows.filter((r) => !isBotPr(r));
 	} else {
-		list = rows.filter(
-			(r) => /renovate|dependabot/i.test(r.ref.author) || /^(renovate|dependabot)\//i.test(r.ref.headRef),
-		);
+		list = rows.filter((r) => isBotPr(r));
+	}
+
+	if (options?.statusFilter && options.statusFilter !== "all") {
+		const targetStatus = options.statusFilter;
+		list = list.filter((r) => getEffectivePrStatus(r) === targetStatus);
+	}
+
+	if (options?.repoFilter) {
+		const targetRepo = options.repoFilter;
+		list = list.filter((r) => r.ref.ownerRepo === targetRepo);
 	}
 
 	const q = searchQuery.trim().toLowerCase();
 	if (!q) return [...list];
-	return list.filter((r) => {
-		const hay = `${r.ref.number} #${r.ref.number} ${r.ref.key} ${r.ref.title} ${r.ref.author} ${r.ref.headRef} ${r.ref.mergeStateStatus ?? ""} ${r.ref.reviewDecision ?? ""}`.toLowerCase();
-		return q.split(/\s+/).every((term) => hay.includes(term));
+	const terms = q.split(/\s+/).filter(Boolean);
+	return list.filter((r) => terms.every((term) => matchesSearchToken(r, term)));
+}
+
+const FILTER_TABS: readonly { readonly key: string; readonly mode: FilterMode; readonly label: string }[] = [
+	{ key: "1", mode: "all", label: "All" },
+	{ key: "2", mode: "attention", label: "Attn" },
+	{ key: "3", mode: "active", label: "Active" },
+	{ key: "4", mode: "ci-fail", label: "CI-Fail" },
+	{ key: "5", mode: "ready", label: "Ready" },
+	{ key: "6", mode: "human", label: "Human" },
+	{ key: "7", mode: "bots", label: "Bots" },
+];
+
+function statusFilterColor(status: StatusFilterMode): string {
+	switch (status) {
+		case "working":
+			return CYAN;
+		case "approval":
+			return YELLOW;
+		case "reviewing":
+			return MAGENTA;
+		case "approved":
+			return BRIGHT_GREEN;
+		case "reviewed":
+			return GREEN;
+		default:
+			return DIM;
+	}
+}
+
+export function renderPrFilterBar(options: {
+	readonly allRows: readonly PrSummaryRow[];
+	readonly filterMode: FilterMode;
+	readonly statusFilter: StatusFilterMode;
+	readonly repoFilter?: string;
+	readonly repoCount: number;
+	readonly sortMode: SortMode;
+	readonly searchQuery: string;
+	readonly cols: number;
+}): string {
+	const baseOpts = {
+		...(options.statusFilter !== "all" ? { statusFilter: options.statusFilter } : {}),
+		...(options.repoFilter ? { repoFilter: options.repoFilter } : {}),
+	};
+	const pills = FILTER_TABS.map((t) => {
+		const count = filterPrRows(options.allRows, t.mode, options.searchQuery, baseOpts).length;
+		const text = `${t.key}:${t.label} ${count}`;
+		if (options.filterMode === t.mode) {
+			return `${INVERSE}${BOLD} ${text} ${RESET}`;
+		}
+		return count > 0 ? `${DIM}${t.key}:${RESET}${t.label} ${DIM}${count}${RESET}` : `${DIM}${text}${RESET}`;
 	});
+
+	const chips: string[] = [];
+	if (options.statusFilter !== "all") {
+		const c = statusFilterColor(options.statusFilter);
+		chips.push(`${c}${BOLD}[t:${options.statusFilter}]${RESET}`);
+	} else {
+		chips.push(`${DIM}t:status${RESET}`);
+	}
+
+	if (options.repoFilter) {
+		const shortRepo = options.repoFilter.includes("/") ? options.repoFilter.split("/")[1]! : options.repoFilter;
+		chips.push(`${CYAN}${BOLD}[R:${shortRepo}]${RESET}`);
+	} else if (options.repoCount > 1) {
+		chips.push(`${DIM}R:repo${RESET}`);
+	}
+
+	if (options.sortMode !== "default") {
+		chips.push(`${CYAN}[S:${options.sortMode}]${RESET}`);
+	} else {
+		chips.push(`${DIM}S:sort${RESET}`);
+	}
+
+	if (options.searchQuery.trim()) {
+		chips.push(`${YELLOW}${BOLD}[/${options.searchQuery.trim()}]${RESET}`);
+	}
+
+	return truncateAnsi(` ${pills.join("  ")}  ${DIM}│${RESET}  ${chips.join(" ")}`, options.cols);
 }
 
 function statusSortRank(row: PrSummaryRow): number {
@@ -164,6 +329,7 @@ export function renderPrTable(
 	height: number,
 	setScrollOffset: (next: number) => void,
 	now = Date.now(),
+	emptyHint?: string,
 ): string[] {
 	const lines: string[] = [];
 
@@ -211,7 +377,14 @@ export function renderPrTable(
 	const viewportRows = Math.max(1, height - 2);
 	if (list.length === 0) {
 		lines.push("");
-		lines.push(`  ${DIM}No pull requests match this view. Press '+' to add a repo or 'p' to poll.${RESET}`);
+		lines.push(
+			truncateAnsi(
+				emptyHint
+					? `  ${DIM}${emptyHint}${RESET}`
+					: `  ${DIM}No pull requests match this view. Press '+' to add a repo or 'p' to poll.${RESET}`,
+				cols,
+			),
+		);
 		while (lines.length < height) lines.push("");
 		return lines;
 	}

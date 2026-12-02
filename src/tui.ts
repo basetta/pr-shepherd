@@ -10,6 +10,8 @@ export {
 	formatMergeBadge,
 	formatSeverity,
 	formatTokens,
+	getEffectivePrStatus,
+	isBotPr,
 	nextThinkingLevel,
 	padRight,
 	parseTimestampMs,
@@ -19,6 +21,7 @@ export {
 	renderHelpPane,
 	renderKeyLegend,
 	renderModelPickerPane,
+	renderPrFilterBar,
 	renderPrTable,
 	renderTablePreviewPane,
 	renderWorkingAgentsBanner,
@@ -38,5 +41,6 @@ export {
 	type InputPromptState,
 	type RunTuiOptions,
 	type SortMode,
+	type StatusFilterMode,
 	type ViewMode,
 } from "./tui/index.ts";
