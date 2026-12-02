@@ -393,7 +393,9 @@ export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boo
 			? "Enter/w:answer  Space/u:scroll  d:status  "
 			: tab === "draft" && hasApproval
 				? "e:edit($EDITOR)  PgUp/PgDn:scroll  "
-				: tab === "ci"
+				: tab === "changes"
+					? "v:pr-diff/agent-edits  PgUp/PgDn:scroll  "
+					: tab === "ci"
 					? "i:refresh-ci  w:fix-ci  PgUp/PgDn:scroll  "
 					: tab === "comments"
 						? "6:refresh-comments  o:github  PgUp/PgDn:scroll  "

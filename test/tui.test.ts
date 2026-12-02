@@ -1383,3 +1383,82 @@ test("renderHelpModal and compositeFloatingBox render a centered floating window
 	assert.match(narrowPlain, /↑\/↓ scroll/);
 	assert.match(narrowPlain, /SETTINGS & REPOS/);
 });
+
+test("renderDetailPane changes tab toggles between full PR diff and local agent edits", () => {
+	const ref = makePrRef({ number: 55, title: "Add diff toggle" });
+	const row = makePrRow(ref);
+	const detail: DetailSnapshot = {
+		prKey: ref.key,
+		findings: [],
+		recentMessages: [],
+		prDiff: {
+			mode: "full",
+			range: "origin/main...abcdef12",
+			commits: "abcdef1 feat: add diff toggle (alice)",
+			changedFiles: " src/foo.ts | 2 +\n package-lock.json | 500 ++",
+			excludedFiles: ["package-lock.json"],
+			diff: "diff --git a/src/foo.ts b/src/foo.ts\n+export const ok = true;",
+			truncated: false,
+		},
+		agentChanges: {
+			worktreePath: ref.worktreePath,
+			baseHeadSha: ref.headSha,
+			currentHeadSha: ref.headSha,
+			hasChanges: true,
+			localCommits: [{ sha: "99999999", subject: "fix: agent tweak" }],
+			statusShort: "M src/foo.ts",
+			diffStat: " src/foo.ts | 1 +",
+			diff: "+// agent fix",
+			untrackedFiles: [],
+			truncated: false,
+			source: "worktree",
+		},
+	};
+
+	const prDiffPlain = renderDetailPane(
+		row,
+		detail,
+		DEFAULT_MODEL,
+		new Map(),
+		"⠋",
+		1_700_000_000_000,
+		"changes",
+		0,
+		0,
+		0,
+		110,
+		22,
+		() => {},
+		undefined,
+		"pr-diff",
+	)
+		.map(stripAnsi)
+		.join("\n");
+	assert.match(prDiffPlain, /PR DIFF/);
+	assert.match(prDiffPlain, /Commits \(1\):/);
+	assert.match(prDiffPlain, /Omitted lockfiles\/generated \(1\): package-lock\.json/);
+	assert.match(prDiffPlain, /\+export const ok = true;/);
+
+	const agentEditsPlain = renderDetailPane(
+		row,
+		detail,
+		DEFAULT_MODEL,
+		new Map(),
+		"⠋",
+		1_700_000_000_000,
+		"changes",
+		0,
+		0,
+		0,
+		110,
+		22,
+		() => {},
+		undefined,
+		"agent-edits",
+	)
+		.map(stripAnsi)
+		.join("\n");
+	assert.match(agentEditsPlain, /UNPUSHED AGENT CHANGES/);
+	assert.match(agentEditsPlain, /fix: agent tweak/);
+	assert.match(agentEditsPlain, /\+\/\/ agent fix/);
+});

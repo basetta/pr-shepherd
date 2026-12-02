@@ -41,6 +41,7 @@ import {
 	openExternalUrl,
 	pruneOrphanWorktreesOnDisk,
 	type GitHubAdapter,
+	type PrDiffResult,
 	type RebasePrResult,
 	type WorktreeChangesResult,
 	type WorktreeGcResult,
@@ -1693,6 +1694,38 @@ export class PrShepherd {
 			...(lastPushedSha ? { lastPushedSha } : {}),
 		});
 		return { ref, changes };
+	}
+
+	async getPrDiff(
+		identifier: string,
+		options?: { readonly path?: string; readonly includeLockfiles?: boolean; readonly maxBytes?: number },
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{ readonly ref: TrackedPrRef; readonly diff: PrDiffResult }> {
+		const ref = await this.resolvePr(identifier, context);
+		const state = await this.harness.snapshot(PrStateDoc, ref.conversationId, context);
+		const worktreePath = state?.worktreePath || ref.worktreePath;
+		const headSha = state?.headSha || ref.headSha;
+		if (!worktreePath) {
+			return {
+				ref,
+				diff: {
+					mode: "full",
+					range: `origin/${ref.baseRef}...${headSha.slice(0, 8)}`,
+					changedFiles: "",
+					diff: "",
+					truncated: false,
+				},
+			};
+		}
+		const diff = await this.adapter.getPrDiff({
+			worktreePath,
+			baseRef: state?.baseRef || ref.baseRef,
+			headSha,
+			maxBytes: options?.maxBytes ?? 180_000,
+			...(options?.path ? { path: options.path } : {}),
+			...(options?.includeLockfiles !== undefined ? { includeLockfiles: options.includeLockfiles } : {}),
+		});
+		return { ref, diff };
 	}
 
 	async getPrCiStatus(

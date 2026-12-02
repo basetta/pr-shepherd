@@ -36,6 +36,7 @@ export {
 	visibleLength,
 	wrapText,
 	type AgentsFilterMode,
+	type ChangesSubMode,
 	type DetailSnapshot,
 	type DetailTab,
 	type EventLogEntry,

@@ -1,12 +1,13 @@
 import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { LiveState, ModelRef } from "@earendil-works/pi-durable";
-import type { WorktreeChangesResult } from "../git.ts";
+import type { PrDiffResult, WorktreeChangesResult } from "../git.ts";
 import type { LoadedPiConfig } from "../pi-models.ts";
 import type { PendingApproval, PrShepherd, TranscriptMessage, UsageSummary } from "../shepherd.ts";
 import type { PrCiStatus, PrCommentsSnapshot, PrFinding } from "../state.ts";
 
 export type ViewMode = "table" | "detail" | "models" | "agents" | "events";
 export type DetailTab = "findings" | "draft" | "transcript" | "changes" | "ci" | "comments";
+export type ChangesSubMode = "pr-diff" | "agent-edits";
 export type FilterMode = "all" | "attention" | "active" | "ci-fail" | "ready" | "human" | "bots";
 export type StatusFilterMode = "all" | "working" | "approval" | "reviewing" | "reviewed" | "approved" | "queued";
 export type SortMode = "default" | "updated" | "oldest" | "newest" | "findings" | "status";
@@ -66,6 +67,7 @@ export interface DetailSnapshot {
 	readonly live?: LiveState;
 	readonly lastReviewedSha?: string;
 	readonly agentChanges?: WorktreeChangesResult;
+	readonly prDiff?: PrDiffResult;
 	readonly ciStatus?: PrCiStatus;
 	readonly commentsSnapshot?: PrCommentsSnapshot;
 }

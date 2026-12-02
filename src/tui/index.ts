@@ -56,6 +56,7 @@ import {
 import {
 	nextThinkingLevel,
 	type AgentsFilterMode,
+	type ChangesSubMode,
 	type DetailSnapshot,
 	type DetailTab,
 	type EventLogEntry,
@@ -107,6 +108,7 @@ export {
 	nextThinkingLevel,
 	THINKING_LEVEL_CYCLE,
 	type AgentsFilterMode,
+	type ChangesSubMode,
 	type DetailSnapshot,
 	type DetailTab,
 	type EventLogEntry,
@@ -149,6 +151,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 	let mode: ViewMode = "table";
 	let detailTab: DetailTab = "findings";
+	let changesSubMode: ChangesSubMode = "pr-diff";
 	let filterMode: FilterMode = "all";
 	let statusFilter: StatusFilterMode = "all";
 	let repoFilter: string | undefined;
@@ -245,6 +248,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let detailQueued = false;
 	let changesSeq = 0;
 	let changesInFlightKey: string | undefined;
+	let prDiffSeq = 0;
+	let prDiffInFlightKey: string | undefined;
 	let spinnerTimer: NodeJS.Timeout | undefined;
 	let workingRefreshTimer: NodeJS.Timeout | undefined;
 	let spinnerFrame = 0;
@@ -485,6 +490,36 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		render();
 	};
 
+	const refreshPrDiff = async (targetKey?: string) => {
+		if (closed) return;
+		const key = targetKey ?? selectedRow()?.ref.key;
+		if (!key) return;
+		if (typeof options.shepherd.getPrDiff !== "function") return;
+		if (prDiffInFlightKey === key) return;
+		const seq = ++prDiffSeq;
+		prDiffInFlightKey = key;
+		try {
+			const { diff } = await options.shepherd.getPrDiff(key, undefined, BACKGROUND_CONTEXT);
+			if (closed || seq !== prDiffSeq) return;
+			const current = selectedRow();
+			if (current?.ref.key !== key) return;
+			const base = detail?.prKey === key ? detail : detailFor(current);
+			if (base) {
+				detail = { ...base, prDiff: diff };
+				render();
+			}
+		} catch (error) {
+			if (!closed && seq === prDiffSeq) {
+				statusMessage = `PR diff error: ${error instanceof Error ? error.message : String(error)}`;
+				render();
+			}
+		} finally {
+			if (prDiffInFlightKey === key) {
+				prDiffInFlightKey = undefined;
+			}
+		}
+	};
+
 	const refreshWorktreeChanges = async (targetKey?: string) => {
 		if (closed) return;
 		const key = targetKey ?? selectedRow()?.ref.key;
@@ -544,6 +579,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			if (selectedRow()?.ref.key !== targetKey) return;
 			const prevLive = detail?.prKey === targetKey ? detail.live : undefined;
 			const prevAgentChanges = detail?.prKey === targetKey ? detail.agentChanges : undefined;
+			const prevPrDiff = detail?.prKey === targetKey ? detail.prDiff : undefined;
 			detail = {
 				prKey: targetKey,
 				model: d.model,
@@ -555,6 +591,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				live: d.live ?? prevLive,
 				lastReviewedSha: d.state?.lastReviewedSha,
 				agentChanges: d.agentChanges ?? prevAgentChanges,
+				prDiff: prevPrDiff,
 				ciStatus: d.ciStatus,
 				commentsSnapshot: d.commentsSnapshot,
 			};
@@ -881,6 +918,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					(nextTextOffset) => {
 						textScrollOffset = nextTextOffset;
 					},
+					changesSubMode,
 				),
 			);
 		}
@@ -1801,6 +1839,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						textScrollOffset = 0;
 						render();
 						if (detailTab === "changes") {
+							void refreshPrDiff(current?.ref.key);
 							void refreshWorktreeChanges(current?.ref.key);
 						} else if (detailTab === "draft" && current && pendingApprovalFor(current)?.kind === "push") {
 							void refreshWorktreeChanges(current.ref.key);
@@ -1853,7 +1892,18 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						detailTab = "changes";
 						textScrollOffset = 0;
 						render();
+						void refreshPrDiff(current?.ref.key);
 						void refreshWorktreeChanges(current?.ref.key);
+						return;
+					}
+					if (str === "v" && detailTab === "changes") {
+						changesSubMode = changesSubMode === "pr-diff" ? "agent-edits" : "pr-diff";
+						textScrollOffset = 0;
+						statusMessage =
+							changesSubMode === "pr-diff" ? "Changes view: Full PR diff (base..head)" : "Changes view: Local agent edits";
+						render();
+						if (changesSubMode === "pr-diff") void refreshPrDiff(current?.ref.key);
+						else void refreshWorktreeChanges(current?.ref.key);
 						return;
 					}
 					if (str === "5") {
@@ -2009,6 +2059,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					void ensurePrWatch(current.ref.key);
 					render();
 					void refreshDetail();
+					void refreshPrDiff(current.ref.key);
 					void refreshWorktreeChanges(current.ref.key);
 					return;
 				}

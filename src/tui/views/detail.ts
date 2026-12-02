@@ -31,7 +31,7 @@ import {
 	wrapText,
 	YELLOW,
 } from "../ansi.ts";
-import type { DetailSnapshot, DetailTab } from "../types.ts";
+import type { ChangesSubMode, DetailSnapshot, DetailTab } from "../types.ts";
 
 export function renderDetailPane(
 	row: PrSummaryRow | undefined,
@@ -48,6 +48,7 @@ export function renderDetailPane(
 	height: number,
 	setFindingScroll: (next: number) => void,
 	setTextScroll?: (next: number) => void,
+	changesSubMode: ChangesSubMode = "pr-diff",
 ): string[] {
 	const lines: string[] = [];
 	if (!row || !detail) {
@@ -340,8 +341,59 @@ export function renderDetailPane(
 		}
 	} else if (tab === "changes") {
 		const changes = detail.agentChanges;
-		const diffLines: string[] = [];
-		if (!changes) {
+		const prDiff = detail.prDiff;
+		const prPill =
+			changesSubMode === "pr-diff" ? `${INVERSE}${BOLD} PR Diff ${RESET}` : `${DIM}PR Diff${RESET}`;
+		const agentCountBadge = changes?.hasChanges ? ` ${BRIGHT_GREEN}●${RESET}` : "";
+		const agentPill =
+			changesSubMode === "agent-edits"
+				? `${INVERSE}${BOLD} Agent Edits ${RESET}${agentCountBadge}`
+				: `${DIM}Agent Edits${RESET}${agentCountBadge}`;
+		const diffLines: string[] = [
+			`${prPill}  ${agentPill}   ${DIM}(press 'v' to switch · PgUp/PgDn to scroll)${RESET}`,
+		];
+
+		if (changesSubMode === "pr-diff") {
+			if (!prDiff) {
+				diffLines.push(`${DIM}Loading PR diff (${row.ref.baseRef}...${row.ref.headSha.slice(0, 8)})...${RESET}`);
+			} else {
+				const truncBadge = prDiff.truncated ? `  ${YELLOW}[truncated]${RESET}` : "";
+				diffLines.push(
+					`${CYAN}${BOLD}PR DIFF${RESET}  ${DIM}${prDiff.range}${RESET}${truncBadge}`,
+				);
+				if (prDiff.commits) {
+					const commitLines = prDiff.commits.split("\n").filter(Boolean);
+					diffLines.push(`${YELLOW}${BOLD}Commits (${commitLines.length}):${RESET}`);
+					for (const cl of commitLines.slice(0, 12)) {
+						diffLines.push(`  ${DIM}${cl}${RESET}`);
+					}
+					if (commitLines.length > 12) {
+						diffLines.push(`  ${DIM}... +${commitLines.length - 12} more commit(s)${RESET}`);
+					}
+				}
+				if (prDiff.changedFiles) {
+					diffLines.push(`${BOLD}Changed files:${RESET}`);
+					for (const stLine of prDiff.changedFiles.split("\n")) {
+						diffLines.push(`  ${DIM}${stLine}${RESET}`);
+					}
+				}
+				if (prDiff.excludedFiles && prDiff.excludedFiles.length > 0) {
+					diffLines.push(
+						`${YELLOW}Omitted lockfiles/generated (${prDiff.excludedFiles.length}):${RESET} ${DIM}${prDiff.excludedFiles.join(", ")}${RESET}`,
+					);
+				}
+				if (prDiff.diff.trim().length > 0) {
+					diffLines.push(`${DIM}${"─".repeat(Math.min(60, cols - 2))}${RESET}`);
+					for (const rawLine of prDiff.diff.split("\n")) {
+						diffLines.push(colorizeDiffLine(rawLine));
+					}
+				} else if (!row.ref.worktreePath) {
+					diffLines.push(`${DIM}No local worktree yet (queued PR). Press 'r' to start review and checkout worktree.${RESET}`);
+				} else {
+					diffLines.push(`${DIM}No diff hunks to display.${RESET}`);
+				}
+			}
+		} else if (!changes) {
 			diffLines.push(`${DIM}Loading worktree changes...${RESET}`);
 		} else {
 			const badge =
