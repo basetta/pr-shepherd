@@ -107,11 +107,13 @@ ignore_authors = ["dependabot[bot]", "renovate[bot]"]
 # include_labels = []
 ignore_labels = ["wip", "do-not-review"]
 
-# Optional: per-repository overrides (model, thinking_level, post_comments, filters)
+# Optional: per-repository overrides (model, thinking_level, post_comments, review_prompt, filters)
 [repo."acme/critical-api"]
 model = "anthropic/claude-opus-4-6"
 thinking_level = "high"
 post_comments = false
+# review_prompt_file = "~/.config/pr-shepherd/critical-api.md"
+# review_prompt = "Focus on authz boundaries and backwards compatibility."
 [repo."acme/critical-api".filters]
 auto_review = true
 include_labels = ["needs-review"]
@@ -131,6 +133,8 @@ context_window = 200000
 max_tokens = 16384
 # cost = { input = 3, output = 15, cache_read = 0.3, cache_write = 3.75 }  # optional; auto-inferred if omitted
 ```
+
+You can also drop custom review instructions in **`~/.config/pr-shepherd/prompt.md`** (auto-loaded when present) or set top-level / per-repo `review_prompt` or `review_prompt_file` in `config.toml` — these are appended as a `custom_review_instructions` section in the reviewer's system prompt.
 
 You can also toggle GitHub PR commenting live at any time via `C` in the TUI or `config comments on|off` in the REPL (persisted in SQLite). Precedence is **CLI flags > Environment variables > `config.toml` > Defaults**. If you customize `db_path` without setting `worktrees_dir`, worktrees are placed in a `worktrees/` folder next to your SQLite DB.
 
@@ -155,16 +159,17 @@ You can also toggle GitHub PR commenting live at any time via `C` in the TUI or 
 | `--pi-agent-dir <dir>` | `PI_CODING_AGENT_DIR` | `~/.pi/agent` | Directory containing Pi `settings.json` / `models.json` / `auth.json` |
 | `--skip-preflight` | — | `false` | Skip interactive startup preflight prompt on auth/repo/model errors |
 | `--repl` | — | `false` | Launch in text REPL mode instead of TUI |
+| — | `PR_SHEPHERD_EDITOR` | `$VISUAL` / `$EDITOR` / `cursor` / `code` / `vi` | Editor used when opening a finding's `file:line` (`O` in TUI) |
 | — | `PR_SHEPHERD_APPROVAL_TTL_MS` | `86400000` (24h) | Timeout for parked review/push approvals |
 
 ## Interactive TUI
 
 The TUI opens to a live, responsive PR table (with color-coded PR `AGE`, `[DRAFT]`/`[💬 new]` badges, and an interactive filter bar) and switches into a 6-tab PR inspector (`Enter`):
 
-1. **`1:Findings`** — Structured findings list + scrollable detail box with `Your reply:` and `Agent reply:`
-2. **`2:Approval`** — Parked GitHub review (including inline comments) or git push / force-push preview (`e` edits in `$EDITOR`)
+1. **`1:Findings`** — Structured findings list + scrollable detail box with `Your reply:` and `Agent reply:` (`O` opens `file:line` in your editor, `y` copies Markdown, `P` drafts a focused GitHub comment)
+2. **`2:Approval`** — Parked GitHub review (including inline comments) or git push / force-push preview (`e` edits in `$EDITOR`, `y` copies draft)
 3. **`3:Live`** — Streaming agent thinking, active tool calls, and compact conversation transcript
-4. **`4:Changes`** — Unpushed agent commits and colorized worktree `git diff`
+4. **`4:Changes`** — Full colorized PR diff (`base..head`, omitting noisy lockfiles) and local unpushed agent edits — press `v` to toggle between **PR Diff** and **Agent Edits**
 5. **`5:CI`** — Check statuses and failing GitHub Actions job logs (`w` sends failures to the agent)
 6. **`6:Comments`** — GitHub issue comments, reviews, and inline review threads (`6` refreshes)
 
@@ -221,11 +226,13 @@ Press `?` from any screen to open the centered, context-aware Help overlay with 
 | `PgUp` / `PgDn` (`u` / `Space`, `[` / `]`) | Scroll finding detail/reply, approval draft, diff, CI logs, comments, events, or transcript |
 | `1`–`7` / `Tab` / `Shift+Tab` / `v` | Filter PR table (`All` / `Attn` / `Active` / `CI-Fail` / `Ready` / `Human` / `Bots`) |
 | `t` / `R` / `S` / `/` | Cycle status filter / Cycle repo filter / Cycle sort / Live token search |
-| `d` | Cycle finding status (`open` → `dismissed` → `resolved`) |
+| `d` / `O` | Cycle finding status (`open` → `dismissed` → `resolved`) / Open finding `file:line` (or PR worktree) in `$EDITOR` / Cursor |
+| `y` / `Y` | Copy selected finding Markdown, approval draft, or PR URL / Copy full PR review Markdown to clipboard |
+| `P` | Draft an approval-gated GitHub review (for selected finding in `1:Findings`, or the whole PR) even when `post_comments = false` |
 | `a` / `e` / `x` | Approve parked review/push (or approve PR on GitHub) / Edit parked approval in `$EDITOR` / Reject with feedback |
 | `U` / `G` / `c` | Rebase PR onto `main`/`master` (with confirmation prompt) / Merge PR / Close PR |
 | `K` / `X` | Abort active agent run or parked approval / Discard uncommitted worktree edits |
-| `D` / `i` | Jump directly to Changes diff / Refresh & view CI checks (`w` in CI tab fixes CI) |
+| `D` / `v` / `i` | Jump directly to Changes diff (`v` toggles PR Diff vs Agent Edits) / Refresh & view CI checks (`w` in CI tab fixes CI) |
 | `s` / `f` / `r` / `o` | Steer agent / Fork isolated question / Re-run review / Open PR in browser |
 | `g` / `L` / `N` / `C` / `T` | Agents & Cost dashboard / Event log / Toggle desktop & bell notifications / Toggle GitHub comments / Cycle thinking level |
 | `+` / `-` / `p` | Add watched repo / Remove watched repo / Poll now |
@@ -248,6 +255,7 @@ diff <pr> | ci <pr> | fix-ci <pr>           Inspect agent changes & CI logs
 comments <pr> | export <pr> [file.md]       View GitHub comments or export review Markdown
 approvals | approve <id> | reject <id> [fb] Decide parked review/push approvals
 approve-pr <pr> [comment]                   Directly approve PR on GitHub
+draft-review <pr> [f-N] [instruction]       Draft an approval-gated GitHub review (even with post_comments=false)
 rebase <pr> [branch] [--agent-on-conflict]  Rebase PR onto base/main/master & force-push with lease
 merge <pr> [--squash|--rebase|--merge] [--auto] [--delete-branch]
 close <pr> [comment] [--delete-branch]      Close PR on GitHub

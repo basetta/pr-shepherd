@@ -19,7 +19,13 @@ import {
 	summarizeStatusCheckRollup,
 	type GitHubAdapter,
 } from "../src/git.ts";
-import { copyToClipboard, resetNotificationDedupeCache, sendDesktopNotification } from "../src/notify.ts";
+import {
+	buildEditorInvocation,
+	copyToClipboard,
+	resetNotificationDedupeCache,
+	resolveWorktreeFilePath,
+	sendDesktopNotification,
+} from "../src/notify.ts";
 import { extractLiveDetail, PrShepherd, resolvePrUrl, summarizeUsageState } from "../src/shepherd.ts";
 import { createTempGitRepo, waitUntil } from "./helpers.ts";
 
@@ -492,6 +498,58 @@ test("copyToClipboard supports darwin pbcopy, linux fallback chain, and error re
 	});
 	assert.equal(failRes.ok, false);
 	assert.match(failRes.error ?? "", /wl-copy, xclip, xsel/);
+});
+
+test("resolveWorktreeFilePath blocks path traversal and buildEditorInvocation supports GUI and terminal editors", () => {
+	const wt = "/tmp/wt-pr-1";
+	assert.equal(resolveWorktreeFilePath(wt, "src/index.ts", () => true), path.resolve(wt, "src/index.ts"));
+	assert.equal(resolveWorktreeFilePath(wt, "../secrets.txt", () => true), undefined);
+	assert.equal(resolveWorktreeFilePath(wt, "/etc/passwd", () => true), undefined);
+	// Strips git b/ prefix if only the stripped file exists
+	assert.equal(
+		resolveWorktreeFilePath(wt, "b/src/index.ts", (p) => p === path.resolve(wt, "src/index.ts")),
+		path.resolve(wt, "src/index.ts"),
+	);
+
+	const cursorInv = buildEditorInvocation("/tmp/wt-pr-1/src/index.ts", 42, {
+		env: { PR_SHEPHERD_EDITOR: "cursor" },
+	});
+	assert.equal(cursorInv.mode, "gui");
+	assert.equal(cursorInv.cmd, "cursor");
+	assert.deepEqual(cursorInv.args, ["-g", "/tmp/wt-pr-1/src/index.ts:42"]);
+
+	const zedInv = buildEditorInvocation("/tmp/wt-pr-1/src/index.ts", 15, {
+		env: { VISUAL: "zed" },
+	});
+	assert.equal(zedInv.mode, "gui");
+	assert.deepEqual(zedInv.args, ["/tmp/wt-pr-1/src/index.ts:15"]);
+
+	const ideaInv = buildEditorInvocation("/tmp/wt-pr-1/src/index.ts", 7, {
+		env: { EDITOR: "webstorm" },
+	});
+	assert.equal(ideaInv.mode, "gui");
+	assert.deepEqual(ideaInv.args, ["--line", "7", "/tmp/wt-pr-1/src/index.ts"]);
+
+	const nvimInv = buildEditorInvocation("/tmp/wt-pr-1/src/index.ts", 99, {
+		env: { EDITOR: "nvim -u NONE" },
+	});
+	assert.equal(nvimInv.mode, "terminal");
+	assert.equal(nvimInv.cmd, "nvim");
+	assert.deepEqual(nvimInv.args, ["-u", "NONE", "+99", "/tmp/wt-pr-1/src/index.ts"]);
+
+	const hxInv = buildEditorInvocation("/tmp/wt-pr-1/src/index.ts", 12, {
+		env: { EDITOR: "hx" },
+	});
+	assert.equal(hxInv.mode, "terminal");
+	assert.deepEqual(hxInv.args, ["/tmp/wt-pr-1/src/index.ts:12"]);
+
+	// Auto-detects cursor when env vars are unset
+	const autoInv = buildEditorInvocation("/tmp/wt-pr-1/src/index.ts", 3, {
+		env: {},
+		hasBinary: (cmd) => cmd === "cursor",
+	});
+	assert.equal(autoInv.cmd, "cursor");
+	assert.equal(autoInv.mode, "gui");
 });
 
 test("parsePrCommentsSnapshot merges issue comments, reviews, and inline comments chronologically", () => {

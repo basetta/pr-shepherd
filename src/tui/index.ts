@@ -17,7 +17,13 @@ import type {
 } from "@earendil-works/pi-durable";
 import { collectAvailableModels, type SelectableModel } from "../config.ts";
 import { formatApprovalMarkdown, formatFindingMarkdown } from "../export.ts";
-import { copyToClipboard, sendDesktopNotification } from "../notify.ts";
+import {
+	buildEditorInvocation,
+	copyToClipboard,
+	resolveWorktreeFilePath,
+	sendDesktopNotification,
+	spawnDetachedEditor,
+} from "../notify.ts";
 import {
 	summarizeTaskActivity,
 	type AgentActivity,
@@ -1024,6 +1030,46 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				syncActivityTimers();
 				void refreshData();
 			});
+	};
+
+	const openPathInEditor = (targetPath: string, displayLabel: string, line?: number) => {
+		const invocation = buildEditorInvocation(targetPath, line);
+		if (invocation.mode === "gui") {
+			void spawnDetachedEditor(invocation)
+				.then(() => {
+					statusMessage = `${GREEN}Opened ${displayLabel} in ${invocation.label}.${RESET}`;
+					render();
+				})
+				.catch((err) => {
+					statusMessage = `${RED}Could not open ${invocation.label}: ${err instanceof Error ? err.message : String(err)}${RESET}`;
+					render();
+				});
+			return;
+		}
+
+		// Terminal editor: suspend raw mode & alternate screen cleanly, then restore.
+		if (input.isTTY) input.setRawMode(false);
+		output.write(`${ESC}[?25h${ESC}[?1049l`);
+		let editorErr: string | undefined;
+		try {
+			const res = spawnSync(invocation.cmd, [...invocation.args], { stdio: "inherit" });
+			if (res.error) {
+				editorErr = res.error.message;
+			} else if (res.status !== 0 && res.status !== null) {
+				editorErr = `${invocation.cmd} exited with status ${res.status}`;
+			}
+		} catch (e) {
+			editorErr = e instanceof Error ? e.message : String(e);
+		} finally {
+			output.write(`${ESC}[?1049h${ESC}[?25l`);
+			if (input.isTTY) input.setRawMode(true);
+			input.resume();
+		}
+
+		statusMessage = editorErr
+			? `${RED}Editor error: ${editorErr}${RESET}`
+			: `${GREEN}Closed ${invocation.label} (${displayLabel}).${RESET}`;
+		render();
 	};
 
 	const editPendingApprovalInEditor = (pending: PendingApproval) => {
@@ -2054,6 +2100,34 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							return;
 						}
 					}
+					if (str === "O" && detailTab === "findings" && current && curDetailForAction?.findings[selectedFindingIndex]) {
+						const finding = curDetailForAction.findings[selectedFindingIndex]!;
+						const worktreePath = current.state?.worktreePath || current.ref.worktreePath;
+						if (!worktreePath || !fs.existsSync(worktreePath)) {
+							statusMessage = `${YELLOW}Worktree not prepared yet for ${current.ref.key} — start a review first (r).${RESET}`;
+							render();
+							return;
+						}
+						if (!finding.file) {
+							const inv = buildEditorInvocation(worktreePath);
+							if (inv.mode === "gui") {
+								openPathInEditor(worktreePath, current.ref.key);
+							} else {
+								statusMessage = `${YELLOW}Finding ${finding.id} has no file path; open a file-anchored finding or set PR_SHEPHERD_EDITOR=cursor.${RESET}`;
+								render();
+							}
+							return;
+						}
+						const absPath = resolveWorktreeFilePath(worktreePath, finding.file);
+						if (!absPath || !fs.existsSync(absPath)) {
+							statusMessage = `${RED}File not found in worktree: ${finding.file}${RESET}`;
+							render();
+							return;
+						}
+						const locLabel = finding.line ? `${finding.file}:${finding.line}` : finding.file;
+						openPathInEditor(absPath, locLabel, finding.line);
+						return;
+					}
 					if (str === "P" && detailTab === "findings" && current && curDetailForAction?.findings[selectedFindingIndex]) {
 						const finding = curDetailForAction.findings[selectedFindingIndex]!;
 						runAsyncAction(`Drafting approval-gated GitHub review for ${finding.id} on ${current.ref.key}...`, async () => {
@@ -2093,6 +2167,23 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						const res = await options.shepherd.draftReviewForPr(current.ref.key, undefined, BACKGROUND_CONTEXT);
 						return `${CYAN}Agent drafting GitHub review for ${res.ref.key} (${res.mode}) — check 2:Approval to approve/edit.${RESET}`;
 					});
+					return;
+				}
+
+				if (str === "O") {
+					const worktreePath = current.state?.worktreePath || current.ref.worktreePath;
+					if (!worktreePath || !fs.existsSync(worktreePath)) {
+						statusMessage = `${YELLOW}Worktree not prepared yet for ${current.ref.key} — start a review first (r).${RESET}`;
+						render();
+						return;
+					}
+					const inv = buildEditorInvocation(worktreePath);
+					if (inv.mode === "gui") {
+						openPathInEditor(worktreePath, current.ref.key);
+					} else {
+						statusMessage = `${YELLOW}Open a file-anchored finding in 1:Findings with O (or set PR_SHEPHERD_EDITOR=cursor to open the worktree folder).${RESET}`;
+						render();
+					}
 					return;
 				}
 

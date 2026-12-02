@@ -132,11 +132,11 @@ const RIGHT_HELP_SECTIONS: readonly HelpSection[] = [
 		entries: [
 			{ key: "Tab / 1–6", desc: "Findings/Appr/Live/Changes/CI/Comments" },
 			{ key: "Enter / w", desc: "Answer or ask about finding (Tab 1)" },
-			{ key: "d", desc: "Finding status (open→dismiss→resolve)" },
+			{ key: "d / O", desc: "Finding status / Open file:line in editor" },
+			{ key: "y / Y", desc: "Copy finding/draft/URL / Full Markdown" },
 			{ key: "e", desc: "Edit parked approval in $EDITOR (Tab 2)" },
-			{ key: "D", desc: "Jump to Changes / git diff (Tab 4)" },
-			{ key: "i", desc: "Refresh & view CI logs (Tab 5; w fixes)" },
-			{ key: "6", desc: "Open / refresh GitHub comments (Tab 6)" },
+			{ key: "D / v", desc: "Changes tab / Toggle PR diff vs agent" },
+			{ key: "i / 6", desc: "CI logs (w fixes) / GitHub comments" },
 		],
 	},
 	{
@@ -144,11 +144,11 @@ const RIGHT_HELP_SECTIONS: readonly HelpSection[] = [
 		title: "PR & AGENT ACTIONS",
 		activeIn: ["table", "detail", "agents"],
 		entries: [
-			{ key: "a", desc: "Approve review/push (or PR on GitHub)", accent: "green" },
-			{ key: "x", desc: "Reject parked approval with feedback" },
+			{ key: "a / x", desc: "Approve (review/push/PR) / Reject", accent: "green" },
+			{ key: "P", desc: "Draft approval-gated GH review/comment", accent: "cyan" },
 			{ key: "r", desc: "Queue or retry PR review" },
 			{ key: "s / f", desc: "Steer agent / Fork isolated question" },
-			{ key: "o", desc: "Open PR in web browser" },
+			{ key: "o / O", desc: "Open PR in browser / Open in editor" },
 			{ key: "U / G / c", desc: "Rebase onto base / Merge / Close PR" },
 			{ key: "K / X", desc: "Abort active run / Reset local edits" },
 		],
@@ -390,9 +390,9 @@ export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boo
 	}
 	const extra =
 		tab === "findings"
-			? "Enter/w:answer  Space/u:scroll  d:status  "
+			? "Enter/w:answer  O:editor  y:copy  P:draft-gh  d:status  "
 			: tab === "draft" && hasApproval
-				? "e:edit($EDITOR)  PgUp/PgDn:scroll  "
+				? "e:edit($EDITOR)  y:copy  PgUp/PgDn:scroll  "
 				: tab === "changes"
 					? "v:pr-diff/agent-edits  PgUp/PgDn:scroll  "
 					: tab === "ci"
