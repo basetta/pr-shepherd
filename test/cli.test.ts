@@ -190,6 +190,7 @@ test("CLI one-shot subcommands: status --json, approvals --json, gc --json, and 
 					pollIntervalMs: 60 * 60 * 1000,
 					approvalTtlMs: 24 * 60 * 60 * 1000,
 					includeDrafts: false,
+					postComments: true,
 					model: { provider: "faux", modelId: "m1" },
 					initialRepos: [repoPath],
 				},

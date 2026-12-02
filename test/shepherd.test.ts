@@ -89,6 +89,7 @@ test("PR Shepherd: durable review, crash/restart across approval gate, approval 
 			pollIntervalMs: 60 * 60 * 1000,
 			approvalTtlMs: 24 * 60 * 60 * 1000,
 			includeDrafts: false,
+			postComments: true,
 			model: { provider: "faux", modelId: "reviewer-1" },
 			initialRepos: [repoPath],
 		};
@@ -319,6 +320,7 @@ test("PR Shepherd: rejecting an approval blocks posting and sends feedback back 
 					pollIntervalMs: 60 * 60 * 1000,
 					approvalTtlMs: 24 * 60 * 60 * 1000,
 					includeDrafts: false,
+					postComments: true,
 					model: { provider: "faux", modelId: "reviewer-1" },
 					initialRepos: [repoPath],
 				},
@@ -766,6 +768,7 @@ test("PR Shepherd: stale approval auto-dismisses on new commit, steer wakes park
 					pollIntervalMs: 60 * 60 * 1000,
 					approvalTtlMs: 24 * 60 * 60 * 1000,
 					includeDrafts: false,
+					postComments: true,
 					model: { provider: "faux", modelId: "reviewer-1" },
 					initialRepos: [repoPath],
 				},
@@ -938,6 +941,7 @@ test("PR Shepherd: inline comments, edited approval overrides, repo AGENTS.md, r
 					pollIntervalMs: 60 * 60 * 1000,
 					approvalTtlMs: 24 * 60 * 60 * 1000,
 					includeDrafts: false,
+					postComments: true,
 					maxConcurrentReviews: 1,
 					model: { provider: "faux", modelId: "reviewer-1" },
 					initialRepos: [repoPath],
@@ -1028,6 +1032,13 @@ test("PR Shepherd: XDG TOML config (db_path, post_comments) and local-only mode 
 		assert.equal(loaded.data.pollIntervalMs, 45_000);
 		assert.equal(loaded.data.maxConcurrentReviews, 5);
 		assert.equal(loaded.data.notify, true);
+
+		// Default config without config.toml keeps postComments disabled (local-only)
+		const parsedDefault = parseCliConfig([], { XDG_CONFIG_HOME: path.join(tmpDir, "empty-xdg") }, undefined, undefined, {
+			cwd: tmpDir,
+		});
+		assert.equal(parsedDefault.config.postComments, false);
+		assert.equal(parsedDefault.config.explicitPostComments, false);
 
 		// parseCliConfig loads XDG config.toml and lets CLI flags override it
 		const parsedFromToml = parseCliConfig([], { XDG_CONFIG_HOME: xdgDir }, undefined, undefined, { cwd: tmpDir });

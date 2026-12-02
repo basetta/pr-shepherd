@@ -13,7 +13,7 @@ export function buildReviewPrompt(pr: {
 	readonly postComments?: boolean;
 }): string {
 	const shortSha = pr.headSha.slice(0, 8);
-	const allowComments = pr.postComments !== false;
+	const allowComments = pr.postComments === true;
 	if (pr.previousSha && pr.previousSha !== pr.headSha) {
 		return [
 			`New commits arrived on PR #${pr.number} (${pr.ownerRepo}): "${pr.title}".`,

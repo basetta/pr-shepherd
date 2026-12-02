@@ -47,7 +47,7 @@ Options:
   -r, --repo <path>          Local git repository to watch (repeatable)
   --db <path>                SQLite database path (default: .pr-shepherd/shepherd.sqlite)
   --worktrees <dir>          Directory for isolated PR git worktrees
-  --comment / --no-comment   Enable or disable GitHub PR review commenting
+  --comment / --no-comment   Enable or disable GitHub PR review commenting (default: disabled / local-only)
   --auto-review / --no-auto-review
                              Auto-review newly discovered PRs or track them as queued
   --poll-ms <ms>             GitHub PR polling interval in ms (default: 60000)

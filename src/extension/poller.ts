@@ -405,7 +405,7 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 							headRef: pr.headRefName,
 							headSha: pr.headRefOid,
 							previousSha,
-							postComments: options.postComments ? options.postComments(repo.ownerRepo) : true,
+							postComments: options.postComments ? options.postComments(repo.ownerRepo) : false,
 						});
 
 						await conv.submit(

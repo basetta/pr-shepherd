@@ -123,6 +123,7 @@ test("PR Shepherd: answering a finding wakes parked approval, preserves userResp
 					pollIntervalMs: 60 * 60 * 1000,
 					approvalTtlMs: 24 * 60 * 60 * 1000,
 					includeDrafts: false,
+					postComments: true,
 					model: { provider: "faux", modelId: "reviewer-1" },
 					initialRepos: [repoPath],
 				},

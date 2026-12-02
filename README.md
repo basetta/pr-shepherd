@@ -9,7 +9,7 @@ Each open pull request gets its own persistent conversation thread and isolated 
 ## Features
 
 - **Durable per-PR conversations**: Reviews persist across force-pushes and new commits — the agent reviews incremental diffs, avoids re-raising resolved findings, and resumes cleanly after restarts.
-- **Human-gated external actions**: Posting GitHub reviews (`post_github_review`, including inline line-level comments) and pushing commits (`push_pr_changes`, including `--force-with-lease` after rebases) park on durable approval gates until you approve, edit in `$EDITOR`, or reject with feedback. Direct `git push` via `bash` is blocked.
+- **Local-only by default & human-gated external actions**: By default (`post_comments = false`), reviews stay strictly local in `1:Findings` and agents never draft or post GitHub comments. When enabled (`--comment`, `post_comments = true`, or `C` in the TUI), posting GitHub reviews (`post_github_review`, including inline line-level comments) and pushing commits (`push_pr_changes`, including `--force-with-lease` after rebases) always park on durable approval gates until you approve, edit in `$EDITOR`, or reject with feedback. Direct `git push` and mutating `gh` commands via `bash` are blocked.
 - **Structured Findings & Q&A**: Track findings (`critical`, `major`, `minor`, `question`) with inline `Your reply:` / `Agent reply:` threads directly in the Findings pane. Answering one finding evaluates all open findings/questions on the PR and can resolve/dismiss any addressed item.
 - **Interactive filtering, status & live token search**: Filter PRs via numbered pills (`1`–`7`), cycle exact review status (`t`) or repository (`R`), sort by age/activity/findings/status (`S`), and live-filter as you type (`/`) with tokens (`status:`, `repo:`, `@author`, `ci:`, `label:`, `is:draft|bot|human|unread|stalled`, `-negate`).
 - **GitHub comments & unread detection**: Polls comment and review counts even when the HEAD SHA hasn't changed, flags unread `[💬 new]` PRs in the table & Attention filter, and displays issue comments, reviews, and inline threads in the `6:Comments` tab.
@@ -77,8 +77,8 @@ Example `config.toml`:
 db_path = "~/.local/share/pr-shepherd/shepherd.sqlite"
 worktrees_dir = "~/.local/share/pr-shepherd/worktrees"
 
-# Set to false for local-only reviews (disables post_github_review drafts/comments)
-post_comments = true
+# Local-only reviews by default (disables post_github_review). Set to true to enable approval-gated GitHub comments.
+post_comments = false
 
 poll_interval_ms = 60000
 approval_ttl_ms = 86400000
@@ -144,7 +144,7 @@ You can also toggle GitHub PR commenting live at any time via `C` in the TUI or 
 | `--repo, -r <path>` | — | — | Local git repo path to watch (repeatable) |
 | `--db <path>` | `PR_SHEPHERD_DB` | `.pr-shepherd/shepherd.sqlite` | SQLite database path |
 | `--worktrees <dir>` | `PR_SHEPHERD_WORKTREES_DIR` | `.pr-shepherd/worktrees` | Directory for isolated PR git worktrees |
-| `--no-comment` / `--comment` | `PR_SHEPHERD_POST_COMMENTS` (`0`/`1`) | `true` | Disable or enable GitHub PR review commenting (`post_github_review`) |
+| `--comment` / `--no-comment` | `PR_SHEPHERD_POST_COMMENTS` (`0`/`1`) | `false` | Enable or disable approval-gated GitHub PR review commenting (`post_github_review`) |
 | `--poll-ms <ms>` | `PR_SHEPHERD_POLL_MS` | `60000` | GitHub PR polling interval in ms |
 | `--max-concurrency <n>` | `PR_SHEPHERD_MAX_CONCURRENCY` | `3` | Max concurrent active PR reviews |
 | `--include-drafts` | `PR_SHEPHERD_INCLUDE_DRAFTS=1` | `false` | Also track and review draft PRs |

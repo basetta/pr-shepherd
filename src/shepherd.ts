@@ -482,7 +482,7 @@ export class PrShepherd {
 		const storage = options.storage ?? (await openSqliteAtPath(options.config.dbPath));
 		const defaultModelRef = { current: options.config.model };
 		const thinkingLevelRef = { current: options.config.thinkingLevel };
-		const postCommentsRef = { current: options.config.postComments ?? true };
+		const postCommentsRef = { current: options.config.postComments ?? false };
 		const configSources: {
 			model: ConfigValueSource;
 			thinkingLevel: ConfigValueSource;

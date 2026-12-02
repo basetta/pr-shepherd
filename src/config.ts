@@ -713,7 +713,7 @@ export function writeStarterConfig(
 	}
 	const dbPath = current?.dbPath ?? ".pr-shepherd/shepherd.sqlite";
 	const worktreesDir = current?.worktreesDir ?? ".pr-shepherd/worktrees";
-	const postComments = current?.postComments ?? true;
+	const postComments = current?.postComments ?? false;
 	const pollIntervalMs = current?.pollIntervalMs ?? 60_000;
 	const approvalTtlMs = current?.approvalTtlMs ?? 24 * 60 * 60 * 1000;
 	const includeDrafts = current?.includeDrafts ?? false;
@@ -766,7 +766,7 @@ export function writeStarterConfig(
 		`worktrees_dir = ${tomlQuote(worktreesDir)}`,
 		"",
 		"# Whether the agent should draft/post review comments on GitHub PRs.",
-		"# Set to false for local-only reviews (disables post_github_review).",
+		"# Default is false (local-only reviews). Set to true to enable approval-gated post_github_review.",
 		`post_comments = ${postComments}`,
 		"",
 		"# Polling & review execution settings",
@@ -908,7 +908,7 @@ export function parseCliConfig(
 		worktreesExplicit = true;
 	}
 
-	let postComments = true;
+	let postComments = false;
 	let explicitPostComments = false;
 	let postCommentsSource: ConfigValueSource = "auto";
 	if (typeof file.postComments === "boolean") {
