@@ -26,6 +26,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import {
 	mergePrFilters,
 	resolveRepoOverride,
+	resolveRepoReviewPrompt,
 	type ConfigValueSource,
 	type PrFilterConfig,
 	type RepoOverrideConfig,
@@ -522,6 +523,7 @@ export class PrShepherd {
 				return ov?.thinkingLevel ?? thinkingLevelRef.current;
 			},
 			appendSystem: options.config.appendSystem,
+			reviewPrompt: (ownerRepo) => resolveRepoReviewPrompt(options.config, ownerRepo),
 			onEvent: options.onEvent,
 			getWorkingCount: async (ctx) => {
 				const h = harnessRef.current;

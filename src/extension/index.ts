@@ -34,6 +34,10 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions): 
 				const state = await input.read.snapshot(PrStateDoc, input.conversationId, context);
 				return buildReviewRubric(options.postComments ? options.postComments(state?.ownerRepo) : false);
 			}),
+			section("custom_review_instructions", async (input, context) => {
+				const state = await input.read.snapshot(PrStateDoc, input.conversationId, context);
+				return options.reviewPrompt?.(state?.ownerRepo) || undefined;
+			}),
 			section("style_guidelines", () => options.appendSystem || undefined),
 			section("pr_context", async (input, context) => {
 				const state = await input.read.snapshot(PrStateDoc, input.conversationId, context);

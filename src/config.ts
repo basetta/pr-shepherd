@@ -37,6 +37,8 @@ export interface RepoOverrideConfig {
 	readonly thinkingLevel?: ModelThinkingLevel;
 	readonly postComments?: boolean;
 	readonly filters?: PrFilterConfig;
+	readonly reviewPrompt?: string;
+	readonly reviewPromptFile?: string;
 }
 
 export function resolveRepoOverride(
@@ -45,6 +47,17 @@ export function resolveRepoOverride(
 ): RepoOverrideConfig | undefined {
 	if (!overrides || !ownerRepo) return undefined;
 	return overrides[ownerRepo.trim().toLowerCase()];
+}
+
+export function resolveRepoReviewPrompt(
+	config: { readonly reviewPrompt?: string; readonly repoOverrides?: Readonly<Record<string, RepoOverrideConfig>> },
+	ownerRepo: string | undefined,
+): string | undefined {
+	const parts: string[] = [];
+	if (config.reviewPrompt?.trim()) parts.push(config.reviewPrompt.trim());
+	const ov = resolveRepoOverride(config.repoOverrides, ownerRepo);
+	if (ov?.reviewPrompt?.trim()) parts.push(ov.reviewPrompt.trim());
+	return parts.length > 0 ? parts.join("\n\n") : undefined;
 }
 
 export function mergePrFilters(
@@ -78,6 +91,8 @@ export interface ShepherdConfigFile {
 	readonly providers?: Record<string, PiProviderConfig>;
 	readonly piAgentDir?: string;
 	readonly repos?: readonly string[];
+	readonly reviewPrompt?: string;
+	readonly reviewPromptFile?: string;
 }
 
 export type ConfigValueSource = "cli" | "env" | "config.toml" | "pi" | "sqlite (persisted override)" | "auto";
@@ -110,6 +125,8 @@ export interface ShepherdConfig {
 	readonly enabledModels?: readonly string[];
 	readonly customProviders?: readonly string[];
 	readonly appendSystem?: string;
+	readonly reviewPrompt?: string;
+	readonly reviewPromptPath?: string;
 	readonly initialRepos: readonly string[];
 	readonly piAgentDir?: string;
 }
@@ -245,6 +262,10 @@ export function defaultUserConfigPath(env: NodeJS.ProcessEnv = process.env): str
 	const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
 	const base = xdgConfigHome ? expandHomePath(xdgConfigHome) : path.join(os.homedir(), ".config");
 	return path.join(base, "pr-shepherd", "config.toml");
+}
+
+export function defaultUserPromptPath(env: NodeJS.ProcessEnv = process.env): string {
+	return path.join(path.dirname(defaultUserConfigPath(env)), "prompt.md");
 }
 
 function normalizeProviderModel(entry: unknown): PiModelConfig | undefined {
@@ -534,6 +555,13 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 	const repoOverrides = normalizeRepoOverridesTable(raw.repo);
 	const piAgentDir = pickString(raw.pi_agent_dir, raw.piAgentDir);
 	const repos = pickStringArray(raw.repos);
+	const reviewPrompt = pickString(raw.review_prompt, raw.reviewPrompt, review?.review_prompt, review?.reviewPrompt);
+	const reviewPromptFile = pickString(
+		raw.review_prompt_file,
+		raw.reviewPromptFile,
+		review?.review_prompt_file,
+		review?.reviewPromptFile,
+	);
 
 	return {
 		...(dbPath !== undefined ? { dbPath } : {}),
@@ -553,6 +581,8 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		...(providers !== undefined ? { providers } : {}),
 		...(piAgentDir !== undefined ? { piAgentDir } : {}),
 		...(repos !== undefined ? { repos } : {}),
+		...(reviewPrompt !== undefined ? { reviewPrompt } : {}),
+		...(reviewPromptFile !== undefined ? { reviewPromptFile } : {}),
 	};
 }
 
@@ -585,6 +615,8 @@ function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideC
 		const thinkingLevel =
 			rawThinking && VALID_THINKING_LEVELS.has(rawThinking) ? (rawThinking as ModelThinkingLevel) : undefined;
 		const postComments = pickBool(entry.post_comments, entry.postComments);
+		const reviewPrompt = pickString(entry.review_prompt, entry.reviewPrompt);
+		const reviewPromptFile = pickString(entry.review_prompt_file, entry.reviewPromptFile);
 
 		const autoReview = pickBool(
 			filtersTable?.auto_review,
@@ -631,12 +663,21 @@ function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideC
 					}
 				: undefined;
 
-		if (model !== undefined || thinkingLevel !== undefined || postComments !== undefined || filters !== undefined) {
+		if (
+			model !== undefined ||
+			thinkingLevel !== undefined ||
+			postComments !== undefined ||
+			filters !== undefined ||
+			reviewPrompt !== undefined ||
+			reviewPromptFile !== undefined
+		) {
 			result[ownerRepoKey.trim().toLowerCase()] = {
 				...(model !== undefined ? { model } : {}),
 				...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
 				...(postComments !== undefined ? { postComments } : {}),
 				...(filters !== undefined ? { filters } : {}),
+				...(reviewPrompt !== undefined ? { reviewPrompt } : {}),
+				...(reviewPromptFile !== undefined ? { reviewPromptFile } : {}),
 			};
 		}
 	};
@@ -1069,6 +1110,40 @@ export function parseCliConfig(
 				}
 			: undefined;
 
+	const readPromptFileIfPresent = (candidatePath: string | undefined): string | undefined => {
+		if (!candidatePath) return undefined;
+		try {
+			if (!fs.existsSync(candidatePath)) return undefined;
+			const text = fs.readFileSync(candidatePath, "utf8").trim();
+			return text || undefined;
+		} catch {
+			return undefined;
+		}
+	};
+
+	const resolvedGlobalPromptPath = file.reviewPromptFile
+		? expandHomePath(file.reviewPromptFile, fileDir)
+		: defaultUserPromptPath(env);
+	const globalPromptFromFile = readPromptFileIfPresent(resolvedGlobalPromptPath);
+	const globalPromptParts = [globalPromptFromFile, file.reviewPrompt?.trim()].filter((s): s is string => Boolean(s));
+	const reviewPrompt = globalPromptParts.length > 0 ? globalPromptParts.join("\n\n") : undefined;
+	const reviewPromptPath = globalPromptFromFile ? resolvedGlobalPromptPath : undefined;
+
+	let resolvedRepoOverrides: Record<string, RepoOverrideConfig> | undefined;
+	if (file.repoOverrides) {
+		resolvedRepoOverrides = {};
+		for (const [repoKey, ov] of Object.entries(file.repoOverrides)) {
+			const ovFile = ov.reviewPromptFile ? expandHomePath(ov.reviewPromptFile, fileDir) : undefined;
+			const ovFileText = readPromptFileIfPresent(ovFile);
+			const ovParts = [ovFileText, ov.reviewPrompt?.trim()].filter((s): s is string => Boolean(s));
+			const combinedOvPrompt = ovParts.length > 0 ? ovParts.join("\n\n") : undefined;
+			resolvedRepoOverrides[repoKey] = {
+				...ov,
+				...(combinedOvPrompt !== undefined ? { reviewPrompt: combinedOvPrompt } : {}),
+			};
+		}
+	}
+
 	const enabledModels = [
 		...new Set([...(file.enabledModels ?? []), ...(piConfig?.enabledModels ?? [])]),
 	];
@@ -1087,7 +1162,7 @@ export function parseCliConfig(
 			maxConcurrentReviews,
 			maxOpenPrs,
 			...(filters ? { filters } : {}),
-			...(file.repoOverrides ? { repoOverrides: file.repoOverrides } : {}),
+			...(resolvedRepoOverrides ? { repoOverrides: resolvedRepoOverrides } : {}),
 			notify,
 			model,
 			explicitModel,
@@ -1101,6 +1176,8 @@ export function parseCliConfig(
 			...(enabledModels.length > 0 ? { enabledModels } : {}),
 			...(customProviders && customProviders.length > 0 ? { customProviders } : {}),
 			appendSystem: piConfig?.appendSystem,
+			...(reviewPrompt ? { reviewPrompt } : {}),
+			...(reviewPromptPath ? { reviewPromptPath } : {}),
 			initialRepos: repos,
 			piAgentDir,
 		},

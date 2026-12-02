@@ -661,3 +661,44 @@ test("config.toml parses [repo.\"owner/repo\"] overrides and merges per-repo fil
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("custom ~/.config/pr-shepherd/prompt.md and per-repo review_prompt are loaded and injected", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-custom-prompt-"));
+	try {
+		const xdgDir = path.join(tmpDir, "xdg");
+		const cfgDir = path.join(xdgDir, "pr-shepherd");
+		await fs.mkdir(cfgDir, { recursive: true });
+		const promptPath = path.join(cfgDir, "prompt.md");
+		await fs.writeFile(promptPath, "Always verify database migrations are backwards-compatible.", "utf8");
+		const repoPromptFile = path.join(cfgDir, "payments-prompt.md");
+		await fs.writeFile(repoPromptFile, "Verify Stripe idempotency keys on all webhook handlers.", "utf8");
+		const cfgPath = path.join(cfgDir, "config.toml");
+		await fs.writeFile(
+			cfgPath,
+			[
+				'review_prompt = "Prefer concise bullet explanations."',
+				'[repo."acme/payments"]',
+				'review_prompt_file = "./payments-prompt.md"',
+				'review_prompt = "Flag any unauthenticated endpoints as critical."',
+			].join("\n"),
+			"utf8",
+		);
+
+		const parsed = parseCliConfig([], { XDG_CONFIG_HOME: xdgDir }, undefined, undefined, { cwd: tmpDir });
+		assert.equal(parsed.config.reviewPromptPath, promptPath);
+		assert.match(parsed.config.reviewPrompt ?? "", /backwards-compatible/);
+		assert.match(parsed.config.reviewPrompt ?? "", /Prefer concise bullet explanations/);
+
+		const { resolveRepoReviewPrompt } = await import("../src/config.ts");
+		const otherRepoPrompt = resolveRepoReviewPrompt(parsed.config, "acme/other");
+		assert.match(otherRepoPrompt ?? "", /backwards-compatible/);
+		assert.doesNotMatch(otherRepoPrompt ?? "", /Stripe idempotency/);
+
+		const paymentsPrompt = resolveRepoReviewPrompt(parsed.config, "acme/payments");
+		assert.match(paymentsPrompt ?? "", /backwards-compatible/);
+		assert.match(paymentsPrompt ?? "", /Stripe idempotency keys/);
+		assert.match(paymentsPrompt ?? "", /unauthenticated endpoints as critical/);
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

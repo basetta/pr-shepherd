@@ -18,6 +18,7 @@ export interface PrShepherdExtensionOptions {
 	readonly defaultModel: (ownerRepo?: string) => ModelRef;
 	readonly defaultThinkingLevel?: (ownerRepo?: string) => ModelThinkingLevel | undefined;
 	readonly appendSystem?: string;
+	readonly reviewPrompt?: (ownerRepo?: string) => string | undefined;
 	readonly onEvent?: (message: string) => void;
 	readonly getWorkingCount?: (context: Context) => Promise<number>;
 	readonly dismissStaleApproval?: (conversationId: ConversationId, reason: string, context: Context) => Promise<boolean>;

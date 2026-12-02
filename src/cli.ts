@@ -566,6 +566,11 @@ async function runRepl(options: {
 							console.log(
 								`  thinkingLevel:        ${curThinking ?? "(default)"}  ${DIM}[source: ${sources.thinkingLevel}]${RESET}`,
 							);
+							if (shepherd.config.reviewPrompt) {
+								console.log(
+									`  reviewPrompt:         ${shepherd.config.reviewPromptPath ?? "(inline in config.toml)"} (${shepherd.config.reviewPrompt.length} chars)`,
+								);
+							}
 							const repoOverrides = shepherd.getRepoOverrides();
 							const overrideKeys = Object.keys(repoOverrides);
 							if (overrideKeys.length > 0) {
@@ -577,6 +582,7 @@ async function runRepl(options: {
 									if (ov.thinkingLevel) bits.push(`thinking=${ov.thinkingLevel}`);
 									if (ov.postComments !== undefined) bits.push(`postComments=${ov.postComments}`);
 									if (ov.filters) bits.push(`filters=${JSON.stringify(ov.filters)}`);
+									if (ov.reviewPrompt) bits.push(`reviewPrompt=${ov.reviewPrompt.length}c`);
 									console.log(`    ${CYAN}${repoKey}${RESET}: ${bits.join(", ")}`);
 								}
 							}
