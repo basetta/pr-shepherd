@@ -110,8 +110,11 @@ const rows: PrSummaryRow[] = [
 			headSha: "8c4f92a1e5b07c99",
 			isDraft: false,
 			worktreePath: "/Users/dev/.local/share/pr-shepherd/worktrees/acme_payments-api-pr-412",
+			createdAt: new Date(now - 5 * 3600_000).toISOString(),
 			updatedAt: new Date(now - 3 * 60_000).toISOString(),
 			lastSubmittedSha: "8c4f92a1e5b07c99",
+			hasUnreadComments: true,
+			commentCount: 3,
 			ciOverall: "pass",
 			ciFailedCount: 0,
 			mergeable: "MERGEABLE",
@@ -212,6 +215,7 @@ const rows: PrSummaryRow[] = [
 			headSha: "3a91e04c7d22a110",
 			isDraft: false,
 			worktreePath: "/Users/dev/.local/share/pr-shepherd/worktrees/acme_web-checkout-pr-289",
+			createdAt: new Date(now - 2 * 86_400_000).toISOString(),
 			updatedAt: new Date(now - 9 * 60_000).toISOString(),
 			lastSubmittedSha: "3a91e04c7d22a110",
 			ciOverall: "fail",
@@ -276,6 +280,7 @@ const rows: PrSummaryRow[] = [
 			headSha: "f07d128bc3a19e44",
 			isDraft: false,
 			worktreePath: "/Users/dev/.local/share/pr-shepherd/worktrees/acme_payments-api-pr-409",
+			createdAt: new Date(now - 8 * 86_400_000).toISOString(),
 			updatedAt: new Date(now - 38 * 60_000).toISOString(),
 			lastSubmittedSha: "f07d128bc3a19e44",
 			ciOverall: "pass",
@@ -352,6 +357,7 @@ const rows: PrSummaryRow[] = [
 			headSha: "5d20bc810e9a4f33",
 			isDraft: false,
 			worktreePath: "/Users/dev/.local/share/pr-shepherd/worktrees/acme_web-checkout-pr-284",
+			createdAt: new Date(now - 16 * 86_400_000).toISOString(),
 			updatedAt: new Date(now - 95 * 60_000).toISOString(),
 			lastSubmittedSha: "5d20bc810e9a4f33",
 			ciOverall: "pass",
@@ -410,13 +416,15 @@ const pendingApprovals: PendingApproval[] = [demoApproval];
 const agentActivity: AgentActivity = {
 	workingCount: 1,
 	awaitingApprovalCount: 1,
+	maxConcurrentReviews: 3,
+	lastPollAt: now - 14_000,
 	polling: false,
 	workingConversationIds: new Set([102 as never]),
 	workingAgents: [
 		{
 			conversationId: 102 as never,
 			prKey: "acme/web-checkout#289",
-			label: "#289",
+			label: "web-checkout#289",
 			model: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
 			activity: "reading src/cart/PromoForm.tsx",
 			detail: "Investigating e2e / checkout-promo failure log",
@@ -430,6 +438,8 @@ const agentActivity: AgentActivity = {
 const agentsOverview: AgentsOverview = {
 	workingCount: 1,
 	awaitingApprovalCount: 1,
+	stalledCount: 0,
+	maxConcurrentReviews: 3,
 	polling: false,
 	sessionUsage: {
 		inputTokens: 46710,
@@ -454,13 +464,20 @@ const agentsOverview: AgentsOverview = {
 		{
 			conversationId: 102 as never,
 			prKey: "acme/web-checkout#289",
+			repoShort: "web-checkout",
 			prNumber: 289,
 			title: "fix(cart): prevent double-submit when applying promo code",
 			label: "#289",
 			status: "working",
+			prStatus: "reviewing",
 			model: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
 			activity: "reading src/cart/PromoForm.tsx",
 			detail: "Investigating e2e / checkout-promo failure log",
+			liveSteps: [
+				"⚙ read_file: src/cart/PromoForm.tsx",
+				"⚙ bash: npm test -- promo-form.spec.ts",
+				"💭 Checking debounce guard on submit button handler",
+			],
 			startedAt: now - 42_000,
 			turns: 3,
 			usage: rows[1]!.usage!,
@@ -468,35 +485,47 @@ const agentsOverview: AgentsOverview = {
 		{
 			conversationId: 101 as never,
 			prKey: "acme/payments-api#412",
+			repoShort: "payments-api",
 			prNumber: 412,
 			title: "feat(webhooks): add idempotency key deduplication for Stripe retries",
 			label: "#412",
 			status: "approval",
+			prStatus: "reviewed",
 			model: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
 			activity: "awaiting REQUEST_CHANGES review approval",
 			approvalKind: "review",
+			lastActivityAt: now - 3 * 60_000,
+			turns: 6,
 			usage: rows[0]!.usage!,
 		},
 		{
 			conversationId: 103 as never,
 			prKey: "acme/payments-api#409",
+			repoShort: "payments-api",
 			prNumber: 409,
 			title: "chore(deps): upgrade bullmq from 5.81.5 to 6.5.3",
 			label: "#409",
 			status: "idle",
+			prStatus: "reviewed",
 			model: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
 			activity: "reviewed · 0 open findings",
+			lastActivityAt: now - 38 * 60_000,
+			turns: 4,
 			usage: rows[2]!.usage!,
 		},
 		{
 			conversationId: 104 as never,
 			prKey: "acme/web-checkout#284",
+			repoShort: "web-checkout",
 			prNumber: 284,
 			title: "refactor(i18n): migrate currency formatter to Intl.NumberFormat",
 			label: "#284",
 			status: "idle",
+			prStatus: "reviewed",
 			model: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
 			activity: "reviewed · merge conflicts",
+			lastActivityAt: now - 95 * 60_000,
+			turns: 2,
 			usage: rows[3]!.usage!,
 		},
 	],
@@ -777,32 +806,44 @@ const tuiPromise = runInteractiveTui({
 await sleep(350);
 const frameTable = latestFrame;
 
-// 2. Press Enter -> Detail Inspector (1:Findings with Your reply + Agent reply)
+// 2. Press '?' -> Floating Help modal over PR Table
+sendKey("?", { name: "?" });
+await sleep(200);
+const frameHelp = latestFrame;
+sendKey("\x1b", { name: "escape" });
+await sleep(150);
+
+// 3. Press Enter -> Detail Inspector (1:Findings with Your reply + Agent reply)
 sendKey("\r", { name: "return" });
 await sleep(250);
 const frameFindings = latestFrame;
 
-// 3. Press '2' -> Detail Inspector (2:Approval with inline comments)
+// 4. Press '2' -> Detail Inspector (2:Approval with inline comments)
 sendKey("2", { name: "2" });
 await sleep(200);
 const frameApproval = latestFrame;
 
-// 4. Press Esc then 'g' -> Agents & Cost dashboard (toggle 'v' to show all agents)
+// 5. Press Esc then 'g' -> Agents & Cost dashboard (toggle 'v' twice: running -> attention -> all)
 sendKey("\x1b", { name: "escape" });
 await sleep(150);
 sendKey("g", { name: "g" });
 await sleep(200);
 sendKey("v", { name: "v" });
+await sleep(100);
+sendKey("v", { name: "v" });
 await sleep(200);
 const frameAgents = latestFrame;
 
-// Quit TUI cleanly
-sendKey("q", { name: "q" });
+// Quit TUI cleanly (double Ctrl+C since 1 demo agent is working)
+sendKey("\x03", { name: "c", ctrl: true });
+await sleep(100);
+sendKey("\x03", { name: "c", ctrl: true });
 await tuiPromise;
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-shepherd-screenshots-"));
 try {
-	renderPng(tmpDir, "pr-table", "pr-shepherd — PR Table & Live Activity", frameTable);
+	renderPng(tmpDir, "pr-table", "pr-shepherd — PR Table, Filter Bar & Live Activity", frameTable);
+	renderPng(tmpDir, "help-modal", "pr-shepherd — Floating Help Window (?)", frameHelp);
 	renderPng(tmpDir, "pr-findings", "pr-shepherd — Findings Inspector & Inline Q&A", frameFindings);
 	renderPng(tmpDir, "pr-approval", "pr-shepherd — Human-Gated GitHub Review Approval", frameApproval);
 	renderPng(tmpDir, "agents-dashboard", "pr-shepherd — Agents & Cost Dashboard", frameAgents);

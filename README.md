@@ -204,6 +204,12 @@ Monitor concurrent active agents, concurrency slots (`Slots:N/max`), parked appr
 
 ![PR Shepherd — Agents & Cost Dashboard](docs/screenshots/agents-dashboard.png)
 
+#### Floating Help Window (`?`)
+
+Press `?` from any screen to open the centered, context-aware Help overlay with grouped shortcuts, live search syntax, and scrolling on compact terminals.
+
+![PR Shepherd — Floating Help Window](docs/screenshots/help-modal.png)
+
 ### Keybindings
 
 | Keys | Action |
