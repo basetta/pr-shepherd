@@ -33,6 +33,8 @@ function initPrDoc(
 	prDoc.baseRef = pr.baseRefName;
 	prDoc.headRef = pr.headRefName;
 	prDoc.headSha = pr.headRefOid;
+	prDoc.isDraft = pr.isDraft;
+	if (pr.labels && pr.labels.length > 0) prDoc.labels = [...pr.labels];
 	prDoc.worktreePath = worktreePath;
 	if (pr.createdAt !== undefined) prDoc.createdAt = pr.createdAt;
 	prDoc.status = status;
@@ -112,6 +114,9 @@ function applyCommonMetadata(
 	prDoc.baseRef = pr.baseRefName;
 	prDoc.headRef = pr.headRefName;
 	prDoc.headSha = pr.headRefOid;
+	prDoc.isDraft = pr.isDraft;
+	if (nextLabels !== undefined) prDoc.labels = nextLabels;
+	else delete prDoc.labels;
 	prDoc.url = pr.url;
 	if (pr.mergeable !== undefined) prDoc.mergeable = pr.mergeable;
 	if (pr.mergeStateStatus !== undefined) prDoc.mergeStateStatus = pr.mergeStateStatus;

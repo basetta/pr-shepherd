@@ -153,6 +153,8 @@ export type PrState = {
 	baseRef: string;
 	headRef: string;
 	headSha: string;
+	isDraft?: boolean;
+	labels?: string[];
 	worktreePath: string;
 	createdAt?: string;
 	lastReviewedSha?: string;

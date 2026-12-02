@@ -61,6 +61,7 @@ export interface RebasePrResult {
 export interface PrDiffResult {
 	readonly mode: "full" | "incremental";
 	readonly range: string;
+	readonly commits?: string;
 	readonly changedFiles: string;
 	readonly diff: string;
 	readonly truncated: boolean;
@@ -122,7 +123,7 @@ export interface GitHubAdapter {
 		readonly sinceSha?: string;
 		readonly maxBytes?: number;
 	}): Promise<PrDiffResult>;
-	getPrChecksAndComments(localRepoPath: string, prNumber: number): Promise<string>;
+	getPrChecksAndComments(localRepoPath: string, prNumber: number, ownerRepo?: string): Promise<string>;
 	getPrCiStatus?(
 		localRepoPath: string,
 		prNumber: number,
@@ -493,13 +494,22 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					? statRes.stdout.trim()
 					: (await runCmd("git", ["diff", "--stat", effectiveRange], worktreePath)).stdout.trim();
 
-			const diffRes = await runCmd("git", ["diff", "--unified=3", effectiveRange], worktreePath);
+			const [logRes, diffRes] = await Promise.all([
+				runCmd(
+					"git",
+					["log", "--no-merges", "--max-count=30", "--pretty=format:%h %s (%an)", effectiveRange],
+					worktreePath,
+					{ allowExitCodes: [0, 128] },
+				),
+				runCmd("git", ["diff", "--unified=3", effectiveRange], worktreePath),
+			]);
+			const commits = logRes.exitCode === 0 ? logRes.stdout.trim() : "";
 			const truncated = Buffer.byteLength(diffRes.stdout, "utf8") > maxBytes;
 			const diff = truncated
 				? `${diffRes.stdout.slice(0, maxBytes)}\n\n... [diff truncated at ${maxBytes} bytes; use read / grep_files to inspect specific files]`
 				: diffRes.stdout;
 
-			return { mode, range: effectiveRange, changedFiles, diff, truncated };
+			return { mode, range: effectiveRange, ...(commits ? { commits } : {}), changedFiles, diff, truncated };
 		},
 
 		async getPrCiStatus(
@@ -652,11 +662,20 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 			return parsePrCommentsSnapshot(view, inlineRaw, fetchedAt);
 		},
 
-		async getPrChecksAndComments(localRepoPath: string, prNumber: number): Promise<string> {
-			const [checksRes, viewRes, ciStatus] = await Promise.all([
+		async getPrChecksAndComments(localRepoPath: string, prNumber: number, ownerRepo?: string): Promise<string> {
+			const effectiveOwnerRepo = ownerRepo || (await this.resolveOwnerRepo(localRepoPath).catch(() => ""));
+			const [checksRes, viewRes, ciStatus, inlineRes] = await Promise.all([
 				runCmd("gh", ["pr", "checks", String(prNumber)], localRepoPath, { allowExitCodes: [0, 1, 8] }),
 				runCmd("gh", ["pr", "view", String(prNumber), "--json", "body,comments,reviews,mergeable,reviewDecision"], localRepoPath),
 				this.getPrCiStatus!(localRepoPath, prNumber, { includeLogs: true }).catch(() => undefined),
+				effectiveOwnerRepo
+					? runCmd(
+							"gh",
+							["api", "--paginate", `repos/${effectiveOwnerRepo}/pulls/${prNumber}/comments`],
+							localRepoPath,
+							{ allowExitCodes: [0, 1] },
+						).catch(() => ({ stdout: "[]", stderr: "", exitCode: 1 }))
+					: Promise.resolve({ stdout: "[]", stderr: "", exitCode: 0 }),
 			]);
 
 			const view = JSON.parse(viewRes.stdout) as {
@@ -703,7 +722,27 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 			if (recentReviews.length > 0) {
 				lines.push("\nRecent Reviews:");
 				for (const r of recentReviews) {
-					lines.push(`- @${r.author?.login ?? "unknown"} [${r.state ?? ""}]: ${(r.body ?? "").trim().slice(0, 600)}`);
+					const body = (r.body ?? "").trim().slice(0, 600);
+					if (body || r.state) {
+						lines.push(`- @${r.author?.login ?? "unknown"} [${r.state ?? ""}]: ${body || "(no summary body)"}`);
+					}
+				}
+			}
+
+			if (inlineRes.exitCode === 0 && inlineRes.stdout.trim()) {
+				try {
+					const inlineRaw = parsePaginatedJsonArray<RawInlineReviewComment>(inlineRes.stdout);
+					const recentInline = inlineRaw.slice(-20);
+					if (recentInline.length > 0) {
+						lines.push("\nInline Review Comments:");
+						for (const ic of recentInline) {
+							const loc = ic.path ? `${ic.path}${ic.line ?? ic.original_line ? `:${ic.line ?? ic.original_line}` : ""}` : "(file)";
+							const body = (ic.body ?? "").trim().replace(/\s+/g, " ").slice(0, 500);
+							lines.push(`- @${ic.user?.login ?? "unknown"} on ${loc}: ${body}`);
+						}
+					}
+				} catch {
+					// ignore malformed inline JSON
 				}
 			}
 
@@ -1011,7 +1050,7 @@ async function runCmdWithStdin(
 const REPO_GUIDELINE_FILES = [".pr-shepherd.md", "AGENTS.md", "CLAUDE.md", ".github/AGENTS.md"] as const;
 
 /** Load repo-local review / coding guidelines from the PR worktree (capped to keep context compact). */
-export async function loadRepoGuidelines(worktreePath: string, maxChars = 6000): Promise<string | undefined> {
+export async function loadRepoGuidelines(worktreePath: string, maxChars = 10_000): Promise<string | undefined> {
 	if (!worktreePath) return undefined;
 	const sections: string[] = [];
 	let total = 0;

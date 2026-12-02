@@ -6,7 +6,12 @@ import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { isDirectGitPushCommand } from "../src/extension.ts";
+import {
+	buildPrContextSection,
+	buildReviewPrompt,
+	buildReviewRubric,
+	isDirectGitPushCommand,
+} from "../src/extension.ts";
 import type { GitHubAdapter, } from "../src/git.ts";
 import { compactUserPrompt, extractFindingAgentReplies, PrShepherd } from "../src/shepherd.ts";
 import { ShepherdRegistryDoc, } from "../src/state.ts";
@@ -646,4 +651,66 @@ test("PR Shepherd: finding agentResponse is populated from record_findings and f
 		'Human response submitted under finding f-2 [minor] "Docker tag":\nwhat is a floating minor/patch?\n\nStart working on this response immediately:\n- Evaluate all open findings',
 	);
 	assert.equal(compacted, 'Human response submitted under finding f-2 [minor] "Docker tag":\nwhat is a floating minor/patch?');
+});
+
+test("review rubric, review prompt, and PR context provide thorough guidance and metadata", async () => {
+	const localRubric = buildReviewRubric(false);
+	assert.match(localRubric, /Investigation Discipline/);
+	assert.match(localRubric, /Verify before claiming/);
+	assert.match(localRubric, /Zero findings is a great result/);
+	assert.match(localRubric, /Dependency \/ bot PRs/);
+	assert.match(localRubric, /postComments: false/);
+
+	const gatedRubric = buildReviewRubric(true);
+	assert.match(gatedRubric, /post_github_review/);
+	assert.doesNotMatch(gatedRubric, /postComments: false/);
+
+	const botPrompt = buildReviewPrompt({
+		ownerRepo: "acme/api",
+		number: 77,
+		title: "chore(deps): bump bullmq to 6.0.0",
+		author: "renovate[bot]",
+		baseRef: "main",
+		headRef: "renovate/bullmq-6.x",
+		headSha: "1234567890abcdef",
+		postComments: false,
+	});
+	assert.match(botPrompt, /^Please review PR #77/);
+	assert.match(botPrompt, /dependency\/bot PR/i);
+	assert.match(botPrompt, /postComments: false/);
+	assert.match(compactUserPrompt(botPrompt), /^\[Auto review trigger\] Please review PR #77/);
+
+	const ctxSection = await buildPrContextSection({
+		key: "acme/api#77",
+		ownerRepo: "acme/api",
+		localRepoPath: "/tmp/nonexistent-repo",
+		number: 77,
+		title: "chore(deps): bump bullmq to 6.0.0",
+		author: "renovate[bot]",
+		url: "https://github.com/acme/api/pull/77",
+		baseRef: "main",
+		headRef: "renovate/bullmq-6.x",
+		headSha: "1234567890abcdef",
+		isDraft: true,
+		labels: ["dependencies", "backend"],
+		worktreePath: "/tmp/nonexistent-wt",
+		status: "reviewed",
+		findings: [
+			{
+				id: "f-1",
+				severity: "major",
+				title: "Removed option",
+				details: "maxStalledCount was removed",
+				status: "resolved",
+				userResponse: "Checked, not used",
+				agentResponse: "Confirmed via grep across src/.",
+			},
+		],
+		postedReviews: [],
+	});
+	assert.match(ctxSection, /\[DRAFT\]/);
+	assert.match(ctxSection, /bot \/ dependency PR/);
+	assert.match(ctxSection, /Labels: dependencies, backend/);
+	assert.match(ctxSection, /Human: Checked, not used/);
+	assert.match(ctxSection, /Agent: Confirmed via grep across src\/\./);
 });

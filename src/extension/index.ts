@@ -17,7 +17,7 @@ import type { PrShepherdExtensionOptions } from "./types.ts";
 
 export { shouldAutoReviewPr } from "./filters.ts";
 export { checkBlockedBashCommand, isDirectGitPushCommand } from "./guards.ts";
-export { buildReviewPrompt } from "./prompts.ts";
+export { buildPrContextSection, buildReviewPrompt, buildReviewRubric } from "./prompts.ts";
 export type { PollerCheckpoint, PollerInput, PrShepherdExtensionOptions } from "./types.ts";
 
 export function createPrShepherdExtension(options: PrShepherdExtensionOptions): {

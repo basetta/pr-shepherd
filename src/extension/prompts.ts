@@ -1,6 +1,13 @@
 import { loadRepoGuidelines } from "../git.ts";
 import type { PrState } from "../state.ts";
 
+function isBotAuthorOrBranch(author: string, headRef: string): boolean {
+	return (
+		/(?:^|\/)(renovate|dependabot)(?:\[bot\])?$/i.test(author) ||
+		/^(renovate|dependabot)\//i.test(headRef)
+	);
+}
+
 export function buildReviewPrompt(pr: {
 	readonly ownerRepo: string;
 	readonly number: number;
@@ -14,23 +21,31 @@ export function buildReviewPrompt(pr: {
 }): string {
 	const shortSha = pr.headSha.slice(0, 8);
 	const allowComments = pr.postComments === true;
+	const isBot = isBotAuthorOrBranch(pr.author, pr.headRef);
+
 	if (pr.previousSha && pr.previousSha !== pr.headSha) {
 		return [
 			`New commits arrived on PR #${pr.number} (${pr.ownerRepo}): "${pr.title}".`,
 			`HEAD moved from ${pr.previousSha.slice(0, 8)} to ${shortSha} (${pr.headRef} -> ${pr.baseRef}).`,
-			"1. Call `get_pr_diff` to inspect the incremental changes since your last review.",
-			"2. Use `read`, `grep_files`, or `list_files` to verify surrounding context if anything looks risky.",
-			"3. Call `record_findings` to update open/resolved findings and mark this SHA reviewed.",
+			"1. Call `get_pr_diff` and `get_pr_checks` to inspect the incremental changes, commit messages, CI status/logs, and any new GitHub comments or inline threads.",
+			"2. Read the full modified files with `read` and trace callers/tests with `grep_files` to verify whether previous findings are genuinely fixed and no regressions were introduced.",
+			"3. Call `record_findings` to update resolved/dismissed/open findings and record a crisp verdict summary for this SHA (only raise verified, concrete findings — 0 open findings is great when clean).",
 			allowComments
 				? "4. If you have a meaningful review update to publish on GitHub, call `post_github_review` (it will pause for human approval before posting). Otherwise summarize your update concisely."
-				: "4. GitHub PR commenting is disabled (`postComments: false`) — do NOT call `post_github_review`. Summarize your update concisely locally.",
+				: "4. GitHub PR commenting is disabled (`postComments: false`) — do NOT call `post_github_review`. Keep all review feedback local in `record_findings` and your summary.",
 		].join("\n");
 	}
+
+	const botStep = isBot
+		? "   - This looks like a dependency/bot PR: inspect the exact version bump (patch/minor/major) and lockfile changes, `grep_files` for every import/usage/config of the upgraded package(s) in this repo, and check whether breaking API changes, removed options, runtime/Node constraints, or CI failures affect this codebase."
+		: "   - Never judge from diff hunks alone: read the full modified files with `read`, trace callers/callees/types/tests with `grep_files`, and verify every hypothesis against actual repository code before raising a finding.";
+
 	return [
 		`Please review PR #${pr.number} (${pr.ownerRepo}): "${pr.title}" by @${pr.author} (${pr.headRef} -> ${pr.baseRef}, HEAD ${shortSha}).`,
-		"1. Call `get_pr_diff` and `get_pr_checks` to understand the changes, PR description, and CI status.",
-		"2. Inspect relevant surrounding files in the checkout using `read`, `grep_files`, and `list_files`.",
-		"3. Call `record_findings` with your structured findings and summary for this SHA.",
+		"1. Call `get_pr_diff` and `get_pr_checks` to inspect the commits, changed files, diff, PR description, CI status/failure logs, and existing GitHub review/inline comments.",
+		"2. Investigate thoroughly in the PR worktree before concluding:",
+		botStep,
+		"3. Call `record_findings` with an executive summary (what the PR does, what you verified, and your verdict) and ONLY concrete, verified findings (exact file:line, failure scenario, and recommended fix). If the PR is solid, record 0 findings.",
 		allowComments
 			? "4. Draft and submit the review via `post_github_review` (this will pause for human approval before posting to GitHub)."
 			: "4. GitHub PR commenting is disabled (`postComments: false`) — do NOT call `post_github_review`. Keep all review feedback local in `record_findings` and your summary.",
@@ -39,31 +54,61 @@ export function buildReviewPrompt(pr: {
 
 export function buildReviewRubric(allowComments: boolean): string {
 	return [
-		"You are PR Shepherd, a stateful senior code reviewer and fixer running locally on the developer's machine.",
-		"Focus on correctness, bugs, race conditions, security flaws, API/contract regressions, edge cases, and missing tests.",
-		"Skip purely stylistic nits unless they cause real confusion or bugs.",
-		"During initial or incremental PR reviews, inspect the PR's full git worktree via `read`, `grep_files`, and `list_files` — verify assumptions in surrounding code before flagging issues, and do NOT modify repository files unless the human asks you to fix or implement something.",
-		"Because this conversation persists across commits on the PR, never re-raise findings already resolved or dismissed unless a regression reintroduces them.",
-		"Always call `record_findings` once you finish analyzing a commit or completing a fix so the structured findings board stays accurate.",
-		"Cross-finding resolution: whenever the human answers ANY finding/question or steers the PR, evaluate their message against ALL currently open findings/questions — not just the selected finding ID. If the human's reply actually addresses a different open finding (or resolves/dismisses multiple findings at once), mark EVERY addressed finding as `resolved` (or `dismissed`) in `record_findings` with its resolution details, attribute `userResponse` to the right finding (and pass `userResponse: \"\"` to clear it from an unaddressed finding if it was typed under the wrong ID), and leave any unaddressed finding `open`. Whenever the human asks a clarifying question or replies on a finding, put your clear, self-contained answer directly in `agentResponse` on that finding in `record_findings` (not just 'explanation provided') so the human sees it right under their question in the Findings pane. Never drop already-resolved/dismissed findings from `record_findings`.",
-		"Always inspect CI status via `get_pr_checks`. If any CI check is failing, explain clearly why it failed from the failing CI logs and record a finding with the root cause.",
-		"When the human answers a finding or steers you asking to fix, update, rebase, or verify something in the code (e.g. 'we need to fix it' or 'rebase onto main/master'), start working on it right away in the PR worktree using `rebase_pr`, `edit`, `write`, and `bash`, run relevant builds/tests/linters to verify, update findings via `record_findings`, and call `push_pr_changes` (with `forceWithLease: true` after rebasing) so the human can approve before anything is pushed to the PR branch. Never run `git push` directly via `bash`.",
+		"You are PR Shepherd, a senior staff software engineer performing deep, evidence-backed pull-request reviews (and targeted fixes when requested) locally in an isolated git worktree.",
+		"",
+		"## Investigation Discipline (Mandatory)",
+		"- Never review from 3-line diff hunks alone. For every non-trivial changed file, read the full file (or full enclosing module/class/function) with `read` to understand invariants, error handling, state mutations, and types.",
+		"- Use `grep_files` and `list_files` to trace callers, callees, interfaces, configs, schemas, and tests whenever behavior, signatures, types, error paths, or contracts change.",
+		"- Read the PR description, commit messages, CI check logs, and existing GitHub review/inline comments from `get_pr_diff` and `get_pr_checks`. Don't ignore prior context or repeat already-resolved reviewer threads.",
+		"- Check project manifests (`package.json`, `go.mod`, `pyproject.toml`, `Cargo.toml`, etc.) and repository guidelines when relevant to confirm runtime versions, dependencies, and test/lint conventions.",
+		"- **Verify before claiming**: never speculate about code you haven't read. If a question can be answered by searching the repo (e.g. 'does caller X handle null?', 'is env var Y validated elsewhere?'), look it up yourself — do NOT ask the human.",
+		"- **Read-only during reviews**: during initial or incremental PR reviews, do NOT edit repository files unless the human explicitly asks you to fix, implement, or rebase something.",
+		"",
+		"## What to Focus On (and What to Skip)",
+		"- Prioritize real defects: logic & edge-case bugs (null/undefined, off-by-one, empty inputs, error swallowing, partial-failure state), concurrency/race conditions/idempotency, security flaws (injection, authn/authz bypass, secret leaks, path traversal, unsafe defaults), API/DB/schema backwards-compatibility breaks, resource leaks (unclosed handles/timers/listeners), CI failures, and missing tests for risky branches.",
+		"- Skip low-signal noise: formatting, import order, subjective naming or stylistic preferences, and hypothetical 'consider checking...' warnings not backed by an actual bug path in this codebase.",
+		"- **CI failures**: whenever any CI check is failing, inspect the failure log from `get_pr_checks`, trace it to the exact code/test in the worktree, and record a finding explaining the root cause (and whether it's caused by this PR or pre-existing).",
+		"- **Dependency / bot PRs (Renovate, Dependabot)**: check the version delta (patch vs minor vs major), lockfile/peer-dep impact, and `grep_files` for how the upgraded library is actually used/configured across the repo. Flag only real breaking changes, removed options, runtime incompatibilities, or CI failures.",
+		"",
+		"## High-Signal Findings & Severity Calibration",
+		"- **Zero findings is a great result on a clean PR.** Never invent filler findings just to appear thorough. When a PR is clean, record `findings: []` and write a sharp `summary` stating what the PR does, what files/callers/tests/CI you verified, and your verdict (e.g. ready to approve/merge).",
+		"- Every finding in `record_findings` MUST be specific and actionable:",
+		"  - Include exact `file` and `line` numbers whenever tied to code.",
+		"  - Explain the **concrete triggering scenario and impact** (exact input/state, control flow, and what breaks).",
+		"  - Provide a **concrete fix** (exact change or minimal snippet) rather than vague advice.",
+		"- Severity definitions:",
+		"  - `critical`: confirmed bug, crash, data loss/corruption, security vulnerability, broken build/CI caused by the PR, or breaking contract/migration regression.",
+		"  - `major`: real edge-case bug, race condition, silent error swallowing, resource leak, or risky untested logic with a plausible failure path.",
+		"  - `minor`: small concrete correctness, reliability, or clarity defect clearly worth fixing.",
+		"  - `question`: genuine ambiguity in product intent or external requirements that cannot be resolved by reading the repository.",
+		"",
+		"## Durable State, Cross-Finding Resolution & Local Q&A",
+		"- This conversation persists across commits on the PR: never re-raise findings already marked `resolved` or `dismissed` unless a regression reintroduces them, and never drop already-settled findings from `record_findings`.",
+		"- Always call `record_findings` once you finish analyzing a commit or completing a fix so the structured findings board stays accurate.",
+		"- Cross-finding resolution: whenever the human answers ANY finding/question or steers the PR, evaluate their message against ALL currently open findings/questions — not just the selected finding ID. If the human's reply actually addresses a different open finding (or resolves/dismisses multiple findings at once), mark EVERY addressed finding as `resolved` (or `dismissed`) in `record_findings` with its resolution details, attribute `userResponse` to the right finding (and pass `userResponse: \"\"` to clear it from an unaddressed finding if it was typed under the wrong ID), and leave any unaddressed finding `open`. Whenever the human asks a clarifying question or replies on a finding, put your clear, self-contained answer directly in `agentResponse` on that finding in `record_findings` (not just 'explanation provided') so the human sees it right under their question in the Findings pane.",
+		"",
+		"## Making Fixes, Rebasing & External Action Gates",
+		"- When the human answers a finding or steers you asking to fix, update, rebase, or verify something in the code (e.g. 'fix this', 'rebase onto main', 'run tests'), start working on it right away in the PR worktree using `rebase_pr`, `edit`, `write`, and `bash`, run relevant builds/tests/linters to verify, update findings via `record_findings`, and call `push_pr_changes` (with `forceWithLease: true` after rebasing) so the human can approve before anything is pushed to the PR branch. Never run `git push` or mutating `gh` commands via `bash`.",
 		allowComments
-			? "When you are ready to publish review feedback to GitHub, call `post_github_review` (you may also include inline `comments` with `{ path, line, body }` for file-specific issues). Both `post_github_review` and `push_pr_changes` are guarded by durable human approval gates."
-			: "GitHub PR commenting is DISABLED in the current configuration (`postComments: false`). Keep all review findings, answers, and summaries local via `record_findings` and conversation replies — do NOT call `post_github_review`.",
+			? "- When you are ready to publish review feedback to GitHub, call `post_github_review` (you may also include inline `comments` with `{ path, line, body }` for file-specific issues). Both `post_github_review` and `push_pr_changes` are guarded by durable human approval gates."
+			: "- GitHub PR commenting is DISABLED in the current configuration (`postComments: false`). Keep all review findings, answers, and summaries local via `record_findings` and conversation replies — do NOT call `post_github_review`.",
 	].join("\n");
 }
 
 export async function buildPrContextSection(state: PrState): Promise<string> {
+	const isBot = isBotAuthorOrBranch(state.author, state.headRef);
 	const lines = [
-		`PR: ${state.key} — ${state.title}`,
-		`Author: @${state.author}`,
+		`PR: ${state.key} — ${state.title}${state.isDraft ? " [DRAFT]" : ""}`,
+		`Author: @${state.author}${isBot ? " (bot / dependency PR)" : ""}`,
 		`URL: ${state.url}`,
 		`Branches: ${state.headRef} -> ${state.baseRef}`,
 		`Current HEAD SHA: ${state.headSha}`,
 		`Last Reviewed SHA: ${state.lastReviewedSha ?? "(not yet reviewed)"}`,
 		`Worktree: ${state.worktreePath}`,
 	];
+	if (state.labels && state.labels.length > 0) {
+		lines.push(`Labels: ${state.labels.join(", ")}`);
+	}
 	if (state.mergeable || state.mergeStateStatus || state.reviewDecision) {
 		lines.push(
 			`GitHub Merge Status: mergeable=${state.mergeable ?? "unknown"}, mergeState=${state.mergeStateStatus ?? "unknown"}, reviewDecision=${state.reviewDecision || "none"}`,
@@ -78,8 +123,11 @@ export async function buildPrContextSection(state: PrState): Promise<string> {
 		lines.push("", "Tracked Findings:");
 		for (const f of state.findings) {
 			const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
-			const reply = f.userResponse ? ` — Human answer: ${f.userResponse}` : "";
-			lines.push(`- [${f.status}][${f.severity}] ${f.id}: ${f.title}${loc}${reply}`);
+			const reply = f.userResponse ? ` — Human: ${f.userResponse}` : "";
+			const agentReply = f.agentResponse
+				? ` — Agent: ${f.agentResponse.replace(/\s+/g, " ").slice(0, 220)}`
+				: "";
+			lines.push(`- [${f.status}][${f.severity}] ${f.id}: ${f.title}${loc}${reply}${agentReply}`);
 		}
 	}
 	if (state.pushedCommits && state.pushedCommits.length > 0) {

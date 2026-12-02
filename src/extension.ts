@@ -1,5 +1,7 @@
 export {
+	buildPrContextSection,
 	buildReviewPrompt,
+	buildReviewRubric,
 	checkBlockedBashCommand,
 	createPrShepherdExtension,
 	isDirectGitPushCommand,

@@ -115,6 +115,7 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions): Tool
 			});
 			const text = [
 				`Diff mode: ${diff.mode} (${diff.range})`,
+				...(diff.commits ? ["", "Commits:", diff.commits] : []),
 				"",
 				"Changed files:",
 				diff.changedFiles || "(none)",
@@ -127,7 +128,8 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions): Tool
 
 	const getPrChecksTool = defineTool({
 		name: "get_pr_checks",
-		description: "Fetch PR description, CI check status, and recent GitHub review/conversation comments.",
+		description:
+			"Fetch PR description, CI check status, failing CI job logs, and GitHub conversation/review/inline comments.",
 		parameters: obj({}),
 		replay: "safe",
 		execute: async (_args, api, context) => {
@@ -135,7 +137,7 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions): Tool
 			if (!state || !state.localRepoPath || !state.number) {
 				return { output: [{ type: "text", text: "This conversation is not bound to a PR." }], isError: true };
 			}
-			const text = await options.adapter.getPrChecksAndComments(state.localRepoPath, state.number);
+			const text = await options.adapter.getPrChecksAndComments(state.localRepoPath, state.number, state.ownerRepo);
 			return { output: [{ type: "text", text }] };
 		},
 	});
