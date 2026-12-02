@@ -1,6 +1,87 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 
 export type NotificationRunner = (file: string, args: readonly string[]) => Promise<void> | void;
+
+export type ClipboardRunner = (
+	file: string,
+	args: readonly string[],
+	input: string,
+) => { readonly ok: boolean; readonly notFound?: boolean; readonly error?: string };
+
+export interface ClipboardCopyOptions {
+	readonly platform?: NodeJS.Platform;
+	readonly runner?: ClipboardRunner;
+}
+
+export interface ClipboardCopyResult {
+	readonly ok: boolean;
+	readonly tool?: string;
+	readonly error?: string;
+}
+
+function defaultClipboardRunner(
+	file: string,
+	args: readonly string[],
+	input: string,
+): { readonly ok: boolean; readonly notFound?: boolean; readonly error?: string } {
+	try {
+		const res = spawnSync(file, [...args], {
+			input,
+			encoding: "utf8",
+			timeout: 5_000,
+			stdio: ["pipe", "ignore", "pipe"],
+		});
+		if (res.error) {
+			const code = (res.error as NodeJS.ErrnoException).code;
+			return { ok: false, notFound: code === "ENOENT", error: res.error.message };
+		}
+		if (res.status !== 0) {
+			const stderr = typeof res.stderr === "string" ? res.stderr.trim() : "";
+			return { ok: false, error: stderr || `${file} exited with status ${res.status ?? 1}` };
+		}
+		return { ok: true };
+	} catch (err) {
+		return { ok: false, error: err instanceof Error ? err.message : String(err) };
+	}
+}
+
+/**
+ * Copies text to the OS clipboard using native CLI utilities (`pbcopy` on macOS,
+ * `wl-copy`/`xclip`/`xsel` on Linux, `clip` on Windows). Never invokes a shell.
+ */
+export function copyToClipboard(text: string, options?: ClipboardCopyOptions): ClipboardCopyResult {
+	const platform = options?.platform ?? process.platform;
+	const runner = options?.runner ?? defaultClipboardRunner;
+
+	const candidates: ReadonlyArray<{ readonly cmd: string; readonly args: readonly string[] }> =
+		platform === "darwin"
+			? [{ cmd: "pbcopy", args: [] }]
+			: platform === "win32"
+				? [{ cmd: "clip", args: [] }]
+				: [
+						{ cmd: "wl-copy", args: [] },
+						{ cmd: "xclip", args: ["-selection", "clipboard"] },
+						{ cmd: "xsel", args: ["--clipboard", "--input"] },
+					];
+
+	let lastError = "No clipboard utility available.";
+	for (const candidate of candidates) {
+		const res = runner(candidate.cmd, candidate.args, text);
+		if (res.ok) {
+			return { ok: true, tool: candidate.cmd };
+		}
+		if (res.error) lastError = res.error;
+		if (!res.notFound && candidates.length === 1) break;
+	}
+
+	return {
+		ok: false,
+		error:
+			platform === "linux"
+				? `Could not copy to clipboard (tried wl-copy, xclip, xsel): ${lastError}`
+				: `Could not copy to clipboard: ${lastError}`,
+	};
+}
 
 export interface DesktopNotificationOptions {
 	readonly title: string;

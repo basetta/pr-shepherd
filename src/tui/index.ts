@@ -16,7 +16,8 @@ import type {
 	TaskGraphWatch,
 } from "@earendil-works/pi-durable";
 import { collectAvailableModels, type SelectableModel } from "../config.ts";
-import { sendDesktopNotification } from "../notify.ts";
+import { formatApprovalMarkdown, formatFindingMarkdown } from "../export.ts";
+import { copyToClipboard, sendDesktopNotification } from "../notify.ts";
 import {
 	summarizeTaskActivity,
 	type AgentActivity,
@@ -2031,10 +2032,69 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						});
 						return;
 					}
+					if (str === "y" && detailTab === "findings" && current && curDetailForAction?.findings[selectedFindingIndex]) {
+						const finding = curDetailForAction.findings[selectedFindingIndex]!;
+						const md = formatFindingMarkdown(finding, { prKey: current.ref.key, prUrl: current.ref.url });
+						const res = copyToClipboard(md);
+						statusMessage = res.ok
+							? `${GREEN}Copied finding ${finding.id} Markdown to clipboard (${md.length} chars).${RESET}`
+							: `${RED}${res.error ?? "Clipboard copy failed."}${RESET}`;
+						render();
+						return;
+					}
+					if (str === "y" && detailTab === "draft" && current) {
+						const pending = pendingApprovalFor(current);
+						if (pending) {
+							const md = formatApprovalMarkdown(pending);
+							const res = copyToClipboard(md);
+							statusMessage = res.ok
+								? `${GREEN}Copied approval draft for ${current.ref.key} to clipboard (${md.length} chars).${RESET}`
+								: `${RED}${res.error ?? "Clipboard copy failed."}${RESET}`;
+							render();
+							return;
+						}
+					}
+					if (str === "P" && detailTab === "findings" && current && curDetailForAction?.findings[selectedFindingIndex]) {
+						const finding = curDetailForAction.findings[selectedFindingIndex]!;
+						runAsyncAction(`Drafting approval-gated GitHub review for ${finding.id} on ${current.ref.key}...`, async () => {
+							const res = await options.shepherd.draftReviewForPr(
+								current.ref.key,
+								{ findingId: finding.id },
+								BACKGROUND_CONTEXT,
+							);
+							return `${CYAN}Agent drafting GitHub comment for ${res.findingId} on ${res.ref.key} (${res.mode}) — check 2:Approval to approve/edit.${RESET}`;
+						});
+						return;
+					}
 				}
 
 				// Actions on the selected PR (work in both table and detail views!)
 				if (!current) return;
+
+				if (str === "y") {
+					const res = copyToClipboard(current.ref.url);
+					statusMessage = res.ok
+						? `${GREEN}Copied PR URL to clipboard: ${current.ref.url}${RESET}`
+						: `${RED}${res.error ?? "Clipboard copy failed."}${RESET}`;
+					render();
+					return;
+				}
+				if (str === "Y") {
+					runAsyncAction(`Copying full Markdown review for ${current.ref.key}...`, async () => {
+						const { ref, markdown } = await options.shepherd.exportPrMarkdown(current.ref.key, BACKGROUND_CONTEXT);
+						const res = copyToClipboard(markdown);
+						if (!res.ok) throw new Error(res.error ?? "Clipboard copy failed.");
+						return `${GREEN}Copied full Markdown review for ${ref.key} to clipboard (${markdown.length} chars).${RESET}`;
+					});
+					return;
+				}
+				if (str === "P") {
+					runAsyncAction(`Drafting approval-gated GitHub review for ${current.ref.key}...`, async () => {
+						const res = await options.shepherd.draftReviewForPr(current.ref.key, undefined, BACKGROUND_CONTEXT);
+						return `${CYAN}Agent drafting GitHub review for ${res.ref.key} (${res.mode}) — check 2:Approval to approve/edit.${RESET}`;
+					});
+					return;
+				}
 
 				if (str === "o") {
 					runAsyncAction(`Opening ${current.ref.key} in browser...`, async () => {

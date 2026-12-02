@@ -119,3 +119,52 @@ export function formatPrReviewMarkdown(input: FormatPrReviewMarkdownInput): stri
 
 	return `${lines.join("\n").trimEnd()}\n`;
 }
+
+/** Formats a single finding as clean GitHub-comment-ready Markdown for clipboard pasting. */
+export function formatFindingMarkdown(
+	finding: PrFinding,
+	options?: { readonly prKey?: string; readonly prUrl?: string },
+): string {
+	const lines: string[] = [];
+	const loc = finding.file ? ` (\`${finding.file}${finding.line ? `:${finding.line}` : ""}\`)` : "";
+	lines.push(`**[${finding.severity.toUpperCase()}] ${finding.title}**${loc}`);
+	lines.push("");
+	lines.push(finding.details.trim());
+	if (finding.agentResponse?.trim()) {
+		lines.push("");
+		lines.push(finding.agentResponse.trim());
+	}
+	if (options?.prKey && !finding.file) {
+		lines.push("");
+		lines.push(`_${options.prKey} · ${finding.id}_`);
+	}
+	return `${lines.join("\n").trimEnd()}\n`;
+}
+
+/** Formats a parked review or push approval draft as Markdown for clipboard pasting. */
+export function formatApprovalMarkdown(approval: PendingApproval): string {
+	const lines: string[] = [];
+	if (approval.kind === "push") {
+		if (approval.commitMessage) {
+			lines.push(approval.commitMessage);
+			lines.push("");
+		}
+		if (approval.body.trim()) {
+			lines.push(approval.body.trim());
+		}
+		return `${lines.join("\n").trimEnd()}\n`;
+	}
+
+	if (approval.body.trim()) {
+		lines.push(approval.body.trim());
+	}
+	if (approval.inlineComments && approval.inlineComments.length > 0) {
+		if (lines.length > 0) lines.push("");
+		lines.push("### Inline Comments");
+		lines.push("");
+		for (const c of approval.inlineComments) {
+			lines.push(`- \`${c.path}:${c.line}\`: ${c.body.trim()}`);
+		}
+	}
+	return `${lines.join("\n").trimEnd()}\n`;
+}

@@ -7,7 +7,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
-import { formatPrReviewMarkdown } from "../src/export.ts";
+import { formatApprovalMarkdown, formatFindingMarkdown, formatPrReviewMarkdown } from "../src/export.ts";
 import type { GitHubAdapter } from "../src/git.ts";
 import { formatPreflightReport, parseGitRemoteUrl, runStartupPreflight, type PreflightCmdRunner } from "../src/preflight.ts";
 import { PrShepherd } from "../src/shepherd.ts";
@@ -99,6 +99,26 @@ test("formatPrReviewMarkdown renders summary, sorted findings with Q&A, and pend
 	assert.match(md, /> \*\*Agent reply:\*\* Yes, remove it entirely/);
 	assert.match(md, /## Pending Approval/);
 	assert.match(md, /- `src\/auth\.ts:12`: Drop `role === 'debug'`\./);
+
+	const findingMd = formatFindingMarkdown(state.findings[1]!, { prKey: ref.key, prUrl: ref.url });
+	assert.match(findingMd, /\*\*\[CRITICAL\] Debug admin bypass\*\* \(`src\/auth\.ts:12`\)/);
+	assert.match(findingMd, /Allows role === 'debug'/);
+	assert.match(findingMd, /Yes, remove it entirely/);
+
+	const approvalMd = formatApprovalMarkdown({
+		kind: "review",
+		taskId: 99 as TaskId,
+		conversationId: ref.conversationId,
+		prKey: ref.key,
+		prNumber: ref.number,
+		prTitle: ref.title,
+		signalKey: "sig-1",
+		event: "REQUEST_CHANGES",
+		body: "Please remove the debug bypass.",
+		inlineComments: [{ path: "src/auth.ts", line: 12, body: "Drop `role === 'debug'`." }],
+	});
+	assert.match(approvalMd, /Please remove the debug bypass\./);
+	assert.match(approvalMd, /- `src\/auth\.ts:12`: Drop `role === 'debug'`\./);
 });
 
 test("CLI one-shot subcommands: status --json, approvals --json, gc --json, and export", async () => {

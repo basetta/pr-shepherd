@@ -19,7 +19,7 @@ import {
 	summarizeStatusCheckRollup,
 	type GitHubAdapter,
 } from "../src/git.ts";
-import { resetNotificationDedupeCache, sendDesktopNotification } from "../src/notify.ts";
+import { copyToClipboard, resetNotificationDedupeCache, sendDesktopNotification } from "../src/notify.ts";
 import { extractLiveDetail, PrShepherd, resolvePrUrl, summarizeUsageState } from "../src/shepherd.ts";
 import { createTempGitRepo, waitUntil } from "./helpers.ts";
 
@@ -457,6 +457,41 @@ test("sendDesktopNotification supports macOS osascript, Linux notify-send, dedup
 			runner: () => Promise.reject(new Error("notify-send missing")),
 		});
 	});
+});
+
+test("copyToClipboard supports darwin pbcopy, linux fallback chain, and error reporting", () => {
+	const seen: Array<{ file: string; args: readonly string[]; input: string }> = [];
+	const macRes = copyToClipboard("hello mac", {
+		platform: "darwin",
+		runner: (file, args, input) => {
+			seen.push({ file, args, input });
+			return { ok: true };
+		},
+	});
+	assert.equal(macRes.ok, true);
+	assert.equal(macRes.tool, "pbcopy");
+	assert.deepEqual(seen[0], { file: "pbcopy", args: [], input: "hello mac" });
+
+	const linuxSeen: string[] = [];
+	const linuxRes = copyToClipboard("hello linux", {
+		platform: "linux",
+		runner: (file) => {
+			linuxSeen.push(file);
+			if (file === "wl-copy") return { ok: false, notFound: true, error: "ENOENT" };
+			if (file === "xclip") return { ok: true };
+			return { ok: false, error: "unexpected" };
+		},
+	});
+	assert.equal(linuxRes.ok, true);
+	assert.equal(linuxRes.tool, "xclip");
+	assert.deepEqual(linuxSeen, ["wl-copy", "xclip"]);
+
+	const failRes = copyToClipboard("fail", {
+		platform: "linux",
+		runner: () => ({ ok: false, notFound: true, error: "not found" }),
+	});
+	assert.equal(failRes.ok, false);
+	assert.match(failRes.error ?? "", /wl-copy, xclip, xsel/);
 });
 
 test("parsePrCommentsSnapshot merges issue comments, reviews, and inline comments chronologically", () => {

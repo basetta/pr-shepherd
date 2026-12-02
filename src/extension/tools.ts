@@ -291,6 +291,7 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions): Tool
 			await api.commit(async (tx) => {
 				const doc = await tx.doc(PrStateDoc, api.conversationId);
 				doc.postedReviews.push({ sha: doc.headSha, event: finalEvent, body: finalBody, postedAt: api.now() });
+				delete doc.allowOneTimePostReview;
 			}, context);
 
 			options.onEvent?.(`Posted ${finalEvent} review on ${state.key}`);

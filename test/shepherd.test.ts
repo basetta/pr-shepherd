@@ -1208,3 +1208,147 @@ test("PR Shepherd: XDG TOML config (db_path, post_comments) and local-only mode 
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("PR Shepherd: draftReviewForPr enables one-time approval-gated review draft even when post_comments is false", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-draft-review-"));
+	try {
+		const { repoPath, prSha } = await createTempGitRepo(tmpDir);
+		const posted: Array<{ event: string; body: string; comments?: readonly { path: string; line: number; body: string }[] }> =
+			[];
+
+		const adapter: GitHubAdapter = {
+			resolveOwnerRepo: async () => "acme/selective",
+			listOpenPrs: async () => [
+				{
+					number: 901,
+					title: "Selective review draft",
+					author: "alice",
+					url: "https://github.com/acme/selective/pull/901",
+					baseRefName: "main",
+					headRefName: "feat/selective",
+					headRefOid: prSha,
+					isDraft: false,
+					updatedAt: "2026-12-01T10:00:00Z",
+				},
+			],
+			ensureWorktree: async () => repoPath,
+			getPrDiff: async () => ({
+				mode: "full",
+				range: "main..HEAD",
+				changedFiles: "src/app.ts | 2 +-",
+				diff: "+const x = 1;",
+				truncated: false,
+			}),
+			getPrChecksAndComments: async () => "All checks passed",
+			postReview: async (opts) => {
+				posted.push({ event: opts.event, body: opts.body, ...(opts.comments ? { comments: opts.comments } : {}) });
+				return "posted";
+			},
+			pushPrChanges: async () => ({ pushedSha: prSha, committed: false, output: "" }),
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+
+		faux.setResponses([
+			// Turn 1: initial local-only review records f-1
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"record_findings",
+						{
+							summary: "Found one null check bug.",
+							findings: [
+								{
+									id: "f-1",
+									severity: "major",
+									file: "src/app.ts",
+									line: 10,
+									title: "Missing null check",
+									details: "req.user may be undefined.",
+									status: "open",
+								},
+							],
+						},
+						{ id: "call-rec-901" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Recorded finding locally."),
+			// Turn 2: after draftReviewForPr, agent calls post_github_review -> should park on approval!
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"post_github_review",
+						{
+							event: "COMMENT",
+							body: "Null check needed on `req.user`.",
+							comments: [{ path: "src/app.ts", line: 10, body: "Guard `req.user` before dereferencing." }],
+						},
+						{ id: "call-post-901" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Posted focused review."),
+		]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath: path.join(tmpDir, "shepherd.db"),
+					worktreesDir: path.join(tmpDir, "worktrees"),
+					postComments: false,
+					explicitPostComments: true,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => {
+				const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+				return rows.length === 1 && rows[0]!.state?.findings.length === 1 && !rows[0]!.busy;
+			});
+
+			const prKey = "acme/selective#901";
+			assert.equal(shepherd.getPostComments(), false);
+
+			const res = await shepherd.draftReviewForPr(prKey, { findingId: "f-1" }, BACKGROUND_CONTEXT);
+			assert.equal(res.findingId, "f-1");
+
+			// Must park on human approval (never post directly)
+			await waitUntil(async () => (await shepherd.listPendingApprovals(BACKGROUND_CONTEXT)).length === 1);
+			const approvals = await shepherd.listPendingApprovals(BACKGROUND_CONTEXT);
+			assert.equal(approvals.length, 1);
+			assert.equal(approvals[0]!.kind, "review");
+			assert.equal(approvals[0]!.inlineComments?.length, 1);
+			assert.equal(posted.length, 0);
+
+			// Approve -> posts once and clears allowOneTimePostReview
+			await shepherd.decideApproval(String(approvals[0]!.taskId), { allow: true }, BACKGROUND_CONTEXT);
+			await waitUntil(async () => posted.length === 1);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			assert.equal(posted.length, 1);
+			assert.equal(posted[0]!.event, "COMMENT");
+			assert.equal(posted[0]!.comments?.[0]?.path, "src/app.ts");
+			const details = await shepherd.getPrDetails(prKey, BACKGROUND_CONTEXT, { includeWorktreeChanges: false });
+			assert.equal(details.state?.allowOneTimePostReview, undefined);
+			assert.equal(shepherd.getPostComments(), false);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

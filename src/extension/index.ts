@@ -32,7 +32,10 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions): 
 		sections: [
 			section("review_rubric", async (input, context) => {
 				const state = await input.read.snapshot(PrStateDoc, input.conversationId, context);
-				return buildReviewRubric(options.postComments ? options.postComments(state?.ownerRepo) : false);
+				const allowPost =
+					(options.postComments ? options.postComments(state?.ownerRepo) : false) ||
+					Boolean(state?.allowOneTimePostReview);
+				return buildReviewRubric(allowPost);
 			}),
 			section("custom_review_instructions", async (input, context) => {
 				const state = await input.read.snapshot(PrStateDoc, input.conversationId, context);
@@ -61,7 +64,7 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions): 
 
 					if (call.name === "post_github_review") {
 						const pr = await api.snapshot(PrStateDoc, api.conversationId, context);
-						if (options.postComments && !options.postComments(pr?.ownerRepo)) {
+						if (options.postComments && !options.postComments(pr?.ownerRepo) && !pr?.allowOneTimePostReview) {
 							return {
 								block:
 									"Posting GitHub PR review comments is disabled (postComments: false). Keep your findings local in record_findings and do not call post_github_review.",

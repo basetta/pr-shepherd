@@ -1208,6 +1208,25 @@ async function runRepl(options: {
 						console.log(`${GREEN}Approved ${ref.key} on GitHub.${RESET}${resOut ? ` ${DIM}(${resOut})${RESET}` : ""}`);
 						break;
 					}
+					case "draft-review": {
+						const id = rest[0];
+						const maybeFinding = rest[1]?.trim();
+						const findingId = maybeFinding && /^f-\d+$/i.test(maybeFinding) ? maybeFinding : undefined;
+						const instruction = (findingId ? rest.slice(2) : rest.slice(1)).join(" ").trim() || undefined;
+						if (!id) {
+							console.log("Usage: draft-review <pr-number|owner/repo#number> [finding-id] [instruction]");
+							break;
+						}
+						const res = await shepherd.draftReviewForPr(
+							id,
+							{ ...(findingId ? { findingId } : {}), ...(instruction ? { instruction } : {}) },
+							BACKGROUND_CONTEXT,
+						);
+						console.log(
+							`${CYAN}Requested approval-gated GitHub review draft for ${res.ref.key}${res.findingId ? ` (${res.findingId})` : ""} (${res.mode}).${RESET}`,
+						);
+						break;
+					}
 					case "reject": {
 						const id = rest[0];
 						const note = rest.slice(1).join(" ").trim() || undefined;
@@ -1446,6 +1465,7 @@ ${BOLD}Commands:${RESET}
   approvals                      List all parked GitHub review or git push approvals
   approve <pr|taskId>            Signal approval to publish the parked review or push commits
   approve-pr <pr> [comment]      Directly approve a PR on GitHub (even when no draft is parked)
+  draft-review <pr> [f-N] [msg]  Draft an approval-gated GitHub review (even with post_comments=false)
   reject <pr|taskId> [feedback]  Reject the parked review/push and send feedback to the agent
   models [filter]                List available models (proxy, OAuth, and env-keyed providers)
   model [pr] <provider>/<id>     Show or switch model globally (persisted) or for a single PR

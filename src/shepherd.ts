@@ -61,6 +61,7 @@ import {
 	type MergeMethod,
 	type PrCiStatus,
 	type PrCommentsSnapshot,
+	type PrFinding,
 	type PrLifecycleStatus,
 	type PrState,
 	type ReviewEvent,
@@ -1587,8 +1588,103 @@ export class PrShepherd {
 			...(decision.overrideEvent !== undefined ? { overrideEvent: decision.overrideEvent } : {}),
 			...(decision.overrideBody !== undefined ? { overrideBody: decision.overrideBody } : {}),
 		};
+		if (!decision.allow) {
+			const conv = await this.harness.conversation(match.conversationId, context);
+			if (conv) {
+				await conv
+					.commit(async (tx) => {
+						const doc = await tx.doc(PrStateDoc, match.conversationId);
+						delete doc.allowOneTimePostReview;
+					}, context)
+					.catch(() => {});
+			}
+		}
 		const result = await this.harness.signal(match.taskId, PostReviewApproval, match.signalKey, payload, context);
 		return { approval: match, result };
+	}
+
+	/**
+	 * Ask the PR's agent to draft an approval-gated `post_github_review` for either a single finding
+	 * or the PR's open findings — even when global `post_comments` is `false`.
+	 * Nothing is published until the human explicitly approves the parked review.
+	 */
+	async draftReviewForPr(
+		identifier: string,
+		options?: { readonly findingId?: string; readonly instruction?: string },
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{
+		readonly ref: TrackedPrRef;
+		readonly findingId?: string;
+		readonly mode: "steer" | "followUp";
+	}> {
+		const ref = await this.resolvePr(identifier, context);
+		const conv = await this.harness.conversation(ref.conversationId, context);
+		if (!conv) throw new Error(`Conversation ${ref.conversationId} not found for ${ref.key}`);
+
+		const findingId = options?.findingId?.trim() || undefined;
+		const instruction = options?.instruction?.trim() || undefined;
+
+		const { targetFinding, openCount } = await conv.commit(async (tx) => {
+			const doc = await tx.doc(PrStateDoc, ref.conversationId);
+			let found: PrFinding | undefined;
+			if (findingId) {
+				found = doc.findings.find((f) => f.id === findingId);
+				if (!found) throw new Error(`Finding "${findingId}" not found on ${ref.key}`);
+			}
+			doc.allowOneTimePostReview = true;
+			return {
+				targetFinding: found ? { ...found } : undefined,
+				openCount: doc.findings.filter((f) => f.status === "open").length,
+			};
+		}, context);
+
+		const promptLines: string[] = [];
+		if (targetFinding) {
+			const loc = targetFinding.file
+				? `${targetFinding.file}${targetFinding.line ? `:${targetFinding.line}` : ""}`
+				: "(no file/line)";
+			promptLines.push(
+				`The human reviewer wants to post a focused GitHub review comment for finding \`${targetFinding.id}\` on ${ref.key}.`,
+				"",
+				`Finding: [${targetFinding.severity}] ${targetFinding.title}`,
+				`Location: ${loc}`,
+				`Details: ${targetFinding.details}`,
+				...(targetFinding.agentResponse ? [`Latest agent explanation: ${targetFinding.agentResponse}`] : []),
+				"",
+				"Please draft a concise, constructive GitHub review by calling `post_github_review` (this is approval-gated and will park for human review before posting).",
+				targetFinding.file && targetFinding.line
+					? `- Include an inline comment in \`comments\` at \`${targetFinding.file}:${targetFinding.line}\` (verify the line is on the RIGHT side of the PR diff first; if not, include the location clearly in \`body\`).`
+					: "- Put the comment clearly in `body`.",
+				"- Use `event: \"COMMENT\"` unless the finding is a clear blocking bug warranting `REQUEST_CHANGES`.",
+				"- Do NOT repeat other unrelated findings in this single-finding review draft.",
+			);
+		} else {
+			promptLines.push(
+				`The human reviewer explicitly requested an on-demand GitHub review draft for ${ref.key} (${openCount} open finding(s) currently recorded).`,
+				"",
+				"Please call `post_github_review` (approval-gated — it will park for human approval before posting) summarizing the actionable open findings and attaching inline `file:line` comments in `comments` for findings anchored to changed diff lines.",
+				"Keep the tone concise, objective, and constructive. Do NOT modify files or push commits unless asked.",
+			);
+		}
+		if (instruction) {
+			promptLines.push("", `Additional instruction from human: ${instruction}`);
+		}
+
+		const live = await this.harness.snapshot(LiveDoc, ref.conversationId, context);
+		const mode = live?.run ? "steer" : "followUp";
+		await conv.submit(
+			{
+				type: "input",
+				content: promptLines.join("\n"),
+				whenBusy: "steer",
+			},
+			context,
+		);
+		return {
+			ref,
+			...(targetFinding ? { findingId: targetFinding.id } : {}),
+			mode,
+		};
 	}
 
 	/** Directly approve a pull request on GitHub (when no agent review/push approval is parked) and record it durably. */

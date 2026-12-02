@@ -171,6 +171,8 @@ export type PrState = {
 	hasUnreadComments?: boolean;
 	commentsSnapshot?: PrCommentsSnapshot;
 	forkedFromPrKey?: string;
+	/** Temporary one-time opt-in allowing `post_github_review` (still approval-gated) even when `post_comments = false`. */
+	allowOneTimePostReview?: boolean;
 };
 
 /** Session-scoped index of watched local repositories, tracked PR conversations, and the poller task. */
