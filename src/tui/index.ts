@@ -68,7 +68,12 @@ import {
 } from "./types.ts";
 import { filterAgentRows, renderAgentsPane } from "./views/agents.ts";
 import { renderDetailPane } from "./views/detail.ts";
-import { renderEventsPane, renderHelpPane, renderKeyLegend } from "./views/events.ts";
+import {
+	compositeFloatingBox,
+	renderEventsPane,
+	renderHelpModal,
+	renderKeyLegend,
+} from "./views/events.ts";
 import { renderModelPickerPane } from "./views/models.ts";
 import {
 	filterPrRows,
@@ -114,7 +119,15 @@ export {
 } from "./types.ts";
 export { filterAgentRows, renderAgentsPane } from "./views/agents.ts";
 export { renderDetailPane } from "./views/detail.ts";
-export { renderEventsPane, renderHelpPane, renderKeyLegend } from "./views/events.ts";
+export {
+	compositeFloatingBox,
+	renderEventsPane,
+	renderHelpModal,
+	renderHelpPane,
+	renderKeyLegend,
+	type FloatingBox,
+	type HelpModalOptions,
+} from "./views/events.ts";
 export { renderModelPickerPane } from "./views/models.ts";
 export {
 	filterPrRows,
@@ -214,6 +227,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let activeDetailPrKey: string | undefined;
 	let statusMessage = "Ready. Use ↑/↓ to browse PRs, Enter to inspect findings, m to choose model, ? for help.";
 	let showHelpOverlay = false;
+	let helpScrollOffset = 0;
 	let promptState: InputPromptState | undefined;
 	let busyAction = false;
 
@@ -736,7 +750,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 		// 2. Live working-agents banner (visible across Table and Detail views whenever 1+ agents are running)
 		const showActivityBanner =
-			!showHelpOverlay && mode !== "models" && mode !== "agents" && mode !== "events" && agentActivity.workingCount > 0;
+			mode !== "models" && mode !== "agents" && mode !== "events" && agentActivity.workingCount > 0;
 		if (showActivityBanner) {
 			lines.push(renderWorkingAgentsBanner(agentActivity, rows, workingSince, spin, now, cols));
 		}
@@ -754,9 +768,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		const currentDetail = detailFor(currentRow);
 		const currentApproval = pendingApprovalFor(currentRow);
 
-		if (showHelpOverlay) {
-			lines.push(...renderHelpPane(cols, bodyHeight));
-		} else if (mode === "events") {
+		if (mode === "events") {
 			lines.push(
 				...renderEventsPane(localEventLog, eventsScrollOffset, cols, bodyHeight, (nextOffset) => {
 					eventsScrollOffset = nextOffset;
@@ -890,9 +902,25 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			lines.push(truncateAnsi(renderKeyLegend(mode, detailTab, Boolean(currentApproval)), cols));
 		}
 
+		let renderedLines = lines.slice(0, termRows);
+		if (showHelpOverlay) {
+			const helpBox = renderHelpModal({
+				cols,
+				rows: Math.max(8, termRows - 2),
+				activeMode: mode,
+				scrollOffset: helpScrollOffset,
+				setScrollOffset: (nextOffset) => {
+					helpScrollOffset = nextOffset;
+				},
+			});
+			renderedLines = compositeFloatingBox(renderedLines, helpBox, cols, {
+				minTop: 1,
+				dimStartRow: 1,
+			});
+		}
+
 		// Write full frame in one synchronized buffer write to prevent flicker
-		const frame = `${ESC}[H${lines
-			.slice(0, termRows)
+		const frame = `${ESC}[H${renderedLines
 			.map((l) => `${l.replace(/[\r\n]+/g, " ")}${ESC}[K`)
 			.join("\n")}${ESC}[J`;
 		output.write(frame);
@@ -1278,15 +1306,42 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				}
 
 				if (showHelpOverlay) {
-					if (key.name === "escape" || str === "?" || str === "q" || key.name === "return") {
+					if (key.name === "escape" || str === "?" || str === "q" || key.name === "return" || key.name === "enter") {
 						showHelpOverlay = false;
 						render();
+						return;
+					}
+					if (key.name === "up" || str === "k") {
+						helpScrollOffset = Math.max(0, helpScrollOffset - 1);
+						render();
+						return;
+					}
+					if (key.name === "down" || str === "j") {
+						helpScrollOffset += 1;
+						render();
+						return;
+					}
+					if (key.name === "pageup" || str === "u") {
+						helpScrollOffset = Math.max(0, helpScrollOffset - 8);
+						render();
+						return;
+					}
+					if (key.name === "pagedown" || str === " ") {
+						helpScrollOffset += 8;
+						render();
+						return;
+					}
+					if (key.name === "home" || str === "g") {
+						helpScrollOffset = 0;
+						render();
+						return;
 					}
 					return;
 				}
 
 				if (str === "?") {
 					showHelpOverlay = true;
+					helpScrollOffset = 0;
 					render();
 					return;
 				}

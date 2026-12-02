@@ -7,6 +7,7 @@ import type { LoadedPiConfig } from "../src/pi-models.ts";
 import type { AgentActivity, AgentRunRow, AgentsOverview, PendingApproval, PrShepherd, PrSummaryRow } from "../src/shepherd.ts";
 import type { PrFinding, PrState, TrackedPrRef } from "../src/state.ts";
 import {
+	compositeFloatingBox,
 	filterAgentRows,
 	filterPrRows,
 	formatAge,
@@ -20,6 +21,7 @@ import {
 	renderAgentsPane,
 	renderDetailPane,
 	renderEventsPane,
+	renderHelpModal,
 	renderModelPickerPane,
 	renderPrFilterBar,
 	renderPrTable,
@@ -1330,4 +1332,54 @@ test("status filtering, repo filtering, human/bot filter, smart search tokens, a
 	assert.match(bar, /\[R:cli\]/);
 	assert.match(bar, /\[S:oldest\]/);
 	assert.match(bar, /\[\/@bob\]/);
+});
+
+test("renderHelpModal and compositeFloatingBox render a centered floating window with scrolling", () => {
+	// Wide terminal: 2-column rounded modal with all sections visible and exact border width
+	const wideBox = renderHelpModal({ cols: 128, rows: 32, activeMode: "table" });
+	assert.equal(wideBox.width, 120);
+	assert.ok(wideBox.lines[0]!.includes("╭─"));
+	assert.ok(wideBox.lines[wideBox.lines.length - 1]!.includes("╰─"));
+	for (const line of wideBox.lines) {
+		assert.equal(visibleLength(line), wideBox.width);
+	}
+	const widePlain = wideBox.lines.map(stripAnsi).join("\n");
+	assert.match(widePlain, /PR Shepherd Help · PR Table/);
+	assert.match(widePlain, /PR TABLE FILTERS & SORT/);
+	assert.match(widePlain, /SEARCH SYNTAX/);
+	assert.match(widePlain, /PR INSPECTOR/);
+	assert.match(widePlain, /SETTINGS & REPOS/);
+	assert.doesNotMatch(widePlain, /↑\/↓ scroll/);
+
+	// Compositing preserves header row (row 0), dims backdrop, and centers the floating window
+	const bg = Array.from({ length: 34 }, (_, i) =>
+		i === 0 ? "HEADER ROW" : `bg-row-${i}  [💬 new]  Fix auth middleware edge case`,
+	);
+	const composited = compositeFloatingBox(bg, wideBox, 128, { minTop: 1, dimStartRow: 1 });
+	assert.equal(composited.length, 34);
+	assert.equal(composited[0], "HEADER ROW");
+	assert.ok(composited[1]!.includes("\x1b[2m"));
+	const compositedPlain = composited.map(stripAnsi).join("\n");
+	assert.match(compositedPlain, /╭─ PR Shepherd Help · PR Table/);
+	assert.match(compositedPlain, /bg-row-1/);
+
+	// Narrow/short terminal: single-column with scroll indicator and clamped offset
+	let clamped = -1;
+	const narrowBox = renderHelpModal({
+		cols: 78,
+		rows: 18,
+		activeMode: "detail",
+		scrollOffset: 999,
+		setScrollOffset: (next) => {
+			clamped = next;
+		},
+	});
+	assert.ok(clamped > 0);
+	for (const line of narrowBox.lines) {
+		assert.equal(visibleLength(line), narrowBox.width);
+	}
+	const narrowPlain = narrowBox.lines.map(stripAnsi).join("\n");
+	assert.match(narrowPlain, /PR Shepherd Help · PR Inspector/);
+	assert.match(narrowPlain, /↑\/↓ scroll/);
+	assert.match(narrowPlain, /SETTINGS & REPOS/);
 });
