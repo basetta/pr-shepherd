@@ -48,7 +48,7 @@ export function renderHelpPane(cols: number, height: number): string[] {
 		"",
 		`  ${BOLD}↑ / ↓  (or j / k)${RESET}   Move selection in PR table, findings list, or scroll text`,
 		`  ${BOLD}Enter / →${RESET}           Inspect selected PR (Enter also starts review on idle REVIEWING PRs)`,
-		`  ${BOLD}Esc / ← / b${RESET}         Back to PR table (or clear active search filter)`,
+		`  ${BOLD}Esc / ← / b / q${RESET}     Back to previous view (or clear active search filter)`,
 		`  ${BOLD}Tab / 1 / 2 / 3 / 4 / 5 / 6${RESET} Switch tabs in PR inspector (Findings / Approval / Live / Changes / CI / Comments)`,
 		`  ${BOLD}D${RESET}                   Inspect code changes / git diff made by the agent in the PR worktree`,
 		`  ${BOLD}i${RESET}                   Inspect CI checks & failing job logs (press 'w' in CI tab to fix CI)`,
@@ -63,7 +63,7 @@ export function renderHelpPane(cols: number, height: number): string[] {
 		`  ${BOLD}v / S / /${RESET}           Cycle PR filter / Cycle PR sort (updated→oldest→newest→findings→status) / Search`,
 		`  ${BOLD}+ / - / p${RESET}           Add watched repo / Remove watched repo / Poll now`,
 		`  ${BOLD}m / M${RESET}               Choose model (m: default & all PRs, M: selected PR only)`,
-		`  ${BOLD}: / q / Ctrl+C${RESET}      Switch to command REPL / Quit cleanly (state persists in SQLite)`,
+		`  ${BOLD}: / Ctrl+C${RESET}          Switch to command REPL / Quit cleanly (twice within 2s if agents are working)`,
 		"",
 		`  ${DIM}Press Esc, Enter, or ? to close help.${RESET}`,
 	];
@@ -74,12 +74,12 @@ export function renderHelpPane(cols: number, height: number): string[] {
 
 export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boolean): string {
 	if (mode === "models") return `${DIM}type:filter  ↑/↓:select  Tab:all/this-PR  Enter:apply  Esc:clear/cancel${RESET}`;
-	if (mode === "events") return `${DIM}Esc/L:back  ↑/↓/PgUp/PgDn:scroll  q:quit${RESET}`;
+	if (mode === "events") return `${DIM}Esc/L/q:back  ↑/↓/PgUp/PgDn:scroll  Ctrl+C:quit${RESET}`;
 	if (mode === "agents") {
-		return `${DIM}Esc/g:back  ↑/↓:nav  Tab/v:filter  Enter:inspect/start  r:retry  s:steer  a:approve  ${hasApproval ? "x:reject  " : ""}K:abort  M:model  ?:help  q:quit${RESET}`;
+		return `${DIM}Esc/g/q:back  ↑/↓:nav  Tab/v:filter  Enter:inspect/start  r:retry  s:steer  a:approve  ${hasApproval ? "x:reject  " : ""}K:abort  M:model  ?:help  Ctrl+C:quit${RESET}`;
 	}
 	if (mode === "table") {
-		return `${DIM}↑/↓:nav  Enter:inspect  i:ci  D:diff  U:rebase  G:merge  a:approve  ${hasApproval ? "x:reject  " : ""}c:close  /:search  v:filter  S:sort  g:agents  L:log  ?:help  q:quit${RESET}`;
+		return `${DIM}↑/↓:nav  Enter:inspect  i:ci  D:diff  U:rebase  G:merge  a:approve  ${hasApproval ? "x:reject  " : ""}c:close  /:search  v:filter  S:sort  g:agents  L:log  ?:help  Ctrl+C:quit${RESET}`;
 	}
 	const extra =
 		tab === "findings"

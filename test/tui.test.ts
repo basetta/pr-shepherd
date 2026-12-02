@@ -846,7 +846,13 @@ test("runInteractiveTui: arrow navigation + immediate Enter renders PR detail wi
 	await wait(80);
 	assert.match(lastFrame(), /First PR alpha/);
 
+	// Pressing q on the main table does NOT quit — hints Ctrl+C instead
 	fakeInput.write("q");
+	await wait(15);
+	assert.match(lastFrame(), /Press Ctrl\+C to quit\./);
+
+	// Ctrl+C quits immediately when 0 agents are working
+	fakeInput.write("\x03");
 	const exitAction = await tuiPromise;
 	assert.equal(exitAction, "quit");
 
@@ -1002,9 +1008,113 @@ test("runInteractiveTui: pressing Enter on an idle REVIEWING PR starts reviewPrN
 	assert.deepEqual(reviewCalls, ["acme/web#202"]);
 	assert.match(lastFrame(), /Started review for acme\/web#202 @ deadbeef/);
 
+	// Pressing q in detail view returns to table (does not quit)
 	fakeInput.write("q");
+	await wait(20);
+	assert.match(lastFrame(), /Already reviewed PR/);
+
+	fakeInput.write("\x03");
 	const exitAction = await tuiPromise;
 	assert.equal(exitAction, "quit");
+});
+
+test("runInteractiveTui: requires double Ctrl+C within 2s when agents are actively working", async () => {
+	const prRef = makePrRef({ number: 301, title: "Active PR" });
+	const prRows: PrSummaryRow[] = [
+		makePrRow(prRef, { busy: true, state: makePrState(prRef, { status: "reviewing", findings: [] }) }),
+	];
+	const fakeWatch = <T,>(value: T) => ({
+		value,
+		start() {},
+		async stop() {},
+	});
+	const fakeShepherd = {
+		harness: {
+			async watchTaskGraph() {
+				return fakeWatch({ tasks: {} });
+			},
+			async watchDoc() {
+				return fakeWatch({ repos: {}, prs: {} });
+			},
+		},
+		config: { dbPath: "/tmp/test.sqlite", pollIntervalMs: 60_000 },
+		getDefaultModel: () => DEFAULT_MODEL,
+		getThinkingLevel: () => undefined,
+		getPostComments: () => true,
+		listRepos: async () => [],
+		listPrs: async () => prRows,
+		listPendingApprovals: async () => [],
+		getAgentActivity: async (): Promise<AgentActivity> => ({
+			workingCount: 1,
+			awaitingApprovalCount: 0,
+			polling: false,
+			workingConversationIds: new Set([prRef.conversationId]),
+			workingAgents: [{ conversationId: prRef.conversationId, prKey: prRef.key, label: "#301", activity: "thinking" }],
+		}),
+		getAgentsOverview: async (): Promise<AgentsOverview> => ({
+			agents: [],
+			sessionUsage: {
+				inputTokens: 0,
+				outputTokens: 0,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				totalTokens: 0,
+				totalCost: 0,
+				byModel: [],
+			},
+			workingCount: 1,
+			awaitingApprovalCount: 0,
+			polling: false,
+		}),
+	} as unknown as PrShepherd;
+
+	const fakeInput = new PassThrough() as unknown as NodeJS.ReadStream;
+	Object.assign(fakeInput, { isTTY: true, setRawMode: () => fakeInput });
+	const chunks: string[] = [];
+	const fakeOutput = new PassThrough() as unknown as NodeJS.WriteStream;
+	Object.assign(fakeOutput, { isTTY: true, columns: 120, rows: 32 });
+	fakeOutput.on("data", (chunk: Buffer) => chunks.push(chunk.toString("utf8")));
+
+	const fakeModels = {
+		getProviders: () => [],
+		getModels: () => [],
+		getModel: () => undefined,
+	} as unknown as Models;
+	const fakePiConfig = {
+		agentDir: "/tmp/pi",
+		loadedProviders: [],
+		authProviders: [],
+		enabledModels: [],
+	} as unknown as LoadedPiConfig;
+
+	let exited = false;
+	const tuiPromise = runInteractiveTui({
+		shepherd: fakeShepherd,
+		models: fakeModels,
+		piConfig: fakePiConfig,
+		currentModel: () => DEFAULT_MODEL,
+		onModelChanged: () => {},
+		input: fakeInput,
+		output: fakeOutput,
+	}).then((res) => {
+		exited = true;
+		return res;
+	});
+
+	const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+	const lastFrame = () => stripAnsi(chunks[chunks.length - 1] ?? "");
+
+	await wait(40);
+	// First Ctrl+C warns without exiting
+	fakeInput.write("\x03");
+	await wait(25);
+	assert.equal(exited, false);
+	assert.match(lastFrame(), /1 agent\(s\) still working — press Ctrl\+C again within 2s to quit/);
+
+	// Second Ctrl+C within 2s exits cleanly
+	fakeInput.write("\x03");
+	const action = await tuiPromise;
+	assert.equal(action, "quit");
 });
 
 test("formatAge, sortPrRows, responsive PR table with AGE/DRAFT, and enriched Agents view", () => {

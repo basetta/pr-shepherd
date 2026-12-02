@@ -1156,14 +1156,24 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				resolve(action);
 			};
 
+			let lastCtrlCAt = 0;
+
 			onKeypress = (str: string, rawKey?: readline.Key) => {
 				if (closed) return;
 				const key: readline.Key = rawKey ?? {};
 
 				if (key.ctrl && key.name === "c") {
+					const nowTs = Date.now();
+					if (agentActivity.workingCount > 0 && nowTs - lastCtrlCAt > 2_000) {
+						lastCtrlCAt = nowTs;
+						statusMessage = `${YELLOW}${BOLD}${agentActivity.workingCount} agent(s) still working — press Ctrl+C again within 2s to quit (state persists in SQLite).${RESET}`;
+						render();
+						return;
+					}
 					finish("quit");
 					return;
 				}
+				lastCtrlCAt = 0;
 
 				// Inline text prompt input handling
 				if (promptState) {
@@ -1273,10 +1283,6 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				}
 
 				// Shared global actions
-				if (str === "q") {
-					finish("quit");
-					return;
-				}
 				if (str === ":") {
 					finish("repl");
 					return;
@@ -1293,7 +1299,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					return;
 				}
 				if (mode === "events") {
-					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b") {
+					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b" || str === "q") {
 						mode = eventsReturnMode;
 						render();
 						return;
@@ -1399,7 +1405,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 				if (mode === "agents") {
 					const list = filteredAgents();
-					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b") {
+					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b" || str === "q") {
 						mode = agentsReturnMode;
 						render();
 						return;
@@ -1578,8 +1584,13 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						}
 						return;
 					}
+					if (str === "q") {
+						statusMessage = `${DIM}Press Ctrl+C to quit.${RESET}`;
+						render();
+						return;
+					}
 				} else if (mode === "detail") {
-					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b") {
+					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b" || str === "q") {
 						mode = "table";
 						activeDetailPrKey = undefined;
 						void stopPrWatch();
