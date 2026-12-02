@@ -4,14 +4,25 @@
   "private": true,
   "type": "module",
   "description": "Stateful local PR review shepherd built on @earendil-works/pi-durable",
-  "bin": {
-    "pr-shepherd": "./src/cli.ts"
+  "homepage": "https://github.com/basetta/pr-shepherd",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/basetta/pr-shepherd.git"
   },
+  "bin": {
+    "pr-shepherd": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
     "start": "node src/cli.ts",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "prepack": "npm run build",
     "screenshots": "node tools/generate-screenshots.ts",
     "lint": "biome lint",
     "format": "biome format --write",

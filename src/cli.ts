@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
@@ -42,6 +43,7 @@ Commands (one-shot, non-interactive):
 
 Options:
   -h, --help                 Show this help message and exit
+  -v, --version              Show version number and exit
   -c, --config <path>        Path to TOML config file (default: $XDG_CONFIG_HOME/pr-shepherd/config.toml)
   --init-config [path]       Write a starter config.toml (add --force to overwrite)
   -r, --repo <path>          Local git repository to watch (repeatable)
@@ -240,10 +242,24 @@ async function runOneShotCommand(
 	}
 }
 
+function readPackageVersion(): string {
+	try {
+		const raw = readFileSync(new URL("../package.json", import.meta.url), "utf8");
+		const parsed = JSON.parse(raw) as { version?: unknown };
+		return typeof parsed.version === "string" && parsed.version.trim() ? parsed.version.trim() : "0.0.0";
+	} catch {
+		return "0.0.0";
+	}
+}
+
 async function main(): Promise<void> {
 	const argv = process.argv.slice(2);
 	if (argv.includes("--help") || argv.includes("-h")) {
 		printCliUsage();
+		return;
+	}
+	if (argv.includes("--version") || argv.includes("-v")) {
+		console.log(`pr-shepherd ${readPackageVersion()}`);
 		return;
 	}
 	const forceRepl = argv.includes("--repl");

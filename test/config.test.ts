@@ -488,12 +488,16 @@ test("PR Shepherd: setThinkingLevel persists to SQLite, updates conversations, a
 	}
 });
 
-test("CLI binary executes directly via shebang and handles --help", async () => {
+test("CLI binary executes directly via shebang and handles --help and --version", async () => {
 	const cliPath = path.resolve(import.meta.dirname, "../src/cli.ts");
 	const { stdout } = await execFileAsync(cliPath, ["--help"]);
 	assert.match(stdout, /Usage:\s+pr-shepherd \[options\]/);
 	assert.match(stdout, /--init-config/);
 	assert.match(stdout, /--thinking <level>/);
+	assert.match(stdout, /-v, --version/);
+
+	const { stdout: verOut } = await execFileAsync(cliPath, ["--version"]);
+	assert.match(verOut.trim(), /^pr-shepherd \d+\.\d+\.\d+/);
 });
 
 test("config.toml parses [repo.\"owner/repo\"] overrides and merges per-repo filters", async () => {

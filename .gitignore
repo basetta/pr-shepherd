@@ -1,4 +1,6 @@
 node_modules/
+dist/
+*.tgz
 .pr-shepherd/
 *.sqlite
 *.sqlite-wal

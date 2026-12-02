@@ -8,6 +8,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 import { formatApprovalMarkdown, formatFindingMarkdown, formatPrReviewMarkdown } from "../src/export.ts";
+import { renderHomebrewFormula } from "../tools/render-homebrew-formula.ts";
 import type { GitHubAdapter } from "../src/git.ts";
 import { formatPreflightReport, parseGitRemoteUrl, runStartupPreflight, type PreflightCmdRunner } from "../src/preflight.ts";
 import { PrShepherd } from "../src/shepherd.ts";
@@ -436,4 +437,20 @@ test("startup preflight checks parse remotes, verify gh/ssh auth, and report act
 	});
 	assert.equal(refusedReport.ok, false);
 	assert.equal(completeCalls, callsBefore);
+});
+
+test("renderHomebrewFormula produces a valid Homebrew formula for GitHub Release tarballs", () => {
+	const rb = renderHomebrewFormula({
+		version: "0.2.0",
+		url: "https://github.com/basetta/pr-shepherd/releases/download/v0.2.0/pr-shepherd-0.2.0.tgz",
+		sha256: "a".repeat(64),
+	});
+	assert.match(rb, /class PrShepherd < Formula/);
+	assert.match(rb, /url "https:\/\/github\.com\/basetta\/pr-shepherd\/releases\/download\/v0\.2\.0\/pr-shepherd-0\.2\.0\.tgz"/);
+	assert.match(rb, /sha256 "a{64}"/);
+	assert.match(rb, /depends_on "gh"/);
+	assert.match(rb, /depends_on "node"/);
+	assert.match(rb, /system "npm", "install", \*std_npm_args/);
+	assert.match(rb, /write_env_script libexec\/"bin\/pr-shepherd"/);
+	assert.match(rb, /pr-shepherd --version/);
 });

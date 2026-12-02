@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Resolve version and validate tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          TAG_VERSION="${TAG#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "Tag version ($TAG_VERSION) does not match package.json version ($PKG_VERSION)." >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify lint, typecheck, and tests
+        run: npm run check
+
+      - name: Build and pack release tarball
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run build
+          node dist/cli.js --version
+          TARBALL="$(npm pack --silent | tail -n 1)"
+          SHA256="$(sha256sum "$TARBALL" | awk '{print $1}')"
+          printf "%s  %s\n" "$SHA256" "$TARBALL" > SHA256SUMS.txt
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke-test packed tarball via global install
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_PREFIX="$(mktemp -d)"
+          npm install --global --prefix "$TMP_PREFIX" --ignore-scripts "./${{ steps.pack.outputs.tarball }}"
+          "$TMP_PREFIX/bin/pr-shepherd" --version | grep -F "${{ steps.meta.outputs.version }}"
+          "$TMP_PREFIX/bin/pr-shepherd" --help >/dev/null
+
+      - name: Render Homebrew formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARBALL_URL="https://github.com/${{ github.repository }}/releases/download/${{ steps.meta.outputs.tag }}/${{ steps.pack.outputs.tarball }}"
+          node tools/render-homebrew-formula.ts \
+            --version "${{ steps.meta.outputs.version }}" \
+            --url "$TARBALL_URL" \
+            --sha256 "${{ steps.pack.outputs.sha256 }}" \
+            > pr-shepherd.rb
+          cat pr-shepherd.rb
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARBALL="${{ steps.pack.outputs.tarball }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TARBALL" SHA256SUMS.txt pr-shepherd.rb --clobber
+          else
+            gh release create "$TAG" "$TARBALL" SHA256SUMS.txt pr-shepherd.rb \
+              --title "$TAG" \
+              --generate-notes
+          fi
+
+      - name: Update Homebrew tap (basetta/homebrew-tap)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'basetta/homebrew-tap' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not set; skipping automatic push to $TAP_REPO."
+            echo "The rendered pr-shepherd.rb formula was uploaded as a release asset."
+            exit 0
+          fi
+          WORK_DIR="$(mktemp -d)"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" "$WORK_DIR"
+          mkdir -p "$WORK_DIR/Formula"
+          cp pr-shepherd.rb "$WORK_DIR/Formula/pr-shepherd.rb"
+          cd "$WORK_DIR"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "Formula/pr-shepherd.rb is already up to date."
+          else
+            git add Formula/pr-shepherd.rb
+            git commit -m "pr-shepherd ${{ steps.meta.outputs.version }}"
+            git push origin HEAD
+          fi

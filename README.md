@@ -28,6 +28,26 @@ Each open pull request gets its own persistent conversation thread and isolated 
 
 ## Quick Start
 
+### Install via Homebrew (macOS / Linux)
+
+```bash
+brew tap basetta/tap
+brew install pr-shepherd
+
+# Or in a single command:
+brew install basetta/tap/pr-shepherd
+```
+
+Homebrew automatically installs Node.js and the GitHub CLI (`gh`) and pins `pr-shepherd` to Homebrew's Node runtime so it works even if your shell uses an older Node version via `nvm`/`fnm`.
+
+Upgrade later with:
+
+```bash
+brew upgrade pr-shepherd
+```
+
+### Run from Source
+
 ```bash
 npm install
 
@@ -41,12 +61,14 @@ npm start -- --repo /path/to/repo-a --repo /path/to/repo-b --max-concurrency 3 -
 npm start -- --repl
 ```
 
-### Global CLI Install
+### Global CLI Install (from Source)
 
-To run `pr-shepherd` from any directory without `cd`ing into this repo:
+To run `pr-shepherd` from any directory using your local checkout:
 
 ```bash
+npm run build
 npm link
+pr-shepherd --version
 pr-shepherd --help
 pr-shepherd --repo /path/to/your/repo
 
@@ -311,16 +333,32 @@ test/
   shepherd.test.ts Core durable workflow, crash/restart, approvals, and local-only mode tests
   tui.test.ts    Deterministic ANSI and pure TUI view renderer tests
 tools/
-  generate-screenshots.ts  Captures Retina PNG screenshots of the live TUI with demo data
+  generate-screenshots.ts    Captures Retina PNG screenshots of the live TUI with demo data
+  render-homebrew-formula.ts Renders Formula/pr-shepherd.rb for GitHub Release tarballs
 ```
 
 ## Development
 
 ```bash
 npm run check         # Run lint + typecheck + tests
+npm run build         # Compile src/ -> dist/cli.js (used by npm pack & Homebrew)
 npm run lint          # Run Biome linter
 npm run format        # Format code with Biome
 npm run typecheck
 npm test
 npm run screenshots   # Regenerate docs/screenshots/*.png via headless Chrome/Chromium
 ```
+
+## Releasing (Homebrew Tap)
+
+Releases are automated via `.github/workflows/release.yml`:
+
+1. **One-time tap setup**:
+   - Create a public GitHub repo `basetta/homebrew-tap` (can be empty or have a `README.md`).
+   - Create a fine-grained GitHub Personal Access Token with **Contents: Read and write** access to `basetta/homebrew-tap` and save it as the `HOMEBREW_TAP_TOKEN` repository secret in `basetta/pr-shepherd`.
+2. **Cut a release**:
+   ```bash
+   npm version patch   # or minor / major — updates package.json and creates a vX.Y.Z tag
+   git push origin main --follow-tags
+   ```
+   GitHub Actions verifies `npm run check`, builds & smoke-tests `pr-shepherd-X.Y.Z.tgz`, publishes the GitHub Release (with `SHA256SUMS.txt` and rendered `pr-shepherd.rb`), and pushes `Formula/pr-shepherd.rb` to `basetta/homebrew-tap`.
