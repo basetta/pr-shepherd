@@ -14,6 +14,7 @@ import {
 	colorizeDiffLine,
 	CYAN,
 	DIM,
+	formatAge,
 	formatCost,
 	formatElapsed,
 	formatMergeBadge,
@@ -77,9 +78,15 @@ export function renderDetailPane(
 		row.ref.mergeStateStatus ?? row.state?.mergeStateStatus,
 		row.ref.reviewDecision ?? row.state?.reviewDecision,
 	);
+	const reviewedMark = (detail.lastReviewedSha ?? row.state?.lastReviewedSha) === row.ref.headSha ? "✓" : "·";
+	const draftBadge = row.ref.isDraft ? ` ${YELLOW}[DRAFT]${RESET}` : "";
+	const ageBits: string[] = [];
+	if (row.ref.createdAt) ageBits.push(`age ${formatAge(row.ref.createdAt, now)}`);
+	if (row.ref.updatedAt) ageBits.push(`upd ${formatAge(row.ref.updatedAt, now)}`);
+	const ageSuffix = ageBits.length > 0 ? ` | ${ageBits.join(" · ")}` : "";
 	lines.push(
 		truncateAnsi(
-			` ${BOLD}${row.ref.key}${RESET}: ${row.ref.title}  ${DIM}(@${row.ref.author} | ${row.ref.headRef} -> ${row.ref.baseRef} | sha ${row.ref.headSha.slice(0, 8)})${RESET}${ghMergeBadge}${modelBadge}${costBadge}`,
+			` ${BOLD}${row.ref.key}${RESET}${draftBadge}: ${row.ref.title}  ${DIM}(@${row.ref.author} | ${row.ref.headRef} -> ${row.ref.baseRef} | sha ${row.ref.headSha.slice(0, 8)}${reviewedMark}${ageSuffix})${RESET}${ghMergeBadge}${modelBadge}${costBadge}`,
 			cols,
 		),
 	);

@@ -60,7 +60,7 @@ export function renderHelpPane(cols: number, height: number): string[] {
 		`  ${BOLD}K / X${RESET}               Abort running agent on PR / Discard uncommitted worktree edits`,
 		`  ${BOLD}s / f / r / o${RESET}       Steer agent / Fork question / Trigger review / Open PR in browser`,
 		`  ${BOLD}g / L / N / C / T${RESET}   Agents & Cost / Event log / Toggle bell / Toggle comments / Cycle thinking level`,
-		`  ${BOLD}v / /${RESET}               Cycle PR filter (all→attention→active→ci-fail→ready→bots) / Search PRs`,
+		`  ${BOLD}v / S / /${RESET}           Cycle PR filter / Cycle PR sort (updated→oldest→newest→findings→status) / Search`,
 		`  ${BOLD}+ / - / p${RESET}           Add watched repo / Remove watched repo / Poll now`,
 		`  ${BOLD}m / M${RESET}               Choose model (m: default & all PRs, M: selected PR only)`,
 		`  ${BOLD}: / q / Ctrl+C${RESET}      Switch to command REPL / Quit cleanly (state persists in SQLite)`,
@@ -76,10 +76,10 @@ export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boo
 	if (mode === "models") return `${DIM}type:filter  ↑/↓:select  Tab:all/this-PR  Enter:apply  Esc:clear/cancel${RESET}`;
 	if (mode === "events") return `${DIM}Esc/L:back  ↑/↓/PgUp/PgDn:scroll  q:quit${RESET}`;
 	if (mode === "agents") {
-		return `${DIM}Esc/g:back  ↑/↓:nav  Tab/v:running/all  Enter:inspect  i:ci  D:diff  K:abort  M:pr-model  L:log  ?:help  q:quit${RESET}`;
+		return `${DIM}Esc/g:back  ↑/↓:nav  Tab/v:filter  Enter:inspect/start  r:retry  s:steer  a:approve  ${hasApproval ? "x:reject  " : ""}K:abort  M:model  ?:help  q:quit${RESET}`;
 	}
 	if (mode === "table") {
-		return `${DIM}↑/↓:nav  Enter:inspect  i:ci  D:diff  U:rebase  G:merge  a:approve  ${hasApproval ? "x:reject  " : ""}c:close  /:search  v:filter  g:agents  L:log  ?:help  q:quit${RESET}`;
+		return `${DIM}↑/↓:nav  Enter:inspect  i:ci  D:diff  U:rebase  G:merge  a:approve  ${hasApproval ? "x:reject  " : ""}c:close  /:search  v:filter  S:sort  g:agents  L:log  ?:help  q:quit${RESET}`;
 	}
 	const extra =
 		tab === "findings"

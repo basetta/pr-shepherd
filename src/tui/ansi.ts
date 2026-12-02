@@ -24,6 +24,51 @@ export function formatElapsed(ms: number): string {
 	return `${mins}m${String(rem).padStart(2, "0")}s`;
 }
 
+export function parseTimestampMs(value: string | number | undefined): number | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+	if (!value.trim()) return undefined;
+	const ms = Date.parse(value);
+	return Number.isFinite(ms) ? ms : undefined;
+}
+
+export function formatAge(value: string | number | undefined, now: number): string {
+	const ts = parseTimestampMs(value);
+	if (ts === undefined) return "-";
+	const diffMs = Math.max(0, now - ts);
+	const secs = Math.floor(diffMs / 1000);
+	if (secs < 60) return secs < 5 ? "now" : `${secs}s`;
+	const mins = Math.floor(secs / 60);
+	if (mins < 60) return `${mins}m`;
+	const hours = Math.floor(mins / 60);
+	if (hours < 24) return `${hours}h`;
+	const days = Math.floor(hours / 24);
+	if (days < 14) return `${days}d`;
+	const weeks = Math.floor(days / 7);
+	if (days < 60) return `${weeks}w`;
+	const months = Math.floor(days / 30);
+	if (days < 365) return `${months}mo`;
+	const years = Math.floor(days / 365);
+	return `${years}y`;
+}
+
+export function colorizeAge(
+	value: string | number | undefined,
+	now: number,
+	width: number,
+	isSelected: boolean,
+): string {
+	const raw = padRight(formatAge(value, now), width);
+	if (isSelected) return raw;
+	const ts = parseTimestampMs(value);
+	if (ts === undefined) return `${DIM}${raw}${RESET}`;
+	const days = Math.max(0, now - ts) / (24 * 60 * 60 * 1000);
+	if (days >= 14) return `${RED}${BOLD}${raw}${RESET}`;
+	if (days >= 7) return `${YELLOW}${raw}${RESET}`;
+	if (days < 1) return `${GREEN}${raw}${RESET}`;
+	return `${DIM}${raw}${RESET}`;
+}
+
 export function formatCost(cost: number): string {
 	if (!Number.isFinite(cost) || cost <= 0) return "$0.0000";
 	if (cost < 1) return `$${cost.toFixed(4)}`;

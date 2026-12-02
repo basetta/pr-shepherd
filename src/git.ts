@@ -38,6 +38,7 @@ export interface GitHubPrSummary {
 	readonly headRefName: string;
 	readonly headRefOid: string;
 	readonly isDraft: boolean;
+	readonly createdAt?: string;
 	readonly updatedAt: string;
 	readonly ciOverall?: CiOverallStatus;
 	readonly ciFailedCount?: number;
@@ -357,7 +358,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					"--limit",
 					String(limit),
 					"--json",
-					"number,title,author,url,baseRefName,headRefName,headRefOid,isDraft,updatedAt,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,labels,comments,reviews",
+					"number,title,author,url,baseRefName,headRefName,headRefOid,isDraft,createdAt,updatedAt,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,labels,comments,reviews",
 				],
 				localRepoPath,
 				{ signal: options?.signal },
@@ -371,6 +372,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 				headRefName: string;
 				headRefOid: string;
 				isDraft: boolean;
+				createdAt?: string;
 				updatedAt: string;
 				statusCheckRollup?: unknown[];
 				mergeable?: string;
@@ -401,6 +403,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					headRefName: pr.headRefName,
 					headRefOid: pr.headRefOid,
 					isDraft: Boolean(pr.isDraft),
+					...(pr.createdAt ? { createdAt: pr.createdAt } : {}),
 					updatedAt: pr.updatedAt,
 					ciOverall: rollup.ciOverall,
 					ciFailedCount: rollup.ciFailedCount,

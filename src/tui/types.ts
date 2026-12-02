@@ -8,7 +8,8 @@ import type { PrCiStatus, PrCommentsSnapshot, PrFinding } from "../state.ts";
 export type ViewMode = "table" | "detail" | "models" | "agents" | "events";
 export type DetailTab = "findings" | "draft" | "transcript" | "changes" | "ci" | "comments";
 export type FilterMode = "all" | "attention" | "active" | "ci-fail" | "ready" | "bots";
-export type AgentsFilterMode = "running" | "all";
+export type SortMode = "default" | "updated" | "oldest" | "newest" | "findings" | "status";
+export type AgentsFilterMode = "running" | "attention" | "all";
 
 export const THINKING_LEVEL_CYCLE: readonly (ModelThinkingLevel | undefined)[] = [
 	"off",

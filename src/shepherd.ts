@@ -59,6 +59,7 @@ import {
 	type MergeMethod,
 	type PrCiStatus,
 	type PrCommentsSnapshot,
+	type PrLifecycleStatus,
 	type PrState,
 	type ReviewEvent,
 	type TrackedPrRef,
@@ -147,6 +148,9 @@ export interface AgentActivity {
 	readonly polling: boolean;
 	readonly workingConversationIds: ReadonlySet<ConversationId>;
 	readonly workingAgents: readonly WorkingAgentInfo[];
+	readonly lastPollAt?: number;
+	readonly lastPollError?: string;
+	readonly maxConcurrentReviews?: number;
 }
 
 export interface TranscriptMessage {
@@ -161,15 +165,21 @@ export interface TranscriptMessage {
 export interface AgentRunRow {
 	readonly conversationId: ConversationId;
 	readonly prKey?: string;
+	readonly repoShort?: string;
 	readonly prNumber?: number;
 	readonly label: string;
 	readonly title?: string;
 	readonly status: "working" | "approval" | "idle";
+	readonly prStatus?: PrLifecycleStatus;
+	readonly isStalled?: boolean;
+	readonly retrying?: { readonly attempt: number; readonly error: string };
 	readonly approvalKind?: ApprovalKind;
 	readonly model?: ModelRef;
 	readonly activity: string;
 	readonly detail?: string;
+	readonly liveSteps?: readonly string[];
 	readonly startedAt?: number;
+	readonly lastActivityAt?: number;
 	readonly turns?: number;
 	readonly usage: UsageSummary;
 }
@@ -179,6 +189,8 @@ export interface AgentsOverview {
 	readonly sessionUsage: UsageSummary;
 	readonly workingCount: number;
 	readonly awaitingApprovalCount: number;
+	readonly stalledCount?: number;
+	readonly maxConcurrentReviews?: number;
 	readonly polling: boolean;
 }
 
@@ -359,6 +371,43 @@ export function extractLiveDetail(live: LiveState | undefined): string | undefin
 		return `retry: ${lastNonEmptyLine(live.generation.retry.error) ?? live.generation.retry.error}`;
 	}
 	return undefined;
+}
+
+export function extractLiveSteps(live: LiveState | undefined, maxSteps = 4): string[] {
+	if (!live?.run) return [];
+	const steps: string[] = [];
+	if (live.generation?.retry?.error) {
+		const err = lastNonEmptyLine(live.generation.retry.error) ?? live.generation.retry.error;
+		steps.push(`retry #${live.generation.attempt}: ${err}`);
+	}
+	for (const tool of (live.tools ?? []).slice(-3)) {
+		const mark =
+			tool.status === "running" || tool.status === "pending"
+				? "⚙"
+				: tool.status === "waiting" || tool.status === "sleeping"
+					? "⏳"
+					: "✓";
+		const out = tool.output ? lastNonEmptyLine(tool.output) : undefined;
+		steps.push(out ? `${mark} ${tool.name}: ${out}` : `${mark} ${tool.name} (${tool.status})`);
+	}
+	const partial = live.generation?.message as AssistantMessage | undefined;
+	if (partial) {
+		const textLines = extractAssistantText(partial)
+			.split(/\r?\n/)
+			.map((l) => l.trim())
+			.filter(Boolean);
+		for (const line of textLines.slice(-2)) {
+			steps.push(line.length > 140 ? `${line.slice(0, 139)}…` : line);
+		}
+		if (textLines.length === 0) {
+			const thinking = partial.content
+				.flatMap((block) => (block.type === "thinking" ? [block.thinking] : []))
+				.join("");
+			const lastThinking = lastNonEmptyLine(thinking);
+			if (lastThinking) steps.push(`thinking: ${lastThinking}`);
+		}
+	}
+	return steps.slice(-maxSteps);
 }
 
 function lastNonEmptyLine(text: string): string | undefined {
@@ -835,6 +884,9 @@ export class PrShepherd {
 			polling: summary.polling,
 			workingConversationIds: summary.workingConversationIds,
 			workingAgents,
+			...(reg?.lastPollAt !== undefined ? { lastPollAt: reg.lastPollAt } : {}),
+			...(reg?.lastPollError ? { lastPollError: reg.lastPollError } : {}),
+			maxConcurrentReviews: this.config.maxConcurrentReviews ?? 3,
 		};
 	}
 
@@ -866,6 +918,7 @@ export class PrShepherd {
 		}
 
 		const agents: AgentRunRow[] = [];
+		let stalledCount = 0;
 		for (const conversationId of convIds) {
 			const [live, prState, agentDoc, usageState] = await Promise.all([
 				this.harness.snapshot(LiveDoc, conversationId, context),
@@ -880,41 +933,74 @@ export class PrShepherd {
 			const status: AgentRunRow["status"] = isWorking ? "working" : approval ? "approval" : "idle";
 
 			const prKey = ref?.key ?? (prState?.forkedFromPrKey ? `${prState.forkedFromPrKey} (fork)` : undefined);
+			const ownerRepo = ref?.ownerRepo ?? prState?.ownerRepo;
+			const repoShort = ownerRepo
+				? ownerRepo.includes("/")
+					? ownerRepo.split("/")[1]!
+					: ownerRepo
+				: undefined;
 			const label = ref
 				? `#${ref.number}`
 				: prState?.forkedFromPrKey
 					? `fork:${prState.forkedFromPrKey}`
 					: `conv:${conversationId}`;
+			const isStalled = Boolean(
+				!isWorking &&
+					!approval &&
+					prState?.status === "reviewing" &&
+					ref &&
+					prState.lastReviewedSha !== ref.headSha,
+			);
+			if (isStalled) stalledCount += 1;
+			const retrying =
+				isWorking && live?.generation?.retry
+					? {
+							attempt: live.generation.attempt,
+							error: lastNonEmptyLine(live.generation.retry.error) ?? live.generation.retry.error,
+						}
+					: undefined;
 			const detail = isWorking ? extractLiveDetail(live) : undefined;
+			const liveSteps = isWorking ? extractLiveSteps(live, 4) : [];
 			const startedAt = isWorking ? startedAtByConv.get(conversationId) : undefined;
+			const updatedMs = ref?.updatedAt ? Date.parse(ref.updatedAt) : Number.NaN;
+			const lastActivityAt = startedAt ?? (Number.isFinite(updatedMs) ? updatedMs : undefined);
 			const activity = isWorking
 				? (formatLiveActivity(live) ?? "working")
 				: approval
 					? approval.kind === "push"
 						? `awaiting push approval (${approval.headRef ?? ref?.headRef ?? ""})`
 						: `awaiting ${approval.event} review approval`
-					: (prState?.status ?? "idle");
+					: isStalled
+						? "stalled in reviewing (press r to retry)"
+						: (prState?.status ?? "idle");
 
 			agents.push({
 				conversationId,
 				...(prKey ? { prKey } : {}),
+				...(repoShort ? { repoShort } : {}),
 				...(ref ? { prNumber: ref.number } : {}),
 				label,
 				...(ref?.title ? { title: ref.title } : prState?.title ? { title: prState.title } : {}),
 				status,
+				...(prState?.status ? { prStatus: prState.status } : {}),
+				...(isStalled ? { isStalled: true } : {}),
+				...(retrying ? { retrying } : {}),
 				...(approval ? { approvalKind: approval.kind } : {}),
 				...(agentDoc?.model ? { model: agentDoc.model } : {}),
 				activity,
 				...(detail ? { detail } : {}),
+				...(liveSteps.length > 0 ? { liveSteps } : {}),
 				...(startedAt !== undefined ? { startedAt } : {}),
-				...(isWorking && live?.run?.turns !== undefined ? { turns: live.run.turns } : {}),
+				...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
+				...(live?.run?.turns !== undefined ? { turns: live.run.turns } : {}),
 				usage: summarizeUsageState(usageState),
 			});
 		}
 
-		const statusOrder: Record<AgentRunRow["status"], number> = { working: 0, approval: 1, idle: 2 };
+		const rank = (a: AgentRunRow): number =>
+			a.status === "working" ? 0 : a.status === "approval" ? 1 : a.isStalled ? 2 : 3;
 		agents.sort((a, b) => {
-			const s = statusOrder[a.status] - statusOrder[b.status];
+			const s = rank(a) - rank(b);
 			if (s !== 0) return s;
 			if (a.status === "working" && b.status === "working") {
 				return (a.startedAt ?? 0) - (b.startedAt ?? 0);
@@ -929,6 +1015,8 @@ export class PrShepherd {
 			sessionUsage: summarizeUsageState(rawSessionUsage),
 			workingCount: summary.workingConversationIds.size,
 			awaitingApprovalCount: summary.awaitingApprovalConversationIds.size,
+			stalledCount,
+			maxConcurrentReviews: this.config.maxConcurrentReviews ?? 3,
 			polling: summary.polling,
 		};
 	}

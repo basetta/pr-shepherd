@@ -5,6 +5,7 @@ import {
 	BRIGHT_GREEN,
 	CYAN,
 	DIM,
+	formatAge,
 	formatCost,
 	formatElapsed,
 	formatTokens,
@@ -12,6 +13,7 @@ import {
 	INVERSE,
 	MAGENTA,
 	padRight,
+	RED,
 	RESET,
 	stripAnsi,
 	truncateAnsi,
@@ -20,6 +22,24 @@ import {
 	YELLOW,
 } from "../ansi.ts";
 import type { AgentsFilterMode } from "../types.ts";
+
+export function filterAgentRows(
+	agents: readonly AgentRunRow[],
+	filter: AgentsFilterMode,
+): AgentRunRow[] {
+	if (filter === "running") return agents.filter((a) => a.status === "working");
+	if (filter === "attention") {
+		return agents.filter((a) => a.status === "working" || a.status === "approval" || Boolean(a.isStalled));
+	}
+	return [...agents];
+}
+
+function formatAgentLabel(agent: AgentRunRow): string {
+	if (agent.repoShort && agent.prNumber !== undefined) {
+		return `${agent.repoShort}#${agent.prNumber}`;
+	}
+	return agent.label;
+}
 
 export function renderAgentsPane(
 	overview: AgentsOverview,
@@ -37,47 +57,78 @@ export function renderAgentsPane(
 ): string[] {
 	const lines: string[] = [];
 	const sess = overview.sessionUsage;
+	const stalledCount = overview.stalledCount ?? overview.agents.filter((a) => a.isStalled).length;
+	const attentionCount = overview.workingCount + overview.awaitingApprovalCount + stalledCount;
+	const maxSlots = overview.maxConcurrentReviews ?? 3;
 
 	const filterChip =
 		filter === "running"
-			? `${BRIGHT_GREEN}${BOLD}Running only (${list.length})${RESET} ${DIM}[Tab/v: All (${overview.agents.length})]${RESET}`
-			: `${CYAN}${BOLD}All agents (${list.length})${RESET} ${DIM}[Tab/v: Running only (${overview.workingCount})]${RESET}`;
+			? `${BRIGHT_GREEN}${BOLD}Running only (${list.length})${RESET} ${DIM}[Tab/v: Attention (${attentionCount}) · All (${overview.agents.length})]${RESET}`
+			: filter === "attention"
+				? `${YELLOW}${BOLD}Attention (${list.length})${RESET} ${DIM}[Tab/v: All (${overview.agents.length}) · Running (${overview.workingCount})]${RESET}`
+				: `${CYAN}${BOLD}All agents (${list.length})${RESET} ${DIM}[Tab/v: Running (${overview.workingCount}) · Attention (${attentionCount})]${RESET}`;
+
+	const slotColor =
+		overview.workingCount >= maxSlots && maxSlots > 0
+			? YELLOW
+			: overview.workingCount > 0
+				? BRIGHT_GREEN
+				: DIM;
+	const slotSummaryParts = [
+		`${slotColor}${BOLD}Slots:${overview.workingCount}/${maxSlots}${RESET}`,
+		...(overview.awaitingApprovalCount > 0
+			? [`${YELLOW}${overview.awaitingApprovalCount} appr${RESET}`]
+			: []),
+		...(stalledCount > 0 ? [`${MAGENTA}${stalledCount} stalled${RESET}`] : []),
+	];
 	lines.push(
 		truncateAnsi(
-			` ${BOLD}Agents & Cost${RESET}   ${filterChip}   ${GREEN}${BOLD}Total: ${formatCost(sess.totalCost)}${RESET} ${DIM}(${formatTokens(sess.totalTokens)} tok: in ${formatTokens(sess.inputTokens)} / out ${formatTokens(sess.outputTokens)}${sess.cacheReadTokens > 0 ? ` / cache ${formatTokens(sess.cacheReadTokens)}` : ""})${RESET}`,
+			` ${BOLD}Agents & Cost${RESET}   ${filterChip}   ${slotSummaryParts.join(` ${DIM}·${RESET} `)}   ${GREEN}${BOLD}Total: ${formatCost(sess.totalCost)}${RESET} ${DIM}(${formatTokens(sess.totalTokens)} tok: in ${formatTokens(sess.inputTokens)} / out ${formatTokens(sess.outputTokens)}${sess.cacheReadTokens > 0 ? ` / cache ${formatTokens(sess.cacheReadTokens)}` : ""})${RESET}`,
 			cols,
 		),
 	);
 	lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
 
-	const colAgent = 12;
+	const showModel = cols >= 88;
+	const showTokens = cols >= 96;
+	const showTurns = cols >= 106;
+
+	const colAgent = Math.min(26, Math.max(14, Math.floor(cols * 0.22)));
 	const colState = 11;
-	const colModel = Math.min(34, Math.max(18, Math.floor(cols * 0.28)));
-	const colElapsed = 8;
-	const colTokens = 9;
-	const colCost = 10;
-	const fixedWidth = 2 + colAgent + 1 + colState + 1 + colModel + 1 + colElapsed + 1 + colTokens + 1 + colCost + 1;
+	const colModel = showModel ? Math.min(28, Math.max(16, Math.floor(cols * 0.22))) : 0;
+	const colTurns = showTurns ? 5 : 0;
+	const colTime = 7;
+	const colTokens = showTokens ? 8 : 0;
+	const colCost = 9;
+	const fixedWidth =
+		2 +
+		colAgent +
+		1 +
+		colState +
+		1 +
+		(showModel ? colModel + 1 : 0) +
+		(showTurns ? colTurns + 1 : 0) +
+		colTime +
+		1 +
+		(showTokens ? colTokens + 1 : 0) +
+		colCost +
+		1;
 	const colActivity = Math.max(10, cols - fixedWidth);
 
-	const header =
-		"  " +
-		padRight("AGENT", colAgent) +
-		" " +
-		padRight("STATE", colState) +
-		" " +
-		padRight("MODEL", colModel) +
-		" " +
-		padRight("ELAPSED", colElapsed) +
-		" " +
-		padRight("TOKENS", colTokens) +
-		" " +
-		padRight("COST", colCost) +
-		" " +
-		padRight("ACTIVITY", colActivity);
-	lines.push(`${BOLD}${DIM}${truncatePlain(header, cols)}${RESET}`);
+	const headerParts = [
+		padRight("AGENT", colAgent),
+		padRight("STATE", colState),
+		...(showModel ? [padRight("MODEL", colModel)] : []),
+		...(showTurns ? [padRight("TURN", colTurns)] : []),
+		padRight("TIME", colTime),
+		...(showTokens ? [padRight("TOKENS", colTokens)] : []),
+		padRight("COST", colCost),
+		padRight("ACTIVITY", colActivity),
+	];
+	lines.push(`${BOLD}${DIM}${truncatePlain(`  ${headerParts.join(" ")}`, cols)}${RESET}`);
 	lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
 
-	const detailHeight = height >= 16 ? Math.min(8, Math.max(5, Math.floor(height * 0.34))) : 0;
+	const detailHeight = height >= 16 ? Math.min(11, Math.max(6, Math.floor(height * 0.4))) : 0;
 	const tableViewport = Math.max(2, height - lines.length - detailHeight);
 
 	if (list.length === 0) {
@@ -85,8 +136,10 @@ export function renderAgentsPane(
 		lines.push(
 			truncateAnsi(
 				filter === "running"
-					? `  ${DIM}No agents are currently running. Press ${BOLD}Tab${RESET}${DIM} or ${BOLD}v${RESET}${DIM} to view all agents and their model/cost breakdown.${RESET}`
-					: `  ${DIM}No agents tracked yet. Press '+' to add a repo or 'p' to poll PRs.${RESET}`,
+					? `  ${DIM}No agents are currently running. Press ${BOLD}Tab${RESET}${DIM} or ${BOLD}v${RESET}${DIM} to view attention/all agents.${RESET}`
+					: filter === "attention"
+						? `  ${DIM}No working, pending-approval, or stalled agents. Press ${BOLD}Tab${RESET}${DIM} to view all agents.${RESET}`
+						: `  ${DIM}No agents tracked yet. Press '+' to add a repo or 'p' to poll PRs.${RESET}`,
 				cols,
 			),
 		);
@@ -103,49 +156,81 @@ export function renderAgentsPane(
 			const agent = slice[i]!;
 			const isSelected = nextOffset + i === selectedIndex;
 
-			const agentCol = padRight(truncatePlain(agent.label, colAgent), colAgent);
+			const agentCol = padRight(truncatePlain(formatAgentLabel(agent), colAgent), colAgent);
 			const stateRaw =
 				agent.status === "working"
-					? `${spin} WORKING`
+					? agent.retrying
+						? `${spin} RETRY`
+						: `${spin} WORKING`
 					: agent.status === "approval"
 						? agent.approvalKind === "push"
 							? "PUSH APPR"
 							: "APPROVAL"
-						: "IDLE";
+						: agent.isStalled
+							? "STALLED"
+							: agent.prStatus === "reviewed"
+								? "REVIEWED"
+								: agent.prStatus === "queued"
+									? "QUEUED"
+									: "IDLE";
 			const stateCol = isSelected
 				? padRight(stateRaw, colState)
-				: agent.status === "working"
-					? `${BRIGHT_GREEN}${BOLD}${padRight(stateRaw, colState)}${RESET}`
-					: agent.status === "approval"
-						? `${YELLOW}${BOLD}${padRight(stateRaw, colState)}${RESET}`
-						: `${DIM}${padRight(stateRaw, colState)}${RESET}`;
+				: agent.status === "working" && agent.retrying
+					? `${RED}${BOLD}${padRight(stateRaw, colState)}${RESET}`
+					: agent.status === "working"
+						? `${BRIGHT_GREEN}${BOLD}${padRight(stateRaw, colState)}${RESET}`
+						: agent.status === "approval"
+							? `${YELLOW}${BOLD}${padRight(stateRaw, colState)}${RESET}`
+							: agent.isStalled
+								? `${MAGENTA}${BOLD}${padRight(stateRaw, colState)}${RESET}`
+								: agent.prStatus === "reviewed"
+									? `${GREEN}${padRight(stateRaw, colState)}${RESET}`
+									: `${DIM}${padRight(stateRaw, colState)}${RESET}`;
 
 			const modelRef = agent.model ?? defaultModel;
 			const modelLabel = `${modelRef.provider}/${modelRef.modelId}`;
 			const isCustomModel =
 				agent.model !== undefined &&
 				(agent.model.provider !== defaultModel.provider || agent.model.modelId !== defaultModel.modelId);
-			const modelPadded = padRight(truncatePlain(modelLabel, colModel), colModel);
-			const modelCol = isSelected
-				? modelPadded
-				: isCustomModel
-					? `${MAGENTA}${modelPadded}${RESET}`
-					: `${CYAN}${modelPadded}${RESET}`;
+			const modelPadded = showModel ? padRight(truncatePlain(modelLabel, colModel), colModel) : "";
+			const modelCol = !showModel
+				? ""
+				: isSelected
+					? modelPadded
+					: isCustomModel
+						? `${MAGENTA}${modelPadded}${RESET}`
+						: `${CYAN}${modelPadded}${RESET}`;
+
+			const turnRaw = agent.turns !== undefined && agent.turns > 0 ? `t${agent.turns}` : "-";
+			const turnCol = !showTurns
+				? ""
+				: isSelected
+					? padRight(turnRaw, colTurns)
+					: agent.turns !== undefined && agent.turns > 0
+						? `${WHITE}${padRight(turnRaw, colTurns)}${RESET}`
+						: `${DIM}${padRight(turnRaw, colTurns)}${RESET}`;
 
 			const since = agent.status === "working" ? (agent.startedAt ?? workingSince.get(agent.conversationId)) : undefined;
-			const elapsedRaw = since !== undefined ? formatElapsed(now - since) : "-";
-			const elapsedCol = isSelected
-				? padRight(elapsedRaw, colElapsed)
+			const timeRaw =
+				since !== undefined
+					? formatElapsed(now - since)
+					: agent.lastActivityAt !== undefined
+						? formatAge(agent.lastActivityAt, now)
+						: "-";
+			const timeCol = isSelected
+				? padRight(timeRaw, colTime)
 				: since !== undefined
-					? `${WHITE}${padRight(elapsedRaw, colElapsed)}${RESET}`
-					: `${DIM}${padRight(elapsedRaw, colElapsed)}${RESET}`;
+					? `${WHITE}${padRight(timeRaw, colTime)}${RESET}`
+					: `${DIM}${padRight(timeRaw, colTime)}${RESET}`;
 
 			const tokRaw = agent.usage.totalTokens > 0 ? formatTokens(agent.usage.totalTokens) : "-";
-			const tokCol = isSelected
-				? padRight(tokRaw, colTokens)
-				: agent.usage.totalTokens > 0
+			const tokCol = !showTokens
+				? ""
+				: isSelected
 					? padRight(tokRaw, colTokens)
-					: `${DIM}${padRight(tokRaw, colTokens)}${RESET}`;
+					: agent.usage.totalTokens > 0
+						? padRight(tokRaw, colTokens)
+						: `${DIM}${padRight(tokRaw, colTokens)}${RESET}`;
 
 			const costRaw = agent.usage.totalCost > 0 || agent.usage.totalTokens > 0 ? formatCost(agent.usage.totalCost) : "-";
 			const costCol = isSelected
@@ -154,9 +239,29 @@ export function renderAgentsPane(
 					? `${GREEN}${BOLD}${padRight(costRaw, colCost)}${RESET}`
 					: `${DIM}${padRight(costRaw, colCost)}${RESET}`;
 
-			const actCol = padRight(truncatePlain(agent.activity, colActivity), colActivity);
+			const activityText = agent.retrying
+				? `retry #${agent.retrying.attempt}: ${agent.retrying.error}`
+				: agent.activity;
+			const actCol = padRight(truncatePlain(activityText, colActivity), colActivity);
+			const actColored =
+				!isSelected && agent.retrying
+					? `${RED}${actCol}${RESET}`
+					: !isSelected && agent.isStalled
+						? `${MAGENTA}${actCol}${RESET}`
+						: actCol;
+
 			const pointer = isSelected ? "▸ " : "  ";
-			const line = `${pointer}${agentCol} ${stateCol} ${modelCol} ${elapsedCol} ${tokCol} ${costCol} ${actCol}`;
+			const rowParts = [
+				agentCol,
+				stateCol,
+				...(showModel ? [modelCol] : []),
+				...(showTurns ? [turnCol] : []),
+				timeCol,
+				...(showTokens ? [tokCol] : []),
+				costCol,
+				actColored,
+			];
+			const line = `${pointer}${rowParts.join(" ")}`;
 			lines.push(isSelected ? `${INVERSE}${BOLD}${truncatePlain(stripAnsi(line), cols)}${RESET}` : line);
 		}
 		while (lines.length < height - detailHeight) lines.push("");
@@ -165,6 +270,9 @@ export function renderAgentsPane(
 	if (detailHeight > 0) {
 		lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
 		const active = list[selectedIndex];
+		const reserveSessionLine = sess.byModel.length > 0 ? 1 : 0;
+		const detailLimit = height - reserveSessionLine;
+
 		if (active) {
 			const m = active.model ?? defaultModel;
 			const titlePart = active.title ? ` — ${active.title}` : "";
@@ -174,22 +282,63 @@ export function renderAgentsPane(
 					cols,
 				),
 			);
+
+			const turnsPart = active.turns !== undefined && active.turns > 0 ? `   ${DIM}Turns:${RESET} ${WHITE}${active.turns}${RESET}` : "";
+			const since = active.status === "working" ? (active.startedAt ?? workingSince.get(active.conversationId)) : undefined;
+			const timePart =
+				since !== undefined
+					? `   ${DIM}Elapsed:${RESET} ${WHITE}${formatElapsed(now - since)}${RESET}`
+					: active.lastActivityAt !== undefined
+						? `   ${DIM}Updated:${RESET} ${formatAge(active.lastActivityAt, now)} ago`
+						: "";
 			lines.push(
 				truncateAnsi(
-					` ${DIM}Model:${RESET} ${CYAN}${m.provider}/${m.modelId}${RESET}   ${DIM}Agent Cost:${RESET} ${GREEN}${BOLD}${formatCost(active.usage.totalCost)}${RESET}  ${DIM}(in:${formatTokens(active.usage.inputTokens)} out:${formatTokens(active.usage.outputTokens)} cacheR:${formatTokens(active.usage.cacheReadTokens)} cacheW:${formatTokens(active.usage.cacheWriteTokens)})${RESET}`,
+					` ${DIM}Model:${RESET} ${CYAN}${m.provider}/${m.modelId}${RESET}${turnsPart}${timePart}   ${DIM}Cost:${RESET} ${GREEN}${BOLD}${formatCost(active.usage.totalCost)}${RESET}  ${DIM}(in:${formatTokens(active.usage.inputTokens)} out:${formatTokens(active.usage.outputTokens)} cacheR:${formatTokens(active.usage.cacheReadTokens)} cacheW:${formatTokens(active.usage.cacheWriteTokens)})${RESET}`,
 					cols,
 				),
 			);
-			if (active.status === "working") {
-				const liveSnippet = active.detail ? `  ${DIM}↳ ${active.detail}${RESET}` : "";
+
+			if (active.retrying && lines.length < detailLimit) {
 				lines.push(
 					truncateAnsi(
-						` ${BRIGHT_GREEN}${BOLD}${spin} Active:${RESET} ${CYAN}${active.activity}${RESET}${liveSnippet}`,
+						` ${RED}${BOLD}⚠ Retrying (attempt ${active.retrying.attempt}):${RESET} ${RED}${active.retrying.error}${RESET}  ${DIM}(press K to abort, M to switch model)${RESET}`,
+						cols,
+					),
+				);
+			} else if (active.status === "working" && lines.length < detailLimit) {
+				const liveSnippet = active.detail && (!active.liveSteps || active.liveSteps.length === 0)
+					? `  ${DIM}↳ ${active.detail}${RESET}`
+					: "";
+				lines.push(
+					truncateAnsi(
+						` ${BRIGHT_GREEN}${BOLD}${spin} Active:${RESET} ${CYAN}${active.activity}${RESET}${liveSnippet}  ${DIM}(Enter: stream · s: steer · K: abort)${RESET}`,
+						cols,
+					),
+				);
+			} else if (active.status === "approval" && lines.length < detailLimit) {
+				lines.push(
+					truncateAnsi(
+						` ${YELLOW}${BOLD}⏳ Pending ${active.approvalKind === "push" ? "push" : "review"} approval:${RESET} ${active.activity}  ${DIM}(a: approve · x: reject · Enter: inspect)${RESET}`,
+						cols,
+					),
+				);
+			} else if (active.isStalled && lines.length < detailLimit) {
+				lines.push(
+					truncateAnsi(
+						` ${MAGENTA}${BOLD}⚠ Stalled in REVIEWING:${RESET} no active run for current HEAD  ${DIM}(press Enter or r to start review)${RESET}`,
 						cols,
 					),
 				);
 			}
-			if (active.usage.byModel.length > 1) {
+
+			const steps = active.liveSteps ?? [];
+			for (const step of steps) {
+				if (lines.length >= detailLimit) break;
+				const stepColor = step.startsWith("retry") || step.startsWith("✗") ? RED : step.startsWith("⚙") ? CYAN : DIM;
+				lines.push(truncateAnsi(`   ${DIM}↳${RESET} ${stepColor}${step}${RESET}`, cols));
+			}
+
+			if (active.usage.byModel.length > 1 && lines.length < detailLimit) {
 				const perModel = active.usage.byModel
 					.slice(0, 3)
 					.map((entry) => `${entry.model}: ${formatCost(entry.cost)} (${formatTokens(entry.totalTokens)})`)
@@ -201,7 +350,10 @@ export function renderAgentsPane(
 		if (sess.byModel.length > 0 && lines.length < height) {
 			const byModelStr = sess.byModel
 				.slice(0, 4)
-				.map((entry) => `${CYAN}${entry.model}${RESET} ${GREEN}${formatCost(entry.cost)}${RESET} ${DIM}(${formatTokens(entry.totalTokens)})${RESET}`)
+				.map(
+					(entry) =>
+						`${CYAN}${entry.model}${RESET} ${GREEN}${formatCost(entry.cost)}${RESET} ${DIM}(${formatTokens(entry.totalTokens)})${RESET}`,
+				)
 				.join(`  ${DIM}|${RESET}  `);
 			lines.push(truncateAnsi(` ${BOLD}Session by model:${RESET} ${byModelStr}`, cols));
 		}

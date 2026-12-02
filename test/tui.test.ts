@@ -7,7 +7,9 @@ import type { LoadedPiConfig } from "../src/pi-models.ts";
 import type { AgentActivity, AgentRunRow, AgentsOverview, PendingApproval, PrShepherd, PrSummaryRow } from "../src/shepherd.ts";
 import type { PrFinding, PrState, TrackedPrRef } from "../src/state.ts";
 import {
+	filterAgentRows,
 	filterPrRows,
+	formatAge,
 	formatCost,
 	formatElapsed,
 	formatMergeBadge,
@@ -19,8 +21,10 @@ import {
 	renderEventsPane,
 	renderModelPickerPane,
 	renderPrTable,
+	renderTablePreviewPane,
 	renderWorkingAgentsBanner,
 	runInteractiveTui,
+	sortPrRows,
 	stripAnsi,
 	truncateAnsi,
 	truncatePlain,
@@ -1001,4 +1005,143 @@ test("runInteractiveTui: pressing Enter on an idle REVIEWING PR starts reviewPrN
 	fakeInput.write("q");
 	const exitAction = await tuiPromise;
 	assert.equal(exitAction, "quit");
+});
+
+test("formatAge, sortPrRows, responsive PR table with AGE/DRAFT, and enriched Agents view", () => {
+	const now = Date.parse("2026-12-02T12:00:00Z");
+	assert.equal(formatAge(now - 2_000, now), "now");
+	assert.equal(formatAge(now - 45_000, now), "45s");
+	assert.equal(formatAge(now - 18 * 60_000, now), "18m");
+	assert.equal(formatAge(now - 5 * 3_600_000, now), "5h");
+	assert.equal(formatAge(now - 4 * 86_400_000, now), "4d");
+	assert.equal(formatAge(now - 21 * 86_400_000, now), "3w");
+	assert.equal(formatAge(now - 90 * 86_400_000, now), "3mo");
+	assert.equal(formatAge(undefined, now), "-");
+
+	const prOld = makePrRow(
+		{
+			number: 10,
+			title: "Old PR",
+			createdAt: "2026-11-10T12:00:00Z",
+			updatedAt: "2026-12-01T12:00:00Z",
+			isDraft: true,
+		},
+		{ state: makePrState(makePrRef({ number: 10 }), { status: "reviewing", findings: [] }) },
+	);
+	const prNew = makePrRow(
+		{
+			number: 11,
+			title: "New critical PR",
+			createdAt: "2026-12-02T09:00:00Z",
+			updatedAt: "2026-12-02T11:45:00Z",
+		},
+		{
+			state: makePrState(makePrRef({ number: 11 }), {
+				status: "reviewed",
+				findings: [{ id: "f-1", severity: "critical", title: "SQLi", details: "bad", status: "open" }],
+			}),
+		},
+	);
+
+	assert.deepEqual(sortPrRows([prNew, prOld], "oldest").map((r) => r.ref.number), [10, 11]);
+	assert.deepEqual(sortPrRows([prOld, prNew], "newest").map((r) => r.ref.number), [11, 10]);
+	assert.deepEqual(sortPrRows([prOld, prNew], "updated").map((r) => r.ref.number), [11, 10]);
+	assert.deepEqual(sortPrRows([prOld, prNew], "findings").map((r) => r.ref.number), [11, 10]);
+	assert.deepEqual(sortPrRows([prNew, prOld], "status").map((r) => r.ref.number), [10, 11]);
+
+	// Wide table shows AGE, REPO, AUTHOR, FINDINGS, and [DRAFT]
+	const widePlain = renderPrTable([prOld, prNew], 0, 0, "⠋", 130, 6, () => {}, now)
+		.map(stripAnsi)
+		.join("\n");
+	assert.match(widePlain, /AGE/);
+	assert.match(widePlain, /3w/);
+	assert.match(widePlain, /3h/);
+	assert.match(widePlain, /\[DRAFT\] Old PR/);
+
+	// Narrow table (76 cols) hides REPO/AUTHOR/FINDINGS while keeping PR, STATUS, CI, AGE, TITLE
+	const narrowHeader = stripAnsi(renderPrTable([prOld, prNew], 0, 0, "⠋", 76, 6, () => {}, now)[0] ?? "");
+	assert.match(narrowHeader, /PR/);
+	assert.match(narrowHeader, /AGE/);
+	assert.match(narrowHeader, /TITLE/);
+	assert.doesNotMatch(narrowHeader, /AUTHOR/);
+	assert.doesNotMatch(narrowHeader, /REPO/);
+
+	// Preview pane includes opened/updated age & sha
+	const previewPlain = renderTablePreviewPane(prOld, undefined, undefined, new Map(), "⠋", now, 120, 6)
+		.map(stripAnsi)
+		.join("\n");
+	assert.match(previewPlain, /\[DRAFT\]/);
+	assert.match(previewPlain, /opened 3w ago/);
+	assert.match(previewPlain, /updated 1d ago/);
+
+	// Enriched Agents pane: repoShort#number, Slots, RETRY/STALLED states, turns, liveSteps
+	const workingAgent: AgentRunRow = {
+		conversationId: 1 as ConversationId,
+		prKey: "emartech/me-cli#12",
+		repoShort: "me-cli",
+		prNumber: 12,
+		label: "#12",
+		title: "Retry test",
+		status: "working",
+		retrying: { attempt: 2, error: "502 Bad Gateway" },
+		activity: "retrying (attempt 2)",
+		liveSteps: ["retry #2: 502 Bad Gateway", "⚙ bash: npm test"],
+		startedAt: now - 40_000,
+		turns: 3,
+		model: DEFAULT_MODEL,
+		usage: { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 1200, totalCost: 0.01, byModel: [] },
+	};
+	const stalledAgent: AgentRunRow = {
+		conversationId: 2 as ConversationId,
+		prKey: "emartech/me-msg-generator#3646",
+		repoShort: "me-msg-generator",
+		prNumber: 3646,
+		label: "#3646",
+		title: "Upgrade bullmq",
+		status: "idle",
+		prStatus: "reviewing",
+		isStalled: true,
+		activity: "stalled in reviewing (press r to retry)",
+		lastActivityAt: now - 2 * 3_600_000,
+		usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+	};
+	const idleAgent: AgentRunRow = {
+		conversationId: 3 as ConversationId,
+		prKey: "emartech/me-cli#15",
+		repoShort: "me-cli",
+		prNumber: 15,
+		label: "#15",
+		title: "Done PR",
+		status: "idle",
+		prStatus: "reviewed",
+		activity: "reviewed",
+		usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+	};
+
+	const allAgents = [workingAgent, stalledAgent, idleAgent];
+	assert.deepEqual(filterAgentRows(allAgents, "running").map((a) => a.prNumber), [12]);
+	assert.deepEqual(filterAgentRows(allAgents, "attention").map((a) => a.prNumber), [12, 3646]);
+	assert.deepEqual(filterAgentRows(allAgents, "all").map((a) => a.prNumber), [12, 3646, 15]);
+
+	const overview: AgentsOverview = {
+		agents: allAgents,
+		sessionUsage: workingAgent.usage,
+		workingCount: 1,
+		awaitingApprovalCount: 0,
+		stalledCount: 1,
+		maxConcurrentReviews: 3,
+		polling: false,
+	};
+	const agentsPlain = renderAgentsPane(overview, allAgents, 0, 0, "all", DEFAULT_MODEL, new Map(), "⠙", now, 130, 22, () => {})
+		.map(stripAnsi)
+		.join("\n");
+	assert.match(agentsPlain, /Slots:1\/3/);
+	assert.match(agentsPlain, /1 stalled/);
+	assert.match(agentsPlain, /me-cli#12/);
+	assert.match(agentsPlain, /me-msg-generator#3646/);
+	assert.match(agentsPlain, /RETRY/);
+	assert.match(agentsPlain, /STALLED/);
+	assert.match(agentsPlain, /t3/);
+	assert.match(agentsPlain, /502 Bad Gateway/);
+	assert.match(agentsPlain, /⚙ bash: npm test/);
 });

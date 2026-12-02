@@ -34,6 +34,7 @@ function initPrDoc(
 	prDoc.headRef = pr.headRefName;
 	prDoc.headSha = pr.headRefOid;
 	prDoc.worktreePath = worktreePath;
+	if (pr.createdAt !== undefined) prDoc.createdAt = pr.createdAt;
 	prDoc.status = status;
 	if (pr.mergeable !== undefined) prDoc.mergeable = pr.mergeable;
 	if (pr.mergeStateStatus !== undefined) prDoc.mergeStateStatus = pr.mergeStateStatus;
@@ -65,6 +66,7 @@ function createTrackedRef(
 		headSha: pr.headRefOid,
 		isDraft: pr.isDraft,
 		worktreePath,
+		...(pr.createdAt !== undefined ? { createdAt: pr.createdAt } : {}),
 		updatedAt: pr.updatedAt,
 		...(pr.ciOverall !== undefined ? { ciOverall: pr.ciOverall } : {}),
 		...(pr.ciFailedCount !== undefined ? { ciFailedCount: pr.ciFailedCount } : {}),
@@ -91,6 +93,10 @@ function applyCommonMetadata(
 	tracked.headRef = pr.headRefName;
 	tracked.headSha = pr.headRefOid;
 	tracked.isDraft = pr.isDraft;
+	if (pr.createdAt !== undefined) {
+		tracked.createdAt = pr.createdAt;
+		prDoc.createdAt = pr.createdAt;
+	}
 	tracked.updatedAt = pr.updatedAt;
 	tracked.url = pr.url;
 	if (pr.ciOverall !== undefined) tracked.ciOverall = pr.ciOverall;
@@ -223,6 +229,7 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 								target.headRef !== pr.headRefName ||
 								target.headSha !== pr.headRefOid ||
 								target.isDraft !== pr.isDraft ||
+								(pr.createdAt !== undefined && target.createdAt !== pr.createdAt) ||
 								target.updatedAt !== pr.updatedAt ||
 								target.url !== pr.url ||
 								ciChanged ||

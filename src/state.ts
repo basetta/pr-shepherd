@@ -89,6 +89,7 @@ export type TrackedPrRef = {
 	headSha: string;
 	isDraft: boolean;
 	worktreePath: string;
+	createdAt?: string;
 	updatedAt: string;
 	lastSubmittedSha?: string;
 	ciOverall?: CiOverallStatus;
@@ -153,6 +154,7 @@ export type PrState = {
 	headRef: string;
 	headSha: string;
 	worktreePath: string;
+	createdAt?: string;
 	lastReviewedSha?: string;
 	status: PrLifecycleStatus;
 	summary?: string;

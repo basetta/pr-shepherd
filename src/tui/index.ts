@@ -39,6 +39,7 @@ import {
 	CYAN,
 	DIM,
 	ESC,
+	formatAge,
 	formatCost,
 	GREEN,
 	INVERSE,
@@ -61,23 +62,33 @@ import {
 	type FilterMode,
 	type InputPromptState,
 	type RunTuiOptions,
+	type SortMode,
 	type ViewMode,
 } from "./types.ts";
-import { renderAgentsPane } from "./views/agents.ts";
+import { filterAgentRows, renderAgentsPane } from "./views/agents.ts";
 import { renderDetailPane } from "./views/detail.ts";
 import { renderEventsPane, renderHelpPane, renderKeyLegend } from "./views/events.ts";
 import { renderModelPickerPane } from "./views/models.ts";
-import { filterPrRows, renderPrTable, renderTablePreviewPane, renderWorkingAgentsBanner } from "./views/table.ts";
+import {
+	filterPrRows,
+	renderPrTable,
+	renderTablePreviewPane,
+	renderWorkingAgentsBanner,
+	sortPrRows,
+} from "./views/table.ts";
 
 export {
+	colorizeAge,
 	colorizeCiLogLine,
 	colorizeDiffLine,
+	formatAge,
 	formatCost,
 	formatElapsed,
 	formatMergeBadge,
 	formatSeverity,
 	formatTokens,
 	padRight,
+	parseTimestampMs,
 	stripAnsi,
 	truncateAnsi,
 	truncatePlain,
@@ -94,13 +105,20 @@ export {
 	type FilterMode,
 	type InputPromptState,
 	type RunTuiOptions,
+	type SortMode,
 	type ViewMode,
 } from "./types.ts";
-export { renderAgentsPane } from "./views/agents.ts";
+export { filterAgentRows, renderAgentsPane } from "./views/agents.ts";
 export { renderDetailPane } from "./views/detail.ts";
 export { renderEventsPane, renderHelpPane, renderKeyLegend } from "./views/events.ts";
 export { renderModelPickerPane } from "./views/models.ts";
-export { filterPrRows, renderPrTable, renderTablePreviewPane, renderWorkingAgentsBanner } from "./views/table.ts";
+export {
+	filterPrRows,
+	renderPrTable,
+	renderTablePreviewPane,
+	renderWorkingAgentsBanner,
+	sortPrRows,
+} from "./views/table.ts";
 
 export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" | "repl"> {
 	const input = options.input ?? defaultInput;
@@ -112,6 +130,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let mode: ViewMode = "table";
 	let detailTab: DetailTab = "findings";
 	let filterMode: FilterMode = "all";
+	let sortMode: SortMode = "default";
 	let searchQuery = "";
 	let selectedPrIndex = 0;
 	let prScrollOffset = 0;
@@ -230,12 +249,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		return options.currentModel();
 	};
 
-	const filteredAgents = (): readonly AgentRunRow[] => {
-		if (agentsFilter === "running") {
-			return agentsOverview.agents.filter((a) => a.status === "working");
-		}
-		return agentsOverview.agents;
-	};
+	const filteredAgents = (): readonly AgentRunRow[] => filterAgentRows(agentsOverview.agents, agentsFilter);
 
 	const selectedAgent = (): AgentRunRow | undefined => {
 		const list = filteredAgents();
@@ -246,7 +260,13 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 	const openAgentsView = () => {
 		agentsReturnMode = mode === "detail" ? "detail" : "table";
-		agentsFilter = agentActivity.workingCount > 0 ? "running" : "all";
+		const stalled = agentsOverview.stalledCount ?? agentsOverview.agents.filter((a) => a.isStalled).length;
+		agentsFilter =
+			agentActivity.workingCount > 0
+				? "running"
+				: pendingApprovals.length > 0 || stalled > 0
+					? "attention"
+					: "all";
 		selectedAgentIndex = 0;
 		agentsScrollOffset = 0;
 		mode = "agents";
@@ -273,7 +293,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		render();
 	};
 
-	const filteredRows = (): PrSummaryRow[] => filterPrRows(rows, filterMode, searchQuery);
+	const filteredRows = (): PrSummaryRow[] => sortPrRows(filterPrRows(rows, filterMode, searchQuery), sortMode);
 
 	const selectedRow = (): PrSummaryRow | undefined => {
 		if (mode === "detail" && activeDetailPrKey) {
@@ -643,13 +663,18 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 		// 1. Header bar
 		const model = options.currentModel();
+		const maxSlots = agentActivity.maxConcurrentReviews ?? agentsOverview.maxConcurrentReviews ?? 3;
 		const workingBadge =
 			agentActivity.workingCount > 0
-				? ` ${BRIGHT_GREEN}${BOLD}${spin} [${agentActivity.workingCount} working]${RESET}${BG_BLUE}${WHITE}${BOLD}`
-				: ` ${DIM}working:0${RESET}${BG_BLUE}${WHITE}${BOLD}`;
+				? ` ${BRIGHT_GREEN}${BOLD}${spin} [${agentActivity.workingCount}/${maxSlots} working]${RESET}${BG_BLUE}${WHITE}${BOLD}`
+				: ` ${DIM}working:0/${maxSlots}${RESET}${BG_BLUE}${WHITE}${BOLD}`;
 		const pollingBadge = agentActivity.polling
 			? ` ${CYAN}${BOLD}${spin} [polling]${RESET}${BG_BLUE}${WHITE}${BOLD}`
-			: "";
+			: agentActivity.lastPollError
+				? ` ${RED}${BOLD}[poll err]${RESET}${BG_BLUE}${WHITE}${BOLD}`
+				: agentActivity.lastPollAt
+					? ` ${DIM}polled:${formatAge(agentActivity.lastPollAt, now)}${RESET}${BG_BLUE}${WHITE}${BOLD}`
+					: "";
 		const approvalBadge =
 			pendingApprovals.length > 0
 				? ` ${YELLOW}${BOLD}[${pendingApprovals.length} approval${pendingApprovals.length === 1 ? "" : "s"}]${RESET}${BG_BLUE}${WHITE}${BOLD}`
@@ -666,12 +691,13 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		const headerLeft = ` PR Shepherd  ${model.provider}/${model.modelId}  repos:${repoCount}  prs:${rows.length}`;
 		const headerBadges = `${workingBadge}${pollingBadge}${approvalBadge}${costBadge}${thinkingBadge}${commentsBadge}${bellBadge}`;
 		const searchChip = searchQuery ? `/${searchQuery} ` : "";
+		const sortChip = sortMode !== "default" ? `sort:${sortMode} ` : "";
 		const headerRight =
 			mode === "agents"
 				? `agents:${agentsFilter} `
 				: mode === "events"
 					? `events:${localEventLog.length} `
-					: `${searchChip}filter:${filterMode} `;
+					: `${searchChip}${sortChip}filter:${filterMode} `;
 		const maxLeftWidth = Math.max(20, cols - visibleLength(headerBadges) - visibleLength(headerRight) - 1);
 		const clippedLeft = truncateAnsi(headerLeft, maxLeftWidth);
 		const padLen = Math.max(1, cols - visibleLength(clippedLeft) - visibleLength(headerBadges) - visibleLength(headerRight));
@@ -750,9 +776,18 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			const previewHeight = hasPreview ? Math.min(10, Math.floor(bodyHeight * 0.44)) : 0;
 			const tableHeight = bodyHeight - previewHeight;
 
-			const tableLines = renderPrTable(list, selectedPrIndex, prScrollOffset, spin, cols, tableHeight, (nextOffset) => {
-				prScrollOffset = nextOffset;
-			});
+			const tableLines = renderPrTable(
+				list,
+				selectedPrIndex,
+				prScrollOffset,
+				spin,
+				cols,
+				tableHeight,
+				(nextOffset) => {
+					prScrollOffset = nextOffset;
+				},
+				now,
+			);
 			lines.push(...tableLines);
 
 			if (hasPreview) {
@@ -1384,15 +1419,21 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						return;
 					}
 					if (key.name === "tab" || str === "v" || str === "/") {
-						agentsFilter = agentsFilter === "running" ? "all" : "running";
+						const order: readonly AgentsFilterMode[] = ["running", "attention", "all"];
+						agentsFilter = order[(order.indexOf(agentsFilter) + 1) % order.length]!;
 						selectedAgentIndex = 0;
 						agentsScrollOffset = 0;
 						statusMessage =
-							agentsFilter === "running" ? "Agents view: running agents only" : "Agents view: all agents & cost";
+							agentsFilter === "running"
+								? "Agents view: running agents only"
+								: agentsFilter === "attention"
+									? "Agents view: working, pending approval, and stalled agents"
+									: "Agents view: all agents & cost";
 						render();
 						return;
 					}
 					if (key.name === "return" || key.name === "enter" || key.name === "right" || str === "l") {
+						const isEnterKey = key.name === "return" || key.name === "enter";
 						const ag = selectedAgent();
 						if (ag?.prKey) {
 							const prIdx = filteredRows().findIndex((r) => r.ref.key === ag.prKey);
@@ -1403,14 +1444,28 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 								const allIdx = rows.findIndex((r) => r.ref.key === ag.prKey);
 								if (allIdx >= 0) selectedPrIndex = allIdx;
 							}
+							const shouldStartReview = isEnterKey && Boolean(ag.isStalled);
 							mode = "detail";
 							activeDetailPrKey = ag.prKey;
-							detailTab = ag.status === "working" ? "transcript" : ag.status === "approval" ? "draft" : "findings";
+							detailTab =
+								ag.status === "working" || shouldStartReview
+									? "transcript"
+									: ag.status === "approval"
+										? "draft"
+										: "findings";
 							selectedFindingIndex = 0;
 							findingScrollOffset = 0;
 							textScrollOffset = 0;
 							void ensurePrWatch(ag.prKey);
-							render();
+							if (shouldStartReview) {
+								const targetKey = ag.prKey;
+								runAsyncAction(`Starting review for ${targetKey}...`, async () => {
+									const ref = await options.shepherd.reviewPrNow(targetKey, BACKGROUND_CONTEXT);
+									return `${CYAN}Started review for ${ref.key} @ ${ref.headSha.slice(0, 8)}.${RESET}`;
+								});
+							} else {
+								render();
+							}
 							void refreshDetail();
 						} else if (ag) {
 							statusMessage = `${DIM}${ag.label} is not a tracked PR conversation.${RESET}`;
@@ -1448,6 +1503,16 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						selectedPrIndex = 0;
 						prScrollOffset = 0;
 						statusMessage = `Filter: ${filterMode}`;
+						render();
+						scheduleDetailRefresh(0);
+						return;
+					}
+					if (str === "S") {
+						const order: readonly SortMode[] = ["default", "updated", "oldest", "newest", "findings", "status"];
+						sortMode = order[(order.indexOf(sortMode) + 1) % order.length]!;
+						selectedPrIndex = 0;
+						prScrollOffset = 0;
+						statusMessage = `Sort: ${sortMode}`;
 						render();
 						scheduleDetailRefresh(0);
 						return;

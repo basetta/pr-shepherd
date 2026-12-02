@@ -1,7 +1,10 @@
 export {
+	colorizeAge,
 	colorizeCiLogLine,
 	colorizeDiffLine,
+	filterAgentRows,
 	filterPrRows,
+	formatAge,
 	formatCost,
 	formatElapsed,
 	formatMergeBadge,
@@ -9,6 +12,7 @@ export {
 	formatTokens,
 	nextThinkingLevel,
 	padRight,
+	parseTimestampMs,
 	renderAgentsPane,
 	renderDetailPane,
 	renderEventsPane,
@@ -19,6 +23,7 @@ export {
 	renderTablePreviewPane,
 	renderWorkingAgentsBanner,
 	runInteractiveTui,
+	sortPrRows,
 	stripAnsi,
 	THINKING_LEVEL_CYCLE,
 	truncateAnsi,
@@ -32,5 +37,6 @@ export {
 	type FilterMode,
 	type InputPromptState,
 	type RunTuiOptions,
+	type SortMode,
 	type ViewMode,
 } from "./tui/index.ts";

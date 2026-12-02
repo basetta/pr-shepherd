@@ -9,13 +9,17 @@ import {
 import {
 	BOLD,
 	BRIGHT_GREEN,
+	colorizeAge,
 	CYAN,
 	DIM,
+	formatAge,
 	formatElapsed,
 	formatSeverity,
 	GREEN,
 	INVERSE,
+	MAGENTA,
 	padRight,
+	parseTimestampMs,
 	RED,
 	RESET,
 	stripAnsi,
@@ -23,7 +27,7 @@ import {
 	truncatePlain,
 	YELLOW,
 } from "../ansi.ts";
-import type { DetailSnapshot, FilterMode } from "../types.ts";
+import type { DetailSnapshot, FilterMode, SortMode } from "../types.ts";
 
 export function filterPrRows(
 	rows: readonly PrSummaryRow[],
@@ -71,6 +75,55 @@ export function filterPrRows(
 	});
 }
 
+function statusSortRank(row: PrSummaryRow): number {
+	if (row.busy) return 0;
+	if (row.awaitingApproval) return 1;
+	const isApproved = Boolean(
+		row.state?.postedReviews.some((r) => r.sha === row.ref.headSha && r.event === "APPROVE"),
+	);
+	if (isApproved) return 5;
+	const st = row.state?.status ?? "queued";
+	if (st === "reviewing") return 2;
+	if (st === "queued") return 3;
+	return 4;
+}
+
+export function sortPrRows(rows: readonly PrSummaryRow[], sortMode: SortMode): PrSummaryRow[] {
+	const copy = [...rows];
+	if (sortMode === "default") return copy;
+	if (sortMode === "updated") {
+		return copy.sort((a, b) => (parseTimestampMs(b.ref.updatedAt) ?? 0) - (parseTimestampMs(a.ref.updatedAt) ?? 0));
+	}
+	if (sortMode === "oldest") {
+		return copy.sort(
+			(a, b) =>
+				(parseTimestampMs(a.ref.createdAt ?? a.ref.updatedAt) ?? Number.MAX_SAFE_INTEGER) -
+				(parseTimestampMs(b.ref.createdAt ?? b.ref.updatedAt) ?? Number.MAX_SAFE_INTEGER),
+		);
+	}
+	if (sortMode === "newest") {
+		return copy.sort(
+			(a, b) =>
+				(parseTimestampMs(b.ref.createdAt ?? b.ref.updatedAt) ?? 0) -
+				(parseTimestampMs(a.ref.createdAt ?? a.ref.updatedAt) ?? 0),
+		);
+	}
+	if (sortMode === "findings") {
+		const score = (row: PrSummaryRow) => {
+			const open = (row.state?.findings ?? []).filter((f) => f.status === "open");
+			const crit = open.filter((f) => f.severity === "critical").length;
+			const maj = open.filter((f) => f.severity === "major").length;
+			return crit * 1000 + maj * 100 + open.length;
+		};
+		return copy.sort((a, b) => score(b) - score(a) || b.ref.number - a.ref.number);
+	}
+	return copy.sort(
+		(a, b) =>
+			statusSortRank(a) - statusSortRank(b) ||
+			(parseTimestampMs(b.ref.updatedAt) ?? 0) - (parseTimestampMs(a.ref.updatedAt) ?? 0),
+	);
+}
+
 export function renderWorkingAgentsBanner(
 	activity: AgentActivity,
 	rows: readonly PrSummaryRow[],
@@ -110,36 +163,47 @@ export function renderPrTable(
 	cols: number,
 	height: number,
 	setScrollOffset: (next: number) => void,
+	now = Date.now(),
 ): string[] {
 	const lines: string[] = [];
 
+	const showFindings = cols >= 84;
+	const showRepo = cols >= 96;
+	const showAuthor = cols >= 112;
+
 	const colPr = 7;
-	const colRepo = Math.min(20, Math.max(12, Math.floor(cols * 0.16)));
+	const colRepo = showRepo ? Math.min(20, Math.max(12, Math.floor(cols * 0.16))) : 0;
 	const colStatus = 11;
 	const colCi = 7;
-	const colSha = 9;
-	const colFindings = 15;
-	const colAuthor = 12;
-	const fixedWidth = 2 + colPr + 1 + colRepo + 1 + colStatus + 1 + colCi + 1 + colSha + 1 + colFindings + 1 + colAuthor + 1;
-	const colTitle = Math.max(10, cols - fixedWidth);
+	const colAge = 5;
+	const colFindings = showFindings ? 15 : 0;
+	const colAuthor = showAuthor ? 12 : 0;
+	const fixedWidth =
+		2 +
+		colPr +
+		1 +
+		(showRepo ? colRepo + 1 : 0) +
+		colStatus +
+		1 +
+		colCi +
+		1 +
+		colAge +
+		1 +
+		(showFindings ? colFindings + 1 : 0) +
+		(showAuthor ? colAuthor + 1 : 0);
+	const colTitle = Math.max(12, cols - fixedWidth);
 
-	const header =
-		"  " +
-		padRight("PR", colPr) +
-		" " +
-		padRight("REPO", colRepo) +
-		" " +
-		padRight("STATUS", colStatus) +
-		" " +
-		padRight("CI", colCi) +
-		" " +
-		padRight("SHA", colSha) +
-		" " +
-		padRight("FINDINGS", colFindings) +
-		" " +
-		padRight("AUTHOR", colAuthor) +
-		" " +
-		padRight("TITLE", colTitle);
+	const headerParts = [
+		padRight("PR", colPr),
+		...(showRepo ? [padRight("REPO", colRepo)] : []),
+		padRight("STATUS", colStatus),
+		padRight("CI", colCi),
+		padRight("AGE", colAge),
+		...(showFindings ? [padRight("FINDINGS", colFindings)] : []),
+		...(showAuthor ? [padRight("AUTHOR", colAuthor)] : []),
+		padRight("TITLE", colTitle),
+	];
+	const header = `  ${headerParts.join(" ")}`;
 
 	lines.push(`${BOLD}${DIM}${truncatePlain(header, cols)}${RESET}`);
 	lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
@@ -166,11 +230,12 @@ export function renderPrTable(
 
 		const prStr = padRight(`#${row.ref.number}`, colPr);
 		const repoShort = row.ref.ownerRepo.includes("/") ? row.ref.ownerRepo.split("/")[1]! : row.ref.ownerRepo;
-		const repoStr = padRight(truncatePlain(repoShort, colRepo), colRepo);
+		const repoStr = showRepo ? padRight(truncatePlain(repoShort, colRepo), colRepo) : "";
 
 		const isApproved = Boolean(
 			row.state?.postedReviews.some((r) => r.sha === row.ref.headSha && r.event === "APPROVE"),
 		);
+		const rawLifecycle = row.state?.status ?? "queued";
 		const statusRaw = row.busy
 			? `${spin} WORKING`
 			: row.awaitingApproval
@@ -179,7 +244,7 @@ export function renderPrTable(
 					: "APPROVAL"
 				: isApproved
 					? "APPROVED"
-					: (row.state?.status ?? "queued").toUpperCase();
+					: rawLifecycle.toUpperCase();
 		const statusColored = isSelected
 			? padRight(statusRaw, colStatus)
 			: row.busy
@@ -188,7 +253,11 @@ export function renderPrTable(
 					? `${YELLOW}${BOLD}${padRight(statusRaw, colStatus)}${RESET}`
 					: isApproved
 						? `${BRIGHT_GREEN}${BOLD}${padRight(statusRaw, colStatus)}${RESET}`
-						: `${GREEN}${padRight(statusRaw, colStatus)}${RESET}`;
+						: rawLifecycle === "reviewing"
+							? `${MAGENTA}${padRight(statusRaw, colStatus)}${RESET}`
+							: rawLifecycle === "queued"
+								? `${DIM}${padRight(statusRaw, colStatus)}${RESET}`
+								: `${GREEN}${padRight(statusRaw, colStatus)}${RESET}`;
 
 		const ciOverall = row.ref.ciOverall ?? row.state?.ciStatus?.overall;
 		const ciFailedCount = row.ref.ciFailedCount ?? row.state?.ciStatus?.failed ?? 0;
@@ -210,8 +279,7 @@ export function renderPrTable(
 						? `${GREEN}${padRight(truncatePlain(ciRaw, colCi), colCi)}${RESET}`
 						: `${DIM}${padRight(truncatePlain(ciRaw, colCi), colCi)}${RESET}`;
 
-		const reviewedMark = row.state?.lastReviewedSha === row.ref.headSha ? "✓" : "·";
-		const shaStr = padRight(`${row.ref.headSha.slice(0, 7)}${reviewedMark}`, colSha);
+		const ageColored = colorizeAge(row.ref.createdAt ?? row.ref.updatedAt, now, colAge, isSelected);
 
 		const openFindings = (row.state?.findings ?? []).filter((f) => f.status === "open");
 		const crit = openFindings.filter((f) => f.severity === "critical").length;
@@ -219,23 +287,41 @@ export function renderPrTable(
 		const other = openFindings.length - crit - maj;
 		const findingsRaw =
 			openFindings.length === 0 ? "0 open" : `${openFindings.length} (${crit}C/${maj}M/${other}m)`;
-		const findingsColored = isSelected
-			? padRight(truncatePlain(findingsRaw, colFindings), colFindings)
-			: crit > 0
-				? `${RED}${BOLD}${padRight(truncatePlain(findingsRaw, colFindings), colFindings)}${RESET}`
-				: maj > 0
-					? `${YELLOW}${padRight(truncatePlain(findingsRaw, colFindings), colFindings)}${RESET}`
-					: `${DIM}${padRight(truncatePlain(findingsRaw, colFindings), colFindings)}${RESET}`;
+		const findingsColored = !showFindings
+			? ""
+			: isSelected
+				? padRight(truncatePlain(findingsRaw, colFindings), colFindings)
+				: crit > 0
+					? `${RED}${BOLD}${padRight(truncatePlain(findingsRaw, colFindings), colFindings)}${RESET}`
+					: maj > 0
+						? `${YELLOW}${padRight(truncatePlain(findingsRaw, colFindings), colFindings)}${RESET}`
+						: `${DIM}${padRight(truncatePlain(findingsRaw, colFindings), colFindings)}${RESET}`;
 
-		const authorStr = padRight(truncatePlain(`@${row.ref.author}`, colAuthor), colAuthor);
+		const authorStr = showAuthor ? padRight(truncatePlain(`@${row.ref.author}`, colAuthor), colAuthor) : "";
 		const hasUnread = Boolean(row.ref.hasUnreadComments || row.state?.hasUnreadComments);
-		const titleDisplay = hasUnread ? `[💬 new] ${row.ref.title}` : row.ref.title;
-		const titleStr = hasUnread
-			? `${CYAN}${padRight(truncatePlain(titleDisplay, colTitle), colTitle)}${RESET}`
-			: padRight(truncatePlain(titleDisplay, colTitle), colTitle);
+		const draftPrefix = row.ref.isDraft ? "[DRAFT] " : "";
+		const unreadPrefix = hasUnread ? "[💬 new] " : "";
+		const titleDisplay = `${draftPrefix}${unreadPrefix}${row.ref.title}`;
+		const titleStr = isSelected
+			? padRight(truncatePlain(titleDisplay, colTitle), colTitle)
+			: hasUnread
+				? `${CYAN}${padRight(truncatePlain(titleDisplay, colTitle), colTitle)}${RESET}`
+				: row.ref.isDraft
+					? `${DIM}${padRight(truncatePlain(titleDisplay, colTitle), colTitle)}${RESET}`
+					: padRight(truncatePlain(titleDisplay, colTitle), colTitle);
 
 		const pointer = isSelected ? "▸ " : "  ";
-		const line = `${pointer}${prStr} ${repoStr} ${statusColored} ${ciColored} ${shaStr} ${findingsColored} ${authorStr} ${titleStr}`;
+		const rowParts = [
+			prStr,
+			...(showRepo ? [repoStr] : []),
+			statusColored,
+			ciColored,
+			ageColored,
+			...(showFindings ? [findingsColored] : []),
+			...(showAuthor ? [authorStr] : []),
+			titleStr,
+		];
+		const line = `${pointer}${rowParts.join(" ")}`;
 		lines.push(isSelected ? `${INVERSE}${BOLD}${truncatePlain(stripAnsi(line), cols)}${RESET}` : line);
 	}
 
@@ -260,7 +346,16 @@ export function renderTablePreviewPane(
 		return lines;
 	}
 
-	const titleLine = ` ${BOLD}${row.ref.key}${RESET} — ${row.ref.title} ${DIM}(${row.ref.headRef} -> ${row.ref.baseRef})${RESET}`;
+	const reviewedMark = row.state?.lastReviewedSha === row.ref.headSha ? "✓" : "·";
+	const draftTag = row.ref.isDraft ? ` ${YELLOW}[DRAFT]${RESET}` : "";
+	const openedStr = row.ref.createdAt ? `opened ${formatAge(row.ref.createdAt, now)} ago · ` : "";
+	const updatedStr = row.ref.updatedAt ? `updated ${formatAge(row.ref.updatedAt, now)} ago` : "";
+	const metaParts = [
+		`${row.ref.headRef} -> ${row.ref.baseRef}`,
+		`sha ${row.ref.headSha.slice(0, 7)}${reviewedMark}`,
+		`${openedStr}${updatedStr}`.trim(),
+	].filter(Boolean);
+	const titleLine = ` ${BOLD}${row.ref.key}${RESET}${draftTag} — ${row.ref.title} ${DIM}(${metaParts.join(" · ")})${RESET}`;
 	lines.push(truncateAnsi(titleLine, cols));
 
 	const isWorking = row.busy || (Boolean(detail?.live?.run) && !pendingApproval);
