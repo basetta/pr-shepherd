@@ -65,6 +65,39 @@ export interface PrDiffResult {
 	readonly changedFiles: string;
 	readonly diff: string;
 	readonly truncated: boolean;
+	readonly excludedFiles?: readonly string[];
+	readonly filterPath?: string;
+}
+
+const NOISY_DIFF_BASENAMES = new Set([
+	"package-lock.json",
+	"npm-shrinkwrap.json",
+	"yarn.lock",
+	"pnpm-lock.yaml",
+	"bun.lock",
+	"bun.lockb",
+	"cargo.lock",
+	"go.sum",
+	"gemfile.lock",
+	"poetry.lock",
+	"uv.lock",
+	"composer.lock",
+	"podfile.lock",
+	"flake.lock",
+]);
+
+export function isNoisyDiffFile(filePath: string): boolean {
+	const normalized = filePath.replace(/\\/g, "/").trim();
+	if (!normalized) return false;
+	const base = path.posix.basename(normalized).toLowerCase();
+	if (NOISY_DIFF_BASENAMES.has(base)) return true;
+	return (
+		base.endsWith(".min.js") ||
+		base.endsWith(".min.css") ||
+		base.endsWith(".js.map") ||
+		base.endsWith(".css.map") ||
+		base.endsWith(".snap")
+	);
 }
 
 export interface PushPrChangesResult {
@@ -122,6 +155,8 @@ export interface GitHubAdapter {
 		readonly headSha: string;
 		readonly sinceSha?: string;
 		readonly maxBytes?: number;
+		readonly path?: string;
+		readonly includeLockfiles?: boolean;
 	}): Promise<PrDiffResult>;
 	getPrChecksAndComments(localRepoPath: string, prNumber: number, ownerRepo?: string): Promise<string>;
 	getPrCiStatus?(
@@ -482,34 +517,85 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 			return worktreePath;
 		},
 
-		async getPrDiff({ worktreePath, baseRef, headSha, sinceSha, maxBytes = 80_000 }): Promise<PrDiffResult> {
+		async getPrDiff({
+			worktreePath,
+			baseRef,
+			headSha,
+			sinceSha,
+			maxBytes = 80_000,
+			path: rawFilterPath,
+			includeLockfiles = false,
+		}): Promise<PrDiffResult> {
 			const hasSince = Boolean(sinceSha && sinceSha !== headSha && (await commitExists(worktreePath, sinceSha)));
 			const mode = hasSince ? "incremental" : "full";
 			const range = hasSince ? `${sinceSha}..${headSha}` : `origin/${baseRef}...${headSha}`;
+			const filterPath = rawFilterPath?.trim().replace(/^\.\//, "") || undefined;
 
-			const statRes = await runCmd("git", ["diff", "--stat", range], worktreePath, { allowExitCodes: [0, 128] });
+			const statArgs = filterPath ? ["diff", "--stat", range, "--", filterPath] : ["diff", "--stat", range];
+			const statRes = await runCmd("git", statArgs, worktreePath, { allowExitCodes: [0, 128] });
 			const effectiveRange = statRes.exitCode === 0 ? range : `${baseRef}...HEAD`;
 			const changedFiles =
 				statRes.exitCode === 0
 					? statRes.stdout.trim()
-					: (await runCmd("git", ["diff", "--stat", effectiveRange], worktreePath)).stdout.trim();
+					: (
+							await runCmd(
+								"git",
+								filterPath ? ["diff", "--stat", effectiveRange, "--", filterPath] : ["diff", "--stat", effectiveRange],
+								worktreePath,
+							)
+						).stdout.trim();
+
+			let excludedFiles: string[] = [];
+			if (!filterPath && !includeLockfiles) {
+				const namesRes = await runCmd("git", ["diff", "--name-only", effectiveRange], worktreePath, {
+					allowExitCodes: [0, 128],
+				});
+				if (namesRes.exitCode === 0) {
+					excludedFiles = namesRes.stdout
+						.split(/\r?\n/)
+						.map((l) => l.trim())
+						.filter((f) => f.length > 0 && isNoisyDiffFile(f));
+				}
+			}
+
+			const diffArgs = filterPath
+				? ["diff", "--unified=3", effectiveRange, "--", filterPath]
+				: excludedFiles.length > 0
+					? ["diff", "--unified=3", effectiveRange, "--", ".", ...excludedFiles.map((f) => `:(exclude,literal)${f}`)]
+					: ["diff", "--unified=3", effectiveRange];
 
 			const [logRes, diffRes] = await Promise.all([
 				runCmd(
 					"git",
-					["log", "--no-merges", "--max-count=30", "--pretty=format:%h %s (%an)", effectiveRange],
+					[
+						"log",
+						"--no-merges",
+						"--max-count=30",
+						"--pretty=format:%h %s (%an)",
+						effectiveRange,
+						...(filterPath ? ["--", filterPath] : []),
+					],
 					worktreePath,
 					{ allowExitCodes: [0, 128] },
 				),
-				runCmd("git", ["diff", "--unified=3", effectiveRange], worktreePath),
+				runCmd("git", diffArgs, worktreePath),
 			]);
 			const commits = logRes.exitCode === 0 ? logRes.stdout.trim() : "";
 			const truncated = Buffer.byteLength(diffRes.stdout, "utf8") > maxBytes;
 			const diff = truncated
-				? `${diffRes.stdout.slice(0, maxBytes)}\n\n... [diff truncated at ${maxBytes} bytes; use read / grep_files to inspect specific files]`
+				? `${diffRes.stdout.slice(0, maxBytes)}\n\n... [diff truncated at ${maxBytes} bytes; call get_pr_diff with path="<file>" or use read / grep_files to inspect specific files]`
 				: diffRes.stdout;
 
-			return { mode, range: effectiveRange, ...(commits ? { commits } : {}), changedFiles, diff, truncated };
+			return {
+				mode,
+				range: effectiveRange,
+				...(commits ? { commits } : {}),
+				changedFiles,
+				diff,
+				truncated,
+				...(excludedFiles.length > 0 ? { excludedFiles } : {}),
+				...(filterPath ? { filterPath } : {}),
+			};
 		},
 
 		async getPrCiStatus(

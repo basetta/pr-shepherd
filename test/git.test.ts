@@ -9,8 +9,10 @@ import { fauxAssistantMessage, fauxProvider, } from "@earendil-works/pi-ai/provi
 import type { LiveState, UsageState } from "@earendil-works/pi-durable";
 import { checkBlockedBashCommand, isDirectGitPushCommand } from "../src/extension.ts";
 import {
+	createCliGitHubAdapter,
 	extractFailureLogSnippet,
 	isGitRemoteAuthError,
+	isNoisyDiffFile,
 	parseActionsRunAndJob,
 	parsePrCommentsSnapshot,
 	runCmd,
@@ -551,4 +553,52 @@ test("runCmd detaches from controlling TTY and sets non-interactive git/ssh/gh e
 	);
 	assert.equal(isGitRemoteAuthError("fatal: Authentication failed for 'https://github.com/org/repo.git'"), true);
 	assert.equal(isGitRemoteAuthError("fatal: not a git repository"), false);
+});
+
+test("getPrDiff omits noisy lockfiles by default, includes commit log, and allows targeted path override", async () => {
+	assert.equal(isNoisyDiffFile("package-lock.json"), true);
+	assert.equal(isNoisyDiffFile("apps/web/pnpm-lock.yaml"), true);
+	assert.equal(isNoisyDiffFile("go.sum"), true);
+	assert.equal(isNoisyDiffFile("dist/bundle.min.js"), true);
+	assert.equal(isNoisyDiffFile("src/index.ts"), false);
+
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-diff-lockfile-"));
+	try {
+		const { repoPath } = await createTempGitRepo(tmpDir);
+		await runCmd("git", ["checkout", "-b", "feat/lockfile-test"], repoPath);
+		await fs.writeFile(path.join(repoPath, "package-lock.json"), `${"lock-line\n".repeat(400)}`, "utf8");
+		await fs.writeFile(path.join(repoPath, "src.ts"), "export const answer = 42;\n", "utf8");
+		await runCmd("git", ["add", "."], repoPath);
+		await runCmd("git", ["commit", "-m", "feat: add answer with lockfile update"], repoPath);
+		const headSha = (await runCmd("git", ["rev-parse", "HEAD"], repoPath)).stdout.trim();
+
+		const adapter = createCliGitHubAdapter();
+		// Default getPrDiff omits package-lock.json so src.ts is never truncated away
+		const defaultDiff = await adapter.getPrDiff({
+			worktreePath: repoPath,
+			baseRef: "main",
+			headSha,
+			maxBytes: 1_500,
+		});
+		assert.deepEqual(defaultDiff.excludedFiles, ["package-lock.json"]);
+		assert.match(defaultDiff.commits ?? "", /feat: add answer with lockfile update/);
+		assert.match(defaultDiff.changedFiles, /package-lock\.json/);
+		assert.match(defaultDiff.changedFiles, /src\.ts/);
+		assert.match(defaultDiff.diff, /export const answer = 42;/);
+		assert.doesNotMatch(defaultDiff.diff, /lock-line/);
+
+		// Passing path="package-lock.json" bypasses exclusions and inspects the lockfile
+		const lockfileDiff = await adapter.getPrDiff({
+			worktreePath: repoPath,
+			baseRef: "main",
+			headSha,
+			path: "package-lock.json",
+		});
+		assert.equal(lockfileDiff.filterPath, "package-lock.json");
+		assert.equal(lockfileDiff.excludedFiles, undefined);
+		assert.match(lockfileDiff.diff, /lock-line/);
+		assert.doesNotMatch(lockfileDiff.diff, /export const answer = 42;/);
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
 });

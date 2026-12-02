@@ -97,9 +97,15 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions): Tool
 	const getPrDiffTool = defineTool({
 		name: "get_pr_diff",
 		description:
-			"Get the git diff for the current PR. Defaults to incremental diff since lastReviewedSha when available; pass full=true to force the full base..head diff.",
+			"Get the git diff for the current PR. Defaults to incremental diff since lastReviewedSha and omits noisy lockfiles/minified/snapshot files (listing them explicitly). Pass full='true' for full base..head diff, or path='<file-or-dir>' to inspect a specific file/directory (including lockfiles).",
 		parameters: obj({
 			full: opt(oneOf(["true", "false"], { description: 'Pass "true" to fetch the full PR diff instead of incremental' })),
+			path: opt(
+				str({
+					description:
+						"Optional repo-relative file or directory path to filter the diff (bypasses lockfile exclusions; great when the full diff is truncated)",
+				}),
+			),
 		}),
 		replay: "safe",
 		execute: async (args, api, context) => {
@@ -112,13 +118,20 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions): Tool
 				baseRef: state.baseRef,
 				headSha: state.headSha,
 				sinceSha: args.full === "true" ? undefined : state.lastReviewedSha,
+				...(args.path ? { path: args.path } : {}),
 			});
 			const text = [
-				`Diff mode: ${diff.mode} (${diff.range})`,
+				`Diff mode: ${diff.mode} (${diff.range})${diff.filterPath ? ` [path: ${diff.filterPath}]` : ""}`,
 				...(diff.commits ? ["", "Commits:", diff.commits] : []),
 				"",
 				"Changed files:",
 				diff.changedFiles || "(none)",
+				...(diff.excludedFiles && diff.excludedFiles.length > 0
+					? [
+							"",
+							`Omitted lockfiles/generated diffs (${diff.excludedFiles.length}; call get_pr_diff with path="<file>" to inspect): ${diff.excludedFiles.join(", ")}`,
+						]
+					: []),
 				"",
 				diff.diff || "(empty diff)",
 			].join("\n");

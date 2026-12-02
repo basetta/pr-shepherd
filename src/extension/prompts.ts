@@ -59,7 +59,7 @@ export function buildReviewRubric(allowComments: boolean): string {
 		"## Investigation Discipline (Mandatory)",
 		"- Never review from 3-line diff hunks alone. For every non-trivial changed file, read the full file (or full enclosing module/class/function) with `read` to understand invariants, error handling, state mutations, and types.",
 		"- Use `grep_files` and `list_files` to trace callers, callees, interfaces, configs, schemas, and tests whenever behavior, signatures, types, error paths, or contracts change.",
-		"- Read the PR description, commit messages, CI check logs, and existing GitHub review/inline comments from `get_pr_diff` and `get_pr_checks`. Don't ignore prior context or repeat already-resolved reviewer threads.",
+		"- Read the PR description, commit messages, CI check logs, and existing GitHub review/inline comments from `get_pr_diff` and `get_pr_checks`. Don't ignore prior context or repeat already-resolved reviewer threads. (`get_pr_diff` automatically omits noisy lockfiles/generated files so source changes aren't truncated — pass `path` to inspect any specific file or lockfile.)",
 		"- Check project manifests (`package.json`, `go.mod`, `pyproject.toml`, `Cargo.toml`, etc.) and repository guidelines when relevant to confirm runtime versions, dependencies, and test/lint conventions.",
 		"- **Verify before claiming**: never speculate about code you haven't read. If a question can be answered by searching the repo (e.g. 'does caller X handle null?', 'is env var Y validated elsewhere?'), look it up yourself — do NOT ask the human.",
 		"- **Read-only during reviews**: during initial or incremental PR reviews, do NOT edit repository files unless the human explicitly asks you to fix, implement, or rebase something.",
