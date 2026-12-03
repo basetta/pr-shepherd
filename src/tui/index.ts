@@ -954,8 +954,14 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		const statusPrefix = busyAction ? `${CYAN}${spin} ${RESET}` : "";
 		lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
 		if (promptState) {
-			lines.push(`${YELLOW}${BOLD}${promptState.label}:${RESET} ${promptState.value}${INVERSE} ${RESET}`);
-			lines.push(`${DIM}Enter: submit   Esc: cancel${RESET}`);
+			const isConfirm = promptState.kind === "confirm-abort" || promptState.kind === "confirm-reset";
+			if (isConfirm) {
+				lines.push(`${RED}${BOLD}${promptState.label}${RESET} ${YELLOW}[y/N]${RESET}`);
+				lines.push(`${DIM}y: confirm   n / Enter / Esc: cancel${RESET}`);
+			} else {
+				lines.push(`${YELLOW}${BOLD}${promptState.label}:${RESET} ${promptState.value}${INVERSE} ${RESET}`);
+				lines.push(`${DIM}Enter: submit   Esc: cancel${RESET}`);
+			}
 		} else {
 			const cleanStatus = statusMessage.replace(/[\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
 			lines.push(truncateAnsi(`${statusPrefix}${cleanStatus}`, cols));
@@ -1309,6 +1315,26 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					return `${YELLOW}Rebase conflict on ${res.ref.key} (onto origin/${res.targetBase}) — handed to agent to resolve.${RESET}`;
 				},
 			);
+		} else if (state.kind === "confirm-abort" && state.targetPrKey) {
+			if (!/^y(es)?$/i.test(text)) {
+				statusMessage = "Cancelled abort.";
+				render();
+				return;
+			}
+			runAsyncAction(`Aborting agent on ${state.targetPrKey}...`, async () => {
+				const ref = await options.shepherd.abortPr(state.targetPrKey!, BACKGROUND_CONTEXT);
+				return `${YELLOW}Aborted active run/approval on ${ref.key}.${RESET}`;
+			});
+		} else if (state.kind === "confirm-reset" && state.targetPrKey) {
+			if (!/^y(es)?$/i.test(text)) {
+				statusMessage = "Cancelled worktree reset.";
+				render();
+				return;
+			}
+			runAsyncAction(`Resetting local worktree changes on ${state.targetPrKey}...`, async () => {
+				const ref = await options.shepherd.resetPrWorktree(state.targetPrKey!, BACKGROUND_CONTEXT);
+				return `${YELLOW}Discarded uncommitted worktree changes on ${ref.key}.${RESET}`;
+			});
 		} else if (state.kind === "answer-finding" && state.targetPrKey && state.targetFindingId) {
 			runAsyncAction(`Starting agent on ${state.targetFindingId} (${state.targetPrKey})...`, async () => {
 				const res = await options.shepherd.answerFinding(
@@ -1358,6 +1384,22 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 				// Inline text prompt input handling
 				if (promptState) {
+					const isConfirmPrompt = promptState.kind === "confirm-abort" || promptState.kind === "confirm-reset";
+					if (isConfirmPrompt) {
+						if (str === "y" || str === "Y") {
+							const active = promptState;
+							active.value = "y";
+							submitPrompt(active);
+							return;
+						}
+						if (str === "n" || str === "N" || key.name === "escape" || key.name === "return" || key.name === "enter") {
+							promptState = undefined;
+							statusMessage = "Cancelled.";
+							render();
+							return;
+						}
+						return;
+					}
 					if (key.name === "escape") {
 						if (promptState.kind === "search") {
 							searchQuery = promptState.previousValue ?? "";
@@ -2412,17 +2454,23 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					return;
 				}
 				if (str === "K") {
-					runAsyncAction(`Aborting agent on ${current.ref.key}...`, async () => {
-						const ref = await options.shepherd.abortPr(current.ref.key, BACKGROUND_CONTEXT);
-						return `${YELLOW}Aborted active run/approval on ${ref.key}.${RESET}`;
-					});
+					promptState = {
+						kind: "confirm-abort",
+						label: `Abort active agent run/approval on ${current.ref.key}?`,
+						targetPrKey: current.ref.key,
+						value: "",
+					};
+					render();
 					return;
 				}
 				if (str === "X") {
-					runAsyncAction(`Resetting local worktree changes on ${current.ref.key}...`, async () => {
-						const ref = await options.shepherd.resetPrWorktree(current.ref.key, BACKGROUND_CONTEXT);
-						return `${YELLOW}Discarded uncommitted worktree changes on ${ref.key}.${RESET}`;
-					});
+					promptState = {
+						kind: "confirm-reset",
+						label: `Discard ALL uncommitted worktree edits on ${current.ref.key}?`,
+						targetPrKey: current.ref.key,
+						value: "",
+					};
+					render();
 					return;
 				}
 				if (str === "r") {

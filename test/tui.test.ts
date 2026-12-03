@@ -1580,3 +1580,117 @@ test("runInteractiveTui: [ / ] switches PRs inside Detail view and Shift+Tab rev
 	const action = await tuiPromise;
 	assert.equal(action, "quit");
 });
+
+test("runInteractiveTui: K (abort) and X (reset worktree) require y/N confirmation before executing", async () => {
+	const pr1 = makePrRef({ number: 201, title: "Confirm test PR", conversationId: 1 as ConversationId });
+	const prRows: PrSummaryRow[] = [makePrRow(pr1, { state: makePrState(pr1, { status: "reviewed" }) })];
+	let abortCalls = 0;
+	let resetCalls = 0;
+
+	const fakeWatch = <T,>(value: T) => ({
+		value,
+		start() {},
+		async stop() {},
+	});
+	const fakeShepherd = {
+		harness: {
+			watchDoc: async () => fakeWatch({ repos: {}, prs: {} }),
+			watchTaskGraph: async () => fakeWatch({ tasks: {} }),
+		},
+		config: { dbPath: "/tmp/test.sqlite", pollIntervalMs: 60_000 },
+		getDefaultModel: () => DEFAULT_MODEL,
+		getThinkingLevel: () => undefined,
+		getPostComments: () => false,
+		listRepos: async () => [],
+		listPrs: async () => prRows,
+		listPendingApprovals: async () => [],
+		getAgentActivity: async (): Promise<AgentActivity> => ({
+			workingCount: 0,
+			awaitingApprovalCount: 0,
+			polling: false,
+			workingConversationIds: new Set<ConversationId>(),
+			workingAgents: [],
+			maxConcurrentReviews: 3,
+		}),
+		getAgentsOverview: async (): Promise<AgentsOverview> => ({
+			agents: [],
+			sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			workingCount: 0,
+			awaitingApprovalCount: 0,
+			stalledCount: 0,
+			maxConcurrentReviews: 3,
+			polling: false,
+		}),
+		abortPr: async () => {
+			abortCalls += 1;
+			return pr1;
+		},
+		resetPrWorktree: async () => {
+			resetCalls += 1;
+			return pr1;
+		},
+	} as unknown as PrShepherd;
+
+	const fakeInput = new PassThrough() as unknown as NodeJS.ReadStream;
+	Object.assign(fakeInput, { isTTY: true, setRawMode: () => fakeInput });
+	const chunks: string[] = [];
+	const fakeOutput = new PassThrough() as unknown as NodeJS.WriteStream;
+	Object.assign(fakeOutput, {
+		isTTY: true,
+		columns: 120,
+		rows: 32,
+		write: (chunk: string | Uint8Array) => {
+			chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+			return true;
+		},
+	});
+
+	const tuiPromise = runInteractiveTui({
+		shepherd: fakeShepherd,
+		models: { getProviders: () => [], getModels: () => [], getModel: () => undefined } as unknown as Models,
+		piConfig: { agentDir: "/tmp/pi", loadedProviders: [], authProviders: [], enabledModels: [] } as unknown as LoadedPiConfig,
+		currentModel: () => DEFAULT_MODEL,
+		onModelChanged: () => {},
+		input: fakeInput,
+		output: fakeOutput,
+	});
+
+	const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+	const lastFrame = () => stripAnsi(chunks[chunks.length - 1] ?? "");
+
+	await wait(40);
+	// Press X -> prompts without resetting; press n -> cancels
+	fakeInput.write("X");
+	await wait(25);
+	assert.equal(resetCalls, 0);
+	assert.match(lastFrame(), /Discard ALL uncommitted worktree edits on acme\/web#201\? \[y\/N\]/);
+	fakeInput.write("n");
+	await wait(25);
+	assert.equal(resetCalls, 0);
+
+	// Press X then y -> resets once
+	fakeInput.write("X");
+	await wait(20);
+	fakeInput.write("y");
+	await wait(40);
+	assert.equal(resetCalls, 1);
+
+	// Press K -> prompts without aborting; Enter defaults to No; K then y aborts once
+	fakeInput.write("K");
+	await wait(25);
+	assert.equal(abortCalls, 0);
+	assert.match(lastFrame(), /Abort active agent run\/approval on acme\/web#201\? \[y\/N\]/);
+	fakeInput.write("\r");
+	await wait(25);
+	assert.equal(abortCalls, 0);
+
+	fakeInput.write("K");
+	await wait(20);
+	fakeInput.write("y");
+	await wait(40);
+	assert.equal(abortCalls, 1);
+
+	fakeInput.write("\x03");
+	const action = await tuiPromise;
+	assert.equal(action, "quit");
+});

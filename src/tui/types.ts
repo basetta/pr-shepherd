@@ -47,7 +47,9 @@ export interface InputPromptState {
 		| "approve-pr"
 		| "close-pr"
 		| "merge-pr"
-		| "rebase-pr";
+		| "rebase-pr"
+		| "confirm-abort"
+		| "confirm-reset";
 	readonly label: string;
 	readonly targetPrKey?: string;
 	readonly targetTaskId?: string;
