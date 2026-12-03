@@ -202,7 +202,8 @@ Press **`?`** anywhere for the floating Help modal.
 | Keys | Action |
 |---|---|
 | `↑` / `↓` (`j` / `k`), `Enter`, `Esc` | Navigate, inspect PR (or reply to finding), go back / clear filters |
-| `Tab` / `1`–`6` | Switch inspector tabs (in PR table: `1`–`7` filter pills) |
+| `Tab` / `Shift+Tab` / `1`–`6` | Switch inspector tabs (in PR table: `1`–`7` filter pills) |
+| `[` / `]` | Switch to previous / next PR without leaving the inspector |
 | `/` / `t` / `R` / `S` | Live token search / Cycle status filter / Cycle repo filter / Cycle sort |
 | `O` / `o` | Open finding `file:line` (or worktree) in editor / Open PR in browser |
 | `y` / `Y` | Copy finding Markdown, draft, or PR URL / Copy full PR review Markdown |
@@ -217,7 +218,7 @@ Press **`?`** anywhere for the floating Help modal.
 
 | Keys | Action |
 |---|---|
-| `PgUp` / `PgDn` (`u` / `Space`, `[` / `]`) | Scroll finding replies, approval drafts, diffs, CI logs, comments, or logs |
+| `PgUp` / `PgDn` (`Ctrl+U` / `Ctrl+D`, `Home` / `End`, `u` / `Space`) | Fast-scroll lists, finding replies, approval drafts, diffs, CI logs, comments, or logs |
 | `D` / `v` / `i` | Jump to `4:Changes` (`v` toggles PR Diff vs Agent Edits) / Jump to `5:CI` |
 | `d` | Cycle finding status (`open` → `dismissed` → `resolved`) |
 | `K` / `X` | Abort active agent run or parked approval / Discard uncommitted worktree edits |

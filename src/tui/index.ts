@@ -1421,18 +1421,23 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						render();
 						return;
 					}
-					if (key.name === "pageup" || str === "u") {
+					if (key.name === "pageup" || str === "u" || (key.ctrl && key.name === "u")) {
 						helpScrollOffset = Math.max(0, helpScrollOffset - 8);
 						render();
 						return;
 					}
-					if (key.name === "pagedown" || str === " ") {
+					if (key.name === "pagedown" || str === " " || (key.ctrl && key.name === "d")) {
 						helpScrollOffset += 8;
 						render();
 						return;
 					}
 					if (key.name === "home" || str === "g") {
 						helpScrollOffset = 0;
+						render();
+						return;
+					}
+					if (key.name === "end") {
+						helpScrollOffset = Number.MAX_SAFE_INTEGER;
 						render();
 						return;
 					}
@@ -1474,6 +1479,22 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					}
 					if (key.name === "down" || (key.ctrl && key.name === "n")) {
 						modelPickerIndex = Math.min(Math.max(0, list.length - 1), modelPickerIndex + 1);
+						render();
+						return;
+					}
+					if (key.name === "home") {
+						modelPickerIndex = 0;
+						render();
+						return;
+					}
+					if (key.name === "end") {
+						modelPickerIndex = Math.max(0, list.length - 1);
+						render();
+						return;
+					}
+					if (key.ctrl && key.name === "u") {
+						modelPickerQuery = "";
+						modelPickerIndex = 0;
 						render();
 						return;
 					}
@@ -1547,13 +1568,23 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						render();
 						return;
 					}
-					if (key.name === "pageup" || str === "u") {
+					if (key.name === "pageup" || str === "u" || (key.ctrl && key.name === "u")) {
 						eventsScrollOffset = Math.max(0, eventsScrollOffset - 12);
 						render();
 						return;
 					}
-					if (key.name === "pagedown" || str === " ") {
+					if (key.name === "pagedown" || str === " " || (key.ctrl && key.name === "d")) {
 						eventsScrollOffset += 12;
+						render();
+						return;
+					}
+					if (key.name === "home") {
+						eventsScrollOffset = 0;
+						render();
+						return;
+					}
+					if (key.name === "end") {
+						eventsScrollOffset = Number.MAX_SAFE_INTEGER;
 						render();
 						return;
 					}
@@ -1657,6 +1688,34 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						}
 						return;
 					}
+					if (key.name === "pageup" || (key.ctrl && key.name === "u")) {
+						if (list.length > 0) {
+							selectedAgentIndex = Math.max(0, selectedAgentIndex - 10);
+							render();
+						}
+						return;
+					}
+					if (key.name === "pagedown" || (key.ctrl && key.name === "d")) {
+						if (list.length > 0) {
+							selectedAgentIndex = Math.min(list.length - 1, selectedAgentIndex + 10);
+							render();
+						}
+						return;
+					}
+					if (key.name === "home") {
+						if (list.length > 0) {
+							selectedAgentIndex = 0;
+							render();
+						}
+						return;
+					}
+					if (key.name === "end") {
+						if (list.length > 0) {
+							selectedAgentIndex = list.length - 1;
+							render();
+						}
+						return;
+					}
 					if (key.name === "tab" || str === "v" || str === "/") {
 						const order: readonly AgentsFilterMode[] = ["running", "attention", "all"];
 						agentsFilter = order[(order.indexOf(agentsFilter) + 1) % order.length]!;
@@ -1733,6 +1792,46 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							textScrollOffset = 0;
 							render();
 							scheduleDetailRefresh();
+						}
+						return;
+					}
+					if (key.name === "pageup" || (key.ctrl && key.name === "u")) {
+						if (list.length > 0) {
+							selectedPrIndex = Math.max(0, selectedPrIndex - 10);
+							selectedFindingIndex = 0;
+							findingScrollOffset = 0;
+							textScrollOffset = 0;
+							render();
+						}
+						return;
+					}
+					if (key.name === "pagedown" || (key.ctrl && key.name === "d")) {
+						if (list.length > 0) {
+							selectedPrIndex = Math.min(list.length - 1, selectedPrIndex + 10);
+							selectedFindingIndex = 0;
+							findingScrollOffset = 0;
+							textScrollOffset = 0;
+							render();
+						}
+						return;
+					}
+					if (key.name === "home") {
+						if (list.length > 0) {
+							selectedPrIndex = 0;
+							selectedFindingIndex = 0;
+							findingScrollOffset = 0;
+							textScrollOffset = 0;
+							render();
+						}
+						return;
+					}
+					if (key.name === "end") {
+						if (list.length > 0) {
+							selectedPrIndex = list.length - 1;
+							selectedFindingIndex = 0;
+							findingScrollOffset = 0;
+							textScrollOffset = 0;
+							render();
 						}
 						return;
 					}
@@ -1886,18 +1985,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						return;
 					}
 					if (key.name === "tab") {
-						detailTab =
-							detailTab === "findings"
-								? "draft"
-								: detailTab === "draft"
-									? "transcript"
-									: detailTab === "transcript"
-										? "changes"
-										: detailTab === "changes"
-											? "ci"
-											: detailTab === "ci"
-												? "comments"
-												: "findings";
+						const tabOrder: readonly DetailTab[] = ["findings", "draft", "transcript", "changes", "ci", "comments"];
+						const delta = key.shift ? -1 : 1;
+						detailTab = tabOrder[(tabOrder.indexOf(detailTab) + delta + tabOrder.length) % tabOrder.length]!;
 						textScrollOffset = 0;
 						render();
 						if (detailTab === "changes") {
@@ -2045,24 +2135,59 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						render();
 						return;
 					}
-					if (key.name === "pageup" || str === "u") {
+					if (key.name === "pageup" || str === "u" || (key.ctrl && key.name === "u")) {
 						textScrollOffset = Math.max(0, textScrollOffset - (detailTab === "findings" ? 6 : 12));
 						render();
 						return;
 					}
-					if (key.name === "pagedown" || str === " ") {
+					if (key.name === "pagedown" || str === " " || (key.ctrl && key.name === "d")) {
 						textScrollOffset += detailTab === "findings" ? 6 : 12;
 						render();
 						return;
 					}
-					if (str === "[") {
-						textScrollOffset = Math.max(0, textScrollOffset - 2);
+					if (key.name === "home") {
+						if (detailTab === "findings" && textScrollOffset === 0) {
+							selectedFindingIndex = 0;
+						}
+						textScrollOffset = 0;
 						render();
 						return;
 					}
-					if (str === "]") {
-						textScrollOffset += 2;
+					if (key.name === "end") {
+						textScrollOffset = Number.MAX_SAFE_INTEGER;
 						render();
+						return;
+					}
+					if (str === "[" || str === "]") {
+						const list = filteredRows();
+						if (list.length === 0) return;
+						const curIdx = current ? list.findIndex((r) => r.ref.key === current.ref.key) : selectedPrIndex;
+						const baseIdx = curIdx >= 0 ? curIdx : Math.min(selectedPrIndex, list.length - 1);
+						const nextIdx = str === "[" ? baseIdx - 1 : baseIdx + 1;
+						if (nextIdx < 0 || nextIdx >= list.length) {
+							statusMessage = `${DIM}${str === "[" ? "Already at first" : "Already at last"} PR (${baseIdx + 1}/${list.length}).${RESET}`;
+							render();
+							return;
+						}
+						const nextRow = list[nextIdx]!;
+						selectedPrIndex = nextIdx;
+						activeDetailPrKey = nextRow.ref.key;
+						selectedFindingIndex = 0;
+						findingScrollOffset = 0;
+						textScrollOffset = 0;
+						if (nextRow.ref.hasUnreadComments || nextRow.state?.hasUnreadComments) {
+							void options.shepherd.markCommentsSeen(nextRow.ref.key, BACKGROUND_CONTEXT).catch(() => {});
+						}
+						void ensurePrWatch(nextRow.ref.key);
+						statusMessage = `${CYAN}PR ${nextIdx + 1}/${list.length}:${RESET} ${nextRow.ref.key} — ${truncatePlain(nextRow.ref.title, 50)}`;
+						render();
+						void refreshDetail();
+						if (detailTab === "changes") {
+							void refreshPrDiff(nextRow.ref.key);
+							void refreshWorktreeChanges(nextRow.ref.key);
+						} else if (detailTab === "draft" && pendingApprovalFor(nextRow)?.kind === "push") {
+							void refreshWorktreeChanges(nextRow.ref.key);
+						}
 						return;
 					}
 					const curDetailForAction = detailFor(current);

@@ -91,7 +91,7 @@ const LEFT_HELP_SECTIONS: readonly HelpSection[] = [
 			{ key: "Enter", desc: "Inspect PR (starts idle REVIEWING)" },
 			{ key: "→ / l", desc: "Inspect PR (read-only)" },
 			{ key: "Esc/←/b/q", desc: "Back to previous view" },
-			{ key: "PgUp/Dn Space", desc: "Fast-scroll diffs, logs, replies (u)" },
+			{ key: "PgUp/Dn ^U/^D", desc: "Fast-scroll (Space/u, Home/End)" },
 			{ key: "g / L", desc: "Agents & Cost / Event log" },
 			{ key: ": / Ctrl+C", desc: "Command REPL / Quit (2x if working)" },
 		],
@@ -130,12 +130,12 @@ const RIGHT_HELP_SECTIONS: readonly HelpSection[] = [
 		title: "PR INSPECTOR  (TABS 1–6)",
 		activeIn: ["detail"],
 		entries: [
-			{ key: "Tab / 1–6", desc: "Findings/Appr/Live/Changes/CI/Comments" },
+			{ key: "Tab/S-Tab 1–6", desc: "Findings/Appr/Live/Changes/CI/Comments" },
+			{ key: "[ / ]", desc: "Previous / Next PR (stays in inspector)" },
 			{ key: "Enter / w", desc: "Answer or ask about finding (Tab 1)" },
 			{ key: "d / O", desc: "Finding status / Open file:line in editor" },
 			{ key: "y / Y", desc: "Copy finding/draft/URL / Full Markdown" },
-			{ key: "e", desc: "Edit parked approval in $EDITOR (Tab 2)" },
-			{ key: "D / v", desc: "Changes tab / Toggle PR diff vs agent" },
+			{ key: "e / D / v", desc: "Edit draft / Changes / PR diff vs agent" },
 			{ key: "i / 6", desc: "CI logs (w fixes) / GitHub comments" },
 		],
 	},
@@ -380,8 +380,8 @@ export function renderHelpPane(
 }
 
 export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boolean): string {
-	if (mode === "models") return `${DIM}type:filter  ↑/↓:select  Tab:all/this-PR  Enter:apply  Esc:clear/cancel${RESET}`;
-	if (mode === "events") return `${DIM}Esc/L/q:back  ↑/↓/PgUp/PgDn:scroll  Ctrl+C:quit${RESET}`;
+	if (mode === "models") return `${DIM}type:filter  Ctrl+U:clear  ↑/↓:select  Tab:all/this-PR  Enter:apply  Esc:clear/cancel${RESET}`;
+	if (mode === "events") return `${DIM}Esc/L/q:back  ↑/↓/PgUp/PgDn/Home/End:scroll  Ctrl+C:quit${RESET}`;
 	if (mode === "agents") {
 		return `${DIM}Esc/g/q:back  ↑/↓:nav  Tab/v:filter  Enter:inspect/start  r:retry  s:steer  a:approve  ${hasApproval ? "x:reject  " : ""}K:abort  M:model  ?:help  Ctrl+C:quit${RESET}`;
 	}
@@ -400,5 +400,5 @@ export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boo
 					: tab === "comments"
 						? "6:refresh-comments  o:github  PgUp/PgDn:scroll  "
 						: "PgUp/PgDn:scroll  ";
-	return `${DIM}Esc:back  Tab/1-6:tabs  ${extra}U:rebase  G:merge  K:abort  X:reset  a:approve  ${hasApproval ? "x:reject  " : ""}s:steer  L:log  ?:help${RESET}`;
+	return `${DIM}Esc:back  [/]:prev/next-PR  Tab/1-6:tabs  ${extra}U:rebase  G:merge  K:abort  X:reset  a:approve  ${hasApproval ? "x:reject  " : ""}s:steer  L:log  ?:help${RESET}`;
 }

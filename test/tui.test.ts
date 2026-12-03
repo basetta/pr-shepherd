@@ -1462,3 +1462,121 @@ test("renderDetailPane changes tab toggles between full PR diff and local agent 
 	assert.match(agentEditsPlain, /fix: agent tweak/);
 	assert.match(agentEditsPlain, /\+\/\/ agent fix/);
 });
+
+test("runInteractiveTui: [ / ] switches PRs inside Detail view and Shift+Tab reverses tabs", async () => {
+	const pr1 = makePrRef({ number: 101, title: "First PR", conversationId: 1 as ConversationId });
+	const pr2 = makePrRef({ number: 102, title: "Second PR", conversationId: 2 as ConversationId });
+	const prRows: PrSummaryRow[] = [
+		makePrRow(pr1, { state: makePrState(pr1, { status: "reviewed", summary: "Summary one", findings: [] }) }),
+		makePrRow(pr2, { state: makePrState(pr2, { status: "reviewed", summary: "Summary two", findings: [] }) }),
+	];
+
+	const fakeWatch = <T,>(value: T) => ({
+		value,
+		start() {},
+		async stop() {},
+	});
+	const fakeShepherd = {
+		harness: {
+			watchDoc: async () => fakeWatch({ repos: {}, prs: {} }),
+			watchTaskGraph: async () => fakeWatch({ tasks: {} }),
+		},
+		config: { dbPath: "/tmp/test.sqlite", pollIntervalMs: 60_000 },
+		getDefaultModel: () => DEFAULT_MODEL,
+		getThinkingLevel: () => undefined,
+		getPostComments: () => false,
+		listRepos: async () => [{ ownerRepo: "acme/app", localPath: "/tmp/app", addedAt: 1 }],
+		listPrs: async () => prRows,
+		listPendingApprovals: async () => [],
+		getAgentActivity: async (): Promise<AgentActivity> => ({
+			workingCount: 0,
+			awaitingApprovalCount: 0,
+			polling: false,
+			workingConversationIds: new Set<ConversationId>(),
+			workingAgents: [],
+			maxConcurrentReviews: 3,
+		}),
+		getAgentsOverview: async (): Promise<AgentsOverview> => ({
+			agents: [],
+			sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			workingCount: 0,
+			awaitingApprovalCount: 0,
+			stalledCount: 0,
+			maxConcurrentReviews: 3,
+			polling: false,
+		}),
+		getPrDetails: async (identifier: string) => {
+			const row = prRows.find((r) => r.ref.key === identifier) ?? prRows[0]!;
+			return {
+				ref: row.ref,
+				state: row.state,
+				model: DEFAULT_MODEL,
+				usage: row.usage,
+				live: undefined,
+				recentMessages: [],
+				pendingApproval: undefined,
+				agentChanges: undefined,
+				ciStatus: undefined,
+				commentsSnapshot: undefined,
+			};
+		},
+		watchPr: async () => ({
+			ref: pr1,
+			watch: fakeWatch({ entries: [], live: undefined }),
+		}),
+		getPrComments: async () => ({ ref: pr1, comments: { fetchedAt: Date.now(), comments: [] } }),
+	} as unknown as PrShepherd;
+
+	const fakeInput = new PassThrough() as unknown as NodeJS.ReadStream;
+	Object.assign(fakeInput, { isTTY: true, setRawMode: () => fakeInput });
+	const chunks: string[] = [];
+	const fakeOutput = new PassThrough() as unknown as NodeJS.WriteStream;
+	Object.assign(fakeOutput, {
+		isTTY: true,
+		columns: 120,
+		rows: 32,
+		write: (chunk: string | Uint8Array) => {
+			chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+			return true;
+		},
+	});
+
+	const tuiPromise = runInteractiveTui({
+		shepherd: fakeShepherd,
+		models: { getProviders: () => [], getModels: () => [], getModel: () => undefined } as unknown as Models,
+		piConfig: { agentDir: "/tmp/pi", loadedProviders: [], authProviders: [], enabledModels: [] } as unknown as LoadedPiConfig,
+		currentModel: () => DEFAULT_MODEL,
+		onModelChanged: () => {},
+		input: fakeInput,
+		output: fakeOutput,
+	});
+
+	const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+	const lastFrame = () => stripAnsi(chunks[chunks.length - 1] ?? "");
+
+	await wait(40);
+	// Enter Detail view on first PR (#101)
+	fakeInput.write("\r");
+	await wait(40);
+	assert.match(lastFrame(), /acme\/web#101/);
+
+	// Press `]` to move directly to second PR (#102) without leaving Detail view
+	fakeInput.write("]");
+	await wait(40);
+	assert.match(lastFrame(), /acme\/web#102/);
+	assert.match(lastFrame(), /PR 2\/2/);
+
+	// Press `[` to move back to first PR (#101)
+	fakeInput.write("[");
+	await wait(40);
+	assert.match(lastFrame(), /acme\/web#101/);
+
+	// Press Shift+Tab (\x1b[Z) from 1:Findings -> wraps backward to 6:Comments!
+	fakeInput.write("\x1b[Z");
+	await wait(30);
+	assert.match(lastFrame(), /6:refresh-comments/);
+
+	fakeInput.write("\x03");
+	const action = await tuiPromise;
+	assert.equal(action, "quit");
+});
