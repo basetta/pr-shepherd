@@ -10,17 +10,16 @@ import {
 	formatElapsed,
 	formatTokens,
 	GREEN,
-	INVERSE,
 	MAGENTA,
 	padRight,
 	RED,
 	RESET,
-	stripAnsi,
 	truncateAnsi,
 	truncatePlain,
 	WHITE,
 	YELLOW,
 } from "../ansi.ts";
+import { applySelectedRowBg, BG_PILL_ACTIVE, FG_BORDER, FG_MUTED, FG_TEXT } from "../theme.ts";
 import type { AgentsFilterMode } from "../types.ts";
 
 export function filterAgentRows(
@@ -63,10 +62,10 @@ export function renderAgentsPane(
 
 	const filterChip =
 		filter === "running"
-			? `${BRIGHT_GREEN}${BOLD}Running only (${list.length})${RESET} ${DIM}[Tab/v: Attention (${attentionCount}) · All (${overview.agents.length})]${RESET}`
+			? `${BG_PILL_ACTIVE}${BRIGHT_GREEN}${BOLD} Running (${list.length}) ${RESET} ${FG_MUTED}[Tab/v: Attention (${attentionCount}) · All (${overview.agents.length})]${RESET}`
 			: filter === "attention"
-				? `${YELLOW}${BOLD}Attention (${list.length})${RESET} ${DIM}[Tab/v: All (${overview.agents.length}) · Running (${overview.workingCount})]${RESET}`
-				: `${CYAN}${BOLD}All agents (${list.length})${RESET} ${DIM}[Tab/v: Running (${overview.workingCount}) · Attention (${attentionCount})]${RESET}`;
+				? `${BG_PILL_ACTIVE}${YELLOW}${BOLD} Attention (${list.length}) ${RESET} ${FG_MUTED}[Tab/v: All (${overview.agents.length}) · Running (${overview.workingCount})]${RESET}`
+				: `${BG_PILL_ACTIVE}${CYAN}${BOLD} All agents (${list.length}) ${RESET} ${FG_MUTED}[Tab/v: Running (${overview.workingCount}) · Attention (${attentionCount})]${RESET}`;
 
 	const slotColor =
 		overview.workingCount >= maxSlots && maxSlots > 0
@@ -87,7 +86,7 @@ export function renderAgentsPane(
 			cols,
 		),
 	);
-	lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
+	lines.push(`${FG_BORDER}${"─".repeat(cols)}${RESET}`);
 
 	const showModel = cols >= 88;
 	const showTokens = cols >= 96;
@@ -126,7 +125,7 @@ export function renderAgentsPane(
 		padRight("ACTIVITY", colActivity),
 	];
 	lines.push(`${BOLD}${DIM}${truncatePlain(`  ${headerParts.join(" ")}`, cols)}${RESET}`);
-	lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
+	lines.push(`${FG_BORDER}${"─".repeat(cols)}${RESET}`);
 
 	const detailHeight = height >= 16 ? Math.min(11, Math.max(6, Math.floor(height * 0.4))) : 0;
 	const tableViewport = Math.max(2, height - lines.length - detailHeight);
@@ -173,9 +172,8 @@ export function renderAgentsPane(
 								: agent.prStatus === "queued"
 									? "QUEUED"
 									: "IDLE";
-			const stateCol = isSelected
-				? padRight(stateRaw, colState)
-				: agent.status === "working" && agent.retrying
+			const stateCol =
+				agent.status === "working" && agent.retrying
 					? `${RED}${BOLD}${padRight(stateRaw, colState)}${RESET}`
 					: agent.status === "working"
 						? `${BRIGHT_GREEN}${BOLD}${padRight(stateRaw, colState)}${RESET}`
@@ -185,7 +183,7 @@ export function renderAgentsPane(
 								? `${MAGENTA}${BOLD}${padRight(stateRaw, colState)}${RESET}`
 								: agent.prStatus === "reviewed"
 									? `${GREEN}${padRight(stateRaw, colState)}${RESET}`
-									: `${DIM}${padRight(stateRaw, colState)}${RESET}`;
+									: `${FG_MUTED}${padRight(stateRaw, colState)}${RESET}`;
 
 			const modelRef = agent.model ?? defaultModel;
 			const modelLabel = `${modelRef.provider}/${modelRef.modelId}`;
@@ -195,20 +193,16 @@ export function renderAgentsPane(
 			const modelPadded = showModel ? padRight(truncatePlain(modelLabel, colModel), colModel) : "";
 			const modelCol = !showModel
 				? ""
-				: isSelected
-					? modelPadded
-					: isCustomModel
-						? `${MAGENTA}${modelPadded}${RESET}`
-						: `${CYAN}${modelPadded}${RESET}`;
+				: isCustomModel
+					? `${MAGENTA}${modelPadded}${RESET}`
+					: `${CYAN}${modelPadded}${RESET}`;
 
 			const turnRaw = agent.turns !== undefined && agent.turns > 0 ? `t${agent.turns}` : "-";
 			const turnCol = !showTurns
 				? ""
-				: isSelected
-					? padRight(turnRaw, colTurns)
-					: agent.turns !== undefined && agent.turns > 0
-						? `${WHITE}${padRight(turnRaw, colTurns)}${RESET}`
-						: `${DIM}${padRight(turnRaw, colTurns)}${RESET}`;
+				: agent.turns !== undefined && agent.turns > 0
+					? `${WHITE}${padRight(turnRaw, colTurns)}${RESET}`
+					: `${FG_MUTED}${padRight(turnRaw, colTurns)}${RESET}`;
 
 			const since = agent.status === "working" ? (agent.startedAt ?? workingSince.get(agent.conversationId)) : undefined;
 			const timeRaw =
@@ -217,42 +211,34 @@ export function renderAgentsPane(
 					: agent.lastActivityAt !== undefined
 						? formatAge(agent.lastActivityAt, now)
 						: "-";
-			const timeCol = isSelected
-				? padRight(timeRaw, colTime)
-				: since !== undefined
-					? `${WHITE}${padRight(timeRaw, colTime)}${RESET}`
-					: `${DIM}${padRight(timeRaw, colTime)}${RESET}`;
+			const timeCol =
+				since !== undefined ? `${WHITE}${padRight(timeRaw, colTime)}${RESET}` : `${FG_MUTED}${padRight(timeRaw, colTime)}${RESET}`;
 
 			const tokRaw = agent.usage.totalTokens > 0 ? formatTokens(agent.usage.totalTokens) : "-";
 			const tokCol = !showTokens
 				? ""
-				: isSelected
-					? padRight(tokRaw, colTokens)
-					: agent.usage.totalTokens > 0
-						? padRight(tokRaw, colTokens)
-						: `${DIM}${padRight(tokRaw, colTokens)}${RESET}`;
+				: agent.usage.totalTokens > 0
+					? `${FG_TEXT}${padRight(tokRaw, colTokens)}${RESET}`
+					: `${FG_MUTED}${padRight(tokRaw, colTokens)}${RESET}`;
 
 			const costRaw = agent.usage.totalCost > 0 || agent.usage.totalTokens > 0 ? formatCost(agent.usage.totalCost) : "-";
-			const costCol = isSelected
-				? padRight(costRaw, colCost)
-				: agent.usage.totalCost > 0
+			const costCol =
+				agent.usage.totalCost > 0
 					? `${GREEN}${BOLD}${padRight(costRaw, colCost)}${RESET}`
-					: `${DIM}${padRight(costRaw, colCost)}${RESET}`;
+					: `${FG_MUTED}${padRight(costRaw, colCost)}${RESET}`;
 
 			const activityText = agent.retrying
 				? `retry #${agent.retrying.attempt}: ${agent.retrying.error}`
 				: agent.activity;
 			const actCol = padRight(truncatePlain(activityText, colActivity), colActivity);
-			const actColored =
-				!isSelected && agent.retrying
-					? `${RED}${actCol}${RESET}`
-					: !isSelected && agent.isStalled
-						? `${MAGENTA}${actCol}${RESET}`
-						: actCol;
+			const actColored = agent.retrying
+				? `${RED}${actCol}${RESET}`
+				: agent.isStalled
+					? `${MAGENTA}${actCol}${RESET}`
+					: `${FG_TEXT}${actCol}${RESET}`;
 
-			const pointer = isSelected ? "▸ " : "  ";
 			const rowParts = [
-				agentCol,
+				`${isSelected ? `${FG_TEXT}${BOLD}` : FG_TEXT}${agentCol}${RESET}`,
 				stateCol,
 				...(showModel ? [modelCol] : []),
 				...(showTurns ? [turnCol] : []),
@@ -261,14 +247,14 @@ export function renderAgentsPane(
 				costCol,
 				actColored,
 			];
-			const line = `${pointer}${rowParts.join(" ")}`;
-			lines.push(isSelected ? `${INVERSE}${BOLD}${truncatePlain(stripAnsi(line), cols)}${RESET}` : line);
+			const body = rowParts.join(" ");
+			lines.push(isSelected ? applySelectedRowBg(body, cols) : truncateAnsi(`  ${body}`, cols));
 		}
 		while (lines.length < height - detailHeight) lines.push("");
 	}
 
 	if (detailHeight > 0) {
-		lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
+		lines.push(`${FG_BORDER}${"─".repeat(cols)}${RESET}`);
 		const active = list[selectedIndex];
 		const reserveSessionLine = sess.byModel.length > 0 ? 1 : 0;
 		const detailLimit = height - reserveSessionLine;

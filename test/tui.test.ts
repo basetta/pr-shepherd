@@ -8,10 +8,12 @@ import type { AgentActivity, AgentRunRow, AgentsOverview, PendingApproval, PrShe
 import type { PrFinding, PrState, TrackedPrRef } from "../src/state.ts";
 import {
 	applyPromptKey,
+	applySelectedRowBg,
 	compositeFloatingBox,
 	filterAgentRows,
 	filterPrRows,
 	formatAge,
+	formatCompactModel,
 	formatCost,
 	formatElapsed,
 	formatInlineMarkdown,
@@ -19,6 +21,7 @@ import {
 	formatTokens,
 	getEffectivePrStatus,
 	highlightSearchMatches,
+	joinColumns,
 	nextThinkingLevel,
 	padRight,
 	renderAgentsPane,
@@ -26,9 +29,12 @@ import {
 	renderEventsPane,
 	renderHelpModal,
 	renderInlinePromptLine,
+	renderKeycaps,
 	renderMarkdownLines,
 	renderModelPickerPane,
+	renderPanel,
 	renderPrFilterBar,
+	renderPrSidebar,
 	renderPrTable,
 	renderTablePreviewPane,
 	renderTextModal,
@@ -248,7 +254,7 @@ test("renderPrTable displays unread comment badge, selection, and updates scroll
 	const fullLines = renderPrTable(rows, 0, 0, "⠋", 120, 8, () => {});
 	const fullPlain = fullLines.map(stripAnsi).join("\n");
 	assert.match(fullPlain, /\[💬 new\]/);
-	assert.match(fullPlain, /▸/);
+	assert.match(fullPlain, /▎/);
 });
 
 test("renderDetailPane findings tab renders inline replies and handles scroll offset", () => {
@@ -407,7 +413,7 @@ test("renderDetailPane draft tab renders review comments and force-with-lease pu
 	);
 	const pushPlain = pushLines.map(stripAnsi).join("\n");
 	assert.match(pushPlain, /FORCE PUSH APPROVAL \(--force-with-lease\)/);
-	assert.match(pushPlain, /Branch: origin\/fix\/auth-edge/);
+	assert.match(pushPlain, /origin\/fix\/auth-edge/);
 	assert.match(pushPlain, /Rebased onto origin\/main cleanly\./);
 });
 
@@ -459,7 +465,7 @@ test("renderAgentsPane, renderModelPickerPane, renderEventsPane, and renderWorki
 	assert.equal(agentsLines.length, 20);
 	const agentsPlain = agentsLines.map(stripAnsi).join("\n");
 	assert.match(agentsPlain, /Agents & Cost/);
-	assert.match(agentsPlain, /Running only \(1\)/);
+	assert.match(agentsPlain, /Running \(1\)/);
 	assert.match(agentsPlain, /#42/);
 	assert.match(agentsPlain, /\$0\.042/);
 	assert.match(agentsPlain, /npm test/);
@@ -499,7 +505,7 @@ test("renderAgentsPane, renderModelPickerPane, renderEventsPane, and renderWorki
 	);
 	assert.equal(modelLines.length, 8);
 	const modelPlain = modelLines.map(stripAnsi).join("\n");
-	assert.match(modelPlain, /Scope: This PR only \(acme\/web#42\)/);
+	assert.match(modelPlain, /Scope: This PR \(acme\/web#42\)/);
 	assert.match(modelPlain, /anthropic\/claude-sonnet-4-5/);
 
 	const eventLines = renderEventsPane(
@@ -1180,8 +1186,8 @@ test("formatAge, sortPrRows, responsive PR table with AGE/DRAFT, and enriched Ag
 	assert.match(widePlain, /3h/);
 	assert.match(widePlain, /\[DRAFT\] Old PR/);
 
-	// Narrow table (76 cols) hides REPO/AUTHOR/FINDINGS while keeping PR, STATUS, CI, AGE, TITLE
-	const narrowHeader = stripAnsi(renderPrTable([prOld, prNew], 0, 0, "⠋", 76, 6, () => {}, now)[0] ?? "");
+	// Compact split-pane table (62 cols) hides REPO/AUTHOR/FINDINGS while keeping PR, STATUS, CI, AGE, TITLE
+	const narrowHeader = stripAnsi(renderPrTable([prOld, prNew], 0, 0, "⠋", 62, 6, () => {}, now)[0] ?? "");
 	assert.match(narrowHeader, /PR/);
 	assert.match(narrowHeader, /AGE/);
 	assert.match(narrowHeader, /TITLE/);
@@ -1194,7 +1200,7 @@ test("formatAge, sortPrRows, responsive PR table with AGE/DRAFT, and enriched Ag
 		.join("\n");
 	assert.match(previewPlain, /\[DRAFT\]/);
 	assert.match(previewPlain, /opened 3w ago/);
-	assert.match(previewPlain, /updated 1d ago/);
+	assert.match(previewPlain, /upd 1d/);
 
 	// Enriched Agents pane: repoShort#number, Slots, RETRY/STALLED states, turns, liveSteps
 	const workingAgent: AgentRunRow = {
@@ -1336,10 +1342,10 @@ test("status filtering, repo filtering, human/bot filter, smart search tokens, a
 	);
 	assert.match(bar, /1:All 1/);
 	assert.match(bar, /6:Human 1/);
-	assert.match(bar, /\[t:approval\]/);
-	assert.match(bar, /\[R:cli\]/);
-	assert.match(bar, /\[S:oldest\]/);
-	assert.match(bar, /\[\/@bob\]/);
+	assert.match(bar, /t:approval/);
+	assert.match(bar, /R:cli/);
+	assert.match(bar, /S:oldest/);
+	assert.match(bar, /\/@bob/);
 });
 
 test("renderHelpModal and compositeFloatingBox render a centered floating window with scrolling", () => {
@@ -1582,7 +1588,8 @@ test("runInteractiveTui: [ / ] switches PRs inside Detail view and Shift+Tab rev
 	// Press Shift+Tab (\x1b[Z) from 1:Findings -> wraps backward to 6:Comments!
 	fakeInput.write("\x1b[Z");
 	await wait(30);
-	assert.match(lastFrame(), /6:refresh-comments/);
+	assert.match(lastFrame(), /6\s+refresh/);
+	assert.match(lastFrame(), /o\s+GitHub/);
 
 	fakeInput.write("\x03");
 	const action = await tuiPromise;
@@ -1944,6 +1951,169 @@ test("renderDetailPane supports in-tab search highlighting, section markers, and
 	// Close modal with Esc, then quit with Ctrl+C
 	fakeInput.write("\x1b");
 	await wait(60);
+	fakeInput.write("\x03");
+	const action = await tuiPromise;
+	assert.equal(action, "quit");
+});
+
+test("theme layout primitives: renderPanel, joinColumns, renderKeycaps, renderPrSidebar, applySelectedRowBg, and formatCompactModel", () => {
+	// 1. renderPanel produces exact width & height with rounded corners
+	const panel = renderPanel({
+		title: "Pull Requests (2)",
+		rightTitle: "z:zoom",
+		lines: ["row 1", "row 2"],
+		width: 44,
+		height: 5,
+		focused: true,
+	});
+	assert.equal(panel.length, 5);
+	for (const line of panel) {
+		assert.equal(visibleLength(line), 44);
+	}
+	assert.match(stripAnsi(panel[0]!), /^╭─ Pull Requests \(2\) ─+ z:zoom ─╮$/);
+	assert.match(stripAnsi(panel[4]!), /^╰─+╯$/);
+
+	// 2. joinColumns composes side-by-side panels cleanly
+	const rightPanel = renderPanel({
+		title: "Preview",
+		lines: ["details"],
+		width: 30,
+		height: 5,
+		focused: false,
+	});
+	const joined = joinColumns(panel, rightPanel, 44, 30, 1);
+	assert.equal(joined.length, 5);
+	for (const line of joined) {
+		assert.equal(visibleLength(line), 75);
+	}
+
+	// 3. renderKeycaps drops trailing items cleanly rather than mid-word clipping
+	const keycaps = stripAnsi(
+		renderKeycaps(
+			[
+				{ key: "Enter", label: "inspect" },
+				{ key: "z", label: "zoom" },
+				{ key: "?", label: "help" },
+				{ key: "Ctrl+C", label: "quit-very-long-label" },
+			],
+			34,
+		),
+	);
+	assert.match(keycaps, /Enter\s+inspect/);
+	assert.match(keycaps, /z\s+zoom/);
+	assert.doesNotMatch(keycaps, /quit-very-long/);
+
+	// 4. applySelectedRowBg preserves inner ANSI colors while painting the selection bar
+	const selRow = applySelectedRowBg("\x1b[32mPASS\x1b[0m text", 24);
+	assert.equal(visibleLength(selRow), 24);
+	assert.ok(selRow.includes("▎"));
+	assert.ok(selRow.includes("\x1b[32mPASS"));
+
+	// 5. formatCompactModel strips provider prefix and clamps neatly
+	assert.equal(formatCompactModel({ provider: "anthropic", modelId: "claude-sonnet-4-6" }, 24), "claude-sonnet-4-6");
+	assert.equal(formatCompactModel({ provider: "openai", modelId: "o3-mini-high-reasoning-preview" }, 14).length, 14);
+
+	// 6. renderPrSidebar renders compact PR queue entries and updates scroll offset
+	const r1 = makePrRow(makePrRef({ number: 11, title: "First feature PR" }));
+	const r2 = makePrRow(makePrRef({ number: 12, title: "Second bugfix PR" }), { awaitingApproval: true });
+	let sideOffset = 0;
+	const sidebar = renderPrSidebar([r1, r2], 1, 0, "⠋", 28, 3, (next) => {
+		sideOffset = next;
+	});
+	assert.equal(sidebar.length, 3);
+	assert.equal(sideOffset, 0);
+	const sidePlain = sidebar.map(stripAnsi).join("\n");
+	assert.match(sidePlain, /#11/);
+	assert.match(sidePlain, /▎/);
+	assert.match(sidePlain, /#12/);
+});
+
+test("runInteractiveTui: wide terminal renders split-pane layout and 'z' toggles full-width zoom", async () => {
+	const pr1 = makePrRef({ number: 401, title: "Split pane PR one", conversationId: 1 as ConversationId });
+	const pr2 = makePrRef({ number: 402, title: "Split pane PR two", conversationId: 2 as ConversationId });
+	const prRows: PrSummaryRow[] = [
+		makePrRow(pr1, { state: makePrState(pr1, { status: "reviewed", summary: "First PR summary." }) }),
+		makePrRow(pr2, { state: makePrState(pr2, { status: "reviewed", summary: "Second PR summary." }) }),
+	];
+
+	const fakeInput = new PassThrough() as PassThrough & { isTTY?: boolean; setRawMode?: (m: boolean) => void };
+	fakeInput.isTTY = true;
+	fakeInput.setRawMode = () => {};
+	const frames: string[] = [];
+	const fakeOutput = new PassThrough() as PassThrough & { isTTY?: boolean; columns?: number; rows?: number };
+	fakeOutput.isTTY = true;
+	fakeOutput.columns = 136;
+	fakeOutput.rows = 30;
+	fakeOutput.on("data", (chunk) => {
+		frames.push(chunk.toString("utf8"));
+	});
+
+	const inertWatch = () => ({ value: { docs: {}, tasks: {} }, start() {}, async stop() {} });
+	const mockShepherd = {
+		harness: { watchDoc: async () => inertWatch(), watchTaskGraph: async () => inertWatch() },
+		getPostComments: () => false,
+		getThinkingLevel: () => undefined,
+		setThinkingLevel: async () => {},
+		listRepos: async () => [{ ownerRepo: "acme/web", localPath: "/tmp/web", addedAt: Date.now() }],
+		listPrs: async () => prRows,
+		listPendingApprovals: async () => [],
+		getAgentActivity: async () => ({
+			workingCount: 0,
+			awaitingApprovalCount: 0,
+			maxConcurrentReviews: 3,
+			polling: false,
+			workingConversationIds: new Set(),
+			workingAgents: [],
+		}),
+		getAgentsOverview: async () => ({
+			workingCount: 0,
+			awaitingApprovalCount: 0,
+			stalledCount: 0,
+			maxConcurrentReviews: 3,
+			polling: false,
+			sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			agents: [],
+		}),
+		watchPr: async () => inertWatch(),
+		getPrDetails: async (id: string) => {
+			const row = prRows.find((r) => r.ref.key === id || String(r.ref.number) === id) ?? prRows[0]!;
+			return { ref: row.ref, state: row.state, model: row.model, recentMessages: [], pendingApproval: undefined };
+		},
+	} as unknown as PrShepherd;
+
+	const tuiPromise = runInteractiveTui({
+		shepherd: mockShepherd,
+		models: { getModels: () => [], getModel: () => undefined, getAvailable: async () => [] } as unknown as Models,
+		piConfig: { agentDir: "/tmp", loadedProviders: [], authProviders: [], enabledModels: [] } as LoadedPiConfig,
+		currentModel: () => DEFAULT_MODEL,
+		onModelChanged: () => {},
+		input: fakeInput as unknown as NodeJS.ReadStream,
+		output: fakeOutput as unknown as NodeJS.WriteStream,
+	});
+
+	const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+	const lastFrame = () => stripAnsi(frames[frames.length - 1] ?? "");
+
+	await wait(80);
+	// Wide table renders side-by-side Pull Requests + Preview panels on the same header row
+	assert.match(lastFrame(), /╭─ Pull Requests \(2\).*╭─ Preview · #401/);
+
+	// Enter -> Detail mode on 136 cols renders side-by-side PR Queue sidebar + Inspector panel
+	fakeInput.write("\r");
+	await wait(60);
+	assert.match(lastFrame(), /╭─ PR Queue \(2\).*╭─ Inspector · acme\/web#401/);
+
+	// Press 'z' -> hides sidebar for full-width zoomed Inspector
+	fakeInput.write("z");
+	await wait(40);
+	assert.match(lastFrame(), /Full-width zoom enabled/);
+	assert.doesNotMatch(lastFrame(), /╭─ PR Queue \(2\)/);
+
+	// Press 'z' again -> restores split-pane PR Queue sidebar
+	fakeInput.write("z");
+	await wait(40);
+	assert.match(lastFrame(), /╭─ PR Queue \(2\).*╭─ Inspector · acme\/web#401/);
+
 	fakeInput.write("\x03");
 	const action = await tuiPromise;
 	assert.equal(action, "quit");

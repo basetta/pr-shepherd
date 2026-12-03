@@ -16,17 +16,28 @@ import {
 	formatElapsed,
 	formatSeverity,
 	GREEN,
-	INVERSE,
 	MAGENTA,
 	padRight,
 	parseTimestampMs,
 	RED,
 	RESET,
-	stripAnsi,
 	truncateAnsi,
 	truncatePlain,
 	YELLOW,
 } from "../ansi.ts";
+import { renderMarkdownLines } from "../markdown.ts";
+import {
+	applySelectedRowBg,
+	BG_BANNER,
+	BG_ERR_TINT,
+	BG_PILL_ACTIVE,
+	BG_WARN_TINT,
+	FG_ACCENT,
+	FG_BORDER,
+	FG_MUTED,
+	FG_TEXT,
+	padAnsiRight,
+} from "../theme.ts";
 import type { DetailSnapshot, FilterMode, SortMode, StatusFilterMode } from "../types.ts";
 
 export function isBotPr(row: PrSummaryRow): boolean {
@@ -207,37 +218,39 @@ export function renderPrFilterBar(options: {
 		const count = filterPrRows(options.allRows, t.mode, options.searchQuery, baseOpts).length;
 		const text = `${t.key}:${t.label} ${count}`;
 		if (options.filterMode === t.mode) {
-			return `${INVERSE}${BOLD} ${text} ${RESET}`;
+			return `${BG_PILL_ACTIVE}${FG_TEXT}${BOLD} ${text} ${RESET}`;
 		}
-		return count > 0 ? `${DIM}${t.key}:${RESET}${t.label} ${DIM}${count}${RESET}` : `${DIM}${text}${RESET}`;
+		return count > 0
+			? `${FG_MUTED}${t.key}:${RESET}${FG_TEXT}${t.label}${RESET} ${FG_MUTED}${count}${RESET}`
+			: `${FG_MUTED}${text}${RESET}`;
 	});
 
 	const chips: string[] = [];
 	if (options.statusFilter !== "all") {
 		const c = statusFilterColor(options.statusFilter);
-		chips.push(`${c}${BOLD}[t:${options.statusFilter}]${RESET}`);
+		chips.push(`${BG_PILL_ACTIVE}${c}${BOLD} t:${options.statusFilter} ${RESET}`);
 	} else {
-		chips.push(`${DIM}t:status${RESET}`);
+		chips.push(`${FG_MUTED}t:status${RESET}`);
 	}
 
 	if (options.repoFilter) {
 		const shortRepo = options.repoFilter.includes("/") ? options.repoFilter.split("/")[1]! : options.repoFilter;
-		chips.push(`${CYAN}${BOLD}[R:${shortRepo}]${RESET}`);
+		chips.push(`${BG_PILL_ACTIVE}${CYAN}${BOLD} R:${shortRepo} ${RESET}`);
 	} else if (options.repoCount > 1) {
-		chips.push(`${DIM}R:repo${RESET}`);
+		chips.push(`${FG_MUTED}R:repo${RESET}`);
 	}
 
 	if (options.sortMode !== "default") {
-		chips.push(`${CYAN}[S:${options.sortMode}]${RESET}`);
+		chips.push(`${BG_PILL_ACTIVE}${CYAN} S:${options.sortMode} ${RESET}`);
 	} else {
-		chips.push(`${DIM}S:sort${RESET}`);
+		chips.push(`${FG_MUTED}S:sort${RESET}`);
 	}
 
 	if (options.searchQuery.trim()) {
-		chips.push(`${YELLOW}${BOLD}[/${options.searchQuery.trim()}]${RESET}`);
+		chips.push(`${BG_WARN_TINT}${YELLOW}${BOLD} /${options.searchQuery.trim()} ${RESET}`);
 	}
 
-	return truncateAnsi(` ${pills.join("  ")}  ${DIM}│${RESET}  ${chips.join(" ")}`, options.cols);
+	return truncateAnsi(` ${pills.join("  ")}  ${FG_BORDER}│${RESET}  ${chips.join("  ")}`, options.cols);
 }
 
 function statusSortRank(row: PrSummaryRow): number {
@@ -305,19 +318,80 @@ export function renderWorkingAgentsBanner(
 			? activity.workingAgents.map((a) => {
 					const since = a.startedAt ?? workingSince.get(a.conversationId);
 					const elapsed = since !== undefined ? ` (${formatElapsed(now - since)})` : "";
-					const snippet = activity.workingAgents.length === 1 && a.detail ? `  ${DIM}↳ ${a.detail}${RESET}` : "";
-					return `${BOLD}${a.label}${RESET} ${CYAN}${a.activity}${RESET}${DIM}${elapsed}${RESET}${snippet}`;
+					const snippet = activity.workingAgents.length === 1 && a.detail ? `  ${FG_MUTED}↳ ${a.detail}${RESET}` : "";
+					return `${FG_TEXT}${BOLD}${a.label}${RESET} ${CYAN}${a.activity}${RESET}${FG_MUTED}${elapsed}${RESET}${snippet}`;
 				})
 			: [...activity.workingConversationIds].map((convId) => {
 					const row = rowByConv.get(convId);
 					const since = workingSince.get(convId);
 					const elapsed = since !== undefined ? ` (${formatElapsed(now - since)})` : "";
 					const label = row ? `#${row.ref.number}` : `conv:${convId}`;
-					return `${BOLD}${label}${RESET} ${CYAN}${row?.activity ?? "working"}${RESET}${DIM}${elapsed}${RESET}`;
+					return `${FG_TEXT}${BOLD}${label}${RESET} ${CYAN}${row?.activity ?? "working"}${RESET}${FG_MUTED}${elapsed}${RESET}`;
 				});
 
 	const prefix = ` ${BRIGHT_GREEN}${BOLD}${spin} WORKING (${activity.workingCount}):${RESET} `;
-	return truncateAnsi(`${prefix}${items.join(`  ${DIM}·${RESET}  `)}`, cols);
+	const body = padAnsiRight(`${prefix}${items.join(`  ${FG_BORDER}·${RESET}  `)}`, cols);
+	return `${BG_BANNER}${body.replace(/\x1b\[0m/g, `${RESET}${BG_BANNER}`)}${RESET}`;
+}
+
+export function renderPrSidebar(
+	list: readonly PrSummaryRow[],
+	selectedIndex: number,
+	scrollOffset: number,
+	spin: string,
+	cols: number,
+	height: number,
+	setScrollOffset: (next: number) => void,
+): string[] {
+	const lines: string[] = [];
+	const viewportRows = Math.max(1, height);
+	if (list.length === 0) {
+		lines.push(`${FG_MUTED}No PRs in filter.${RESET}`);
+		while (lines.length < height) lines.push("");
+		return lines;
+	}
+
+	let nextOffset = scrollOffset;
+	if (selectedIndex < nextOffset) nextOffset = selectedIndex;
+	if (selectedIndex >= nextOffset + viewportRows) nextOffset = selectedIndex - viewportRows + 1;
+	nextOffset = Math.max(0, Math.min(nextOffset, Math.max(0, list.length - viewportRows)));
+	setScrollOffset(nextOffset);
+
+	const slice = list.slice(nextOffset, nextOffset + viewportRows);
+	for (let i = 0; i < slice.length; i++) {
+		const row = slice[i]!;
+		const isSelected = nextOffset + i === selectedIndex;
+		const isApproved = Boolean(
+			row.state?.postedReviews.some((r) => r.sha === row.ref.headSha && r.event === "APPROVE"),
+		);
+		const stDot = row.busy
+			? `${CYAN}${spin}${RESET}`
+			: row.awaitingApproval
+				? `${YELLOW}${BOLD}◆${RESET}`
+				: isApproved
+					? `${BRIGHT_GREEN}✓${RESET}`
+					: (row.state?.status ?? "queued") === "reviewed"
+						? `${GREEN}●${RESET}`
+						: `${FG_MUTED}○${RESET}`;
+		const ciOverall = row.ref.ciOverall ?? row.state?.ciStatus?.overall;
+		const ciDot =
+			ciOverall === "fail"
+				? `${RED}✗${RESET}`
+				: ciOverall === "pending"
+					? `${YELLOW}⋯${RESET}`
+					: ciOverall === "pass"
+						? `${GREEN}✓${RESET}`
+						: `${FG_MUTED}·${RESET}`;
+		const numRaw = `#${row.ref.number}`;
+		const numStr = `${isSelected ? `${FG_TEXT}${BOLD}` : FG_ACCENT}${numRaw}${RESET}`;
+		const titleBudget = Math.max(8, cols - 5 - numRaw.length);
+		const title = truncatePlain(row.ref.title, titleBudget);
+		const content = `${stDot}${ciDot} ${numStr} ${isSelected ? FG_TEXT : FG_MUTED}${title}${RESET}`;
+		lines.push(isSelected ? applySelectedRowBg(content, cols) : truncateAnsi(`  ${content}`, cols));
+	}
+
+	while (lines.length < height) lines.push("");
+	return lines.slice(0, height);
 }
 
 export function renderPrTable(
@@ -334,15 +408,16 @@ export function renderPrTable(
 	const lines: string[] = [];
 
 	const showFindings = cols >= 84;
-	const showRepo = cols >= 96;
-	const showAuthor = cols >= 112;
+	const showRepo = cols >= 66;
+	const showAge = cols >= 58;
+	const showAuthor = cols >= 106;
 
-	const colPr = 7;
-	const colRepo = showRepo ? Math.min(20, Math.max(12, Math.floor(cols * 0.16))) : 0;
+	const colPr = 6;
+	const colRepo = showRepo ? Math.min(18, Math.max(10, Math.floor(cols * 0.18))) : 0;
 	const colStatus = 11;
 	const colCi = 7;
-	const colAge = 5;
-	const colFindings = showFindings ? 15 : 0;
+	const colAge = showAge ? 5 : 0;
+	const colFindings = showFindings ? 14 : 0;
 	const colAuthor = showAuthor ? 12 : 0;
 	const fixedWidth =
 		2 +
@@ -353,26 +428,25 @@ export function renderPrTable(
 		1 +
 		colCi +
 		1 +
-		colAge +
-		1 +
+		(showAge ? colAge + 1 : 0) +
 		(showFindings ? colFindings + 1 : 0) +
 		(showAuthor ? colAuthor + 1 : 0);
-	const colTitle = Math.max(12, cols - fixedWidth);
+	const colTitle = Math.max(10, cols - fixedWidth);
 
 	const headerParts = [
 		padRight("PR", colPr),
 		...(showRepo ? [padRight("REPO", colRepo)] : []),
 		padRight("STATUS", colStatus),
 		padRight("CI", colCi),
-		padRight("AGE", colAge),
+		...(showAge ? [padRight("AGE", colAge)] : []),
 		...(showFindings ? [padRight("FINDINGS", colFindings)] : []),
 		...(showAuthor ? [padRight("AUTHOR", colAuthor)] : []),
 		padRight("TITLE", colTitle),
 	];
 	const header = `  ${headerParts.join(" ")}`;
 
-	lines.push(`${BOLD}${DIM}${truncatePlain(header, cols)}${RESET}`);
-	lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
+	lines.push(`${FG_MUTED}${BOLD}${truncatePlain(header, cols)}${RESET}`);
+	lines.push(`${FG_BORDER}${"─".repeat(cols)}${RESET}`);
 
 	const viewportRows = Math.max(1, height - 2);
 	if (list.length === 0) {
@@ -380,8 +454,8 @@ export function renderPrTable(
 		lines.push(
 			truncateAnsi(
 				emptyHint
-					? `  ${DIM}${emptyHint}${RESET}`
-					: `  ${DIM}No pull requests match this view. Press '+' to add a repo or 'p' to poll.${RESET}`,
+					? `  ${FG_MUTED}${emptyHint}${RESET}`
+					: `  ${FG_MUTED}No pull requests match this view. Press '+' to add a repo or 'p' to poll.${RESET}`,
 				cols,
 			),
 		);
@@ -401,9 +475,9 @@ export function renderPrTable(
 		const globalIdx = nextOffset + i;
 		const isSelected = globalIdx === selectedIndex;
 
-		const prStr = padRight(`#${row.ref.number}`, colPr);
+		const prStr = `${isSelected ? `${FG_TEXT}${BOLD}` : FG_ACCENT}${padRight(`#${row.ref.number}`, colPr)}${RESET}`;
 		const repoShort = row.ref.ownerRepo.includes("/") ? row.ref.ownerRepo.split("/")[1]! : row.ref.ownerRepo;
-		const repoStr = showRepo ? padRight(truncatePlain(repoShort, colRepo), colRepo) : "";
+		const repoStr = showRepo ? `${FG_MUTED}${padRight(truncatePlain(repoShort, colRepo), colRepo)}${RESET}` : "";
 
 		const isApproved = Boolean(
 			row.state?.postedReviews.some((r) => r.sha === row.ref.headSha && r.event === "APPROVE"),
@@ -413,24 +487,26 @@ export function renderPrTable(
 			? `${spin} WORKING`
 			: row.awaitingApproval
 				? row.approvalKind === "push"
-					? "PUSH APPR"
-					: "APPROVAL"
+					? "◆ PUSH APPR"
+					: "◆ APPROVAL"
 				: isApproved
-					? "APPROVED"
-					: rawLifecycle.toUpperCase();
-		const statusColored = isSelected
-			? padRight(statusRaw, colStatus)
-			: row.busy
-				? `${CYAN}${BOLD}${padRight(statusRaw, colStatus)}${RESET}`
-				: row.awaitingApproval
-					? `${YELLOW}${BOLD}${padRight(statusRaw, colStatus)}${RESET}`
-					: isApproved
-						? `${BRIGHT_GREEN}${BOLD}${padRight(statusRaw, colStatus)}${RESET}`
+					? "✓ APPROVED"
+					: rawLifecycle === "reviewed"
+						? "✓ REVIEWED"
 						: rawLifecycle === "reviewing"
-							? `${MAGENTA}${padRight(statusRaw, colStatus)}${RESET}`
-							: rawLifecycle === "queued"
-								? `${DIM}${padRight(statusRaw, colStatus)}${RESET}`
-								: `${GREEN}${padRight(statusRaw, colStatus)}${RESET}`;
+							? "● REVIEWING"
+							: `○ ${rawLifecycle.toUpperCase()}`;
+		const statusColored = row.busy
+			? `${CYAN}${BOLD}${padRight(statusRaw, colStatus)}${RESET}`
+			: row.awaitingApproval
+				? `${YELLOW}${BOLD}${padRight(statusRaw, colStatus)}${RESET}`
+				: isApproved
+					? `${BRIGHT_GREEN}${BOLD}${padRight(statusRaw, colStatus)}${RESET}`
+					: rawLifecycle === "reviewing"
+						? `${MAGENTA}${padRight(statusRaw, colStatus)}${RESET}`
+						: rawLifecycle === "queued"
+							? `${FG_MUTED}${padRight(statusRaw, colStatus)}${RESET}`
+							: `${GREEN}${padRight(statusRaw, colStatus)}${RESET}`;
 
 		const ciOverall = row.ref.ciOverall ?? row.state?.ciStatus?.overall;
 		const ciFailedCount = row.ref.ciFailedCount ?? row.state?.ciStatus?.failed ?? 0;
@@ -441,18 +517,17 @@ export function renderPrTable(
 					? "⋯ PEND"
 					: ciOverall === "pass"
 						? "✓ PASS"
-						: "-";
-		const ciColored = isSelected
-			? padRight(truncatePlain(ciRaw, colCi), colCi)
-			: ciOverall === "fail"
+						: "·";
+		const ciColored =
+			ciOverall === "fail"
 				? `${RED}${BOLD}${padRight(truncatePlain(ciRaw, colCi), colCi)}${RESET}`
 				: ciOverall === "pending"
 					? `${YELLOW}${padRight(truncatePlain(ciRaw, colCi), colCi)}${RESET}`
 					: ciOverall === "pass"
 						? `${GREEN}${padRight(truncatePlain(ciRaw, colCi), colCi)}${RESET}`
-						: `${DIM}${padRight(truncatePlain(ciRaw, colCi), colCi)}${RESET}`;
+						: `${FG_MUTED}${padRight(truncatePlain(ciRaw, colCi), colCi)}${RESET}`;
 
-		const ageColored = colorizeAge(row.ref.createdAt ?? row.ref.updatedAt, now, colAge, isSelected);
+		const ageColored = showAge ? colorizeAge(row.ref.createdAt ?? row.ref.updatedAt, now, colAge, false) : "";
 
 		const openFindings = (row.state?.findings ?? []).filter((f) => f.status === "open");
 		const crit = openFindings.filter((f) => f.severity === "critical").length;
@@ -462,40 +537,36 @@ export function renderPrTable(
 			openFindings.length === 0 ? "0 open" : `${openFindings.length} (${crit}C/${maj}M/${other}m)`;
 		const findingsColored = !showFindings
 			? ""
-			: isSelected
-				? padRight(truncatePlain(findingsRaw, colFindings), colFindings)
-				: crit > 0
-					? `${RED}${BOLD}${padRight(truncatePlain(findingsRaw, colFindings), colFindings)}${RESET}`
-					: maj > 0
-						? `${YELLOW}${padRight(truncatePlain(findingsRaw, colFindings), colFindings)}${RESET}`
-						: `${DIM}${padRight(truncatePlain(findingsRaw, colFindings), colFindings)}${RESET}`;
+			: crit > 0
+				? `${RED}${BOLD}${padRight(truncatePlain(findingsRaw, colFindings), colFindings)}${RESET}`
+				: maj > 0
+					? `${YELLOW}${padRight(truncatePlain(findingsRaw, colFindings), colFindings)}${RESET}`
+					: `${FG_MUTED}${padRight(truncatePlain(findingsRaw, colFindings), colFindings)}${RESET}`;
 
-		const authorStr = showAuthor ? padRight(truncatePlain(`@${row.ref.author}`, colAuthor), colAuthor) : "";
+		const authorStr = showAuthor ? `${FG_MUTED}${padRight(truncatePlain(`@${row.ref.author}`, colAuthor), colAuthor)}${RESET}` : "";
 		const hasUnread = Boolean(row.ref.hasUnreadComments || row.state?.hasUnreadComments);
 		const draftPrefix = row.ref.isDraft ? "[DRAFT] " : "";
 		const unreadPrefix = hasUnread ? "[💬 new] " : "";
 		const titleDisplay = `${draftPrefix}${unreadPrefix}${row.ref.title}`;
-		const titleStr = isSelected
-			? padRight(truncatePlain(titleDisplay, colTitle), colTitle)
-			: hasUnread
-				? `${CYAN}${padRight(truncatePlain(titleDisplay, colTitle), colTitle)}${RESET}`
-				: row.ref.isDraft
-					? `${DIM}${padRight(truncatePlain(titleDisplay, colTitle), colTitle)}${RESET}`
-					: padRight(truncatePlain(titleDisplay, colTitle), colTitle);
+		const titleClipped = padRight(truncatePlain(titleDisplay, colTitle), colTitle);
+		const titleStr = hasUnread
+			? `${CYAN}${isSelected ? BOLD : ""}${titleClipped}${RESET}`
+			: row.ref.isDraft
+				? `${FG_MUTED}${titleClipped}${RESET}`
+				: `${isSelected ? `${FG_TEXT}${BOLD}` : FG_TEXT}${titleClipped}${RESET}`;
 
-		const pointer = isSelected ? "▸ " : "  ";
 		const rowParts = [
 			prStr,
 			...(showRepo ? [repoStr] : []),
 			statusColored,
 			ciColored,
-			ageColored,
+			...(showAge ? [ageColored] : []),
 			...(showFindings ? [findingsColored] : []),
 			...(showAuthor ? [authorStr] : []),
 			titleStr,
 		];
-		const line = `${pointer}${rowParts.join(" ")}`;
-		lines.push(isSelected ? `${INVERSE}${BOLD}${truncatePlain(stripAnsi(line), cols)}${RESET}` : line);
+		const rowBody = rowParts.join(" ");
+		lines.push(isSelected ? applySelectedRowBg(rowBody, cols) : truncateAnsi(`  ${rowBody}`, cols));
 	}
 
 	while (lines.length < height) lines.push("");
@@ -511,49 +582,55 @@ export function renderTablePreviewPane(
 	now: number,
 	cols: number,
 	height: number,
+	options?: { readonly omitTopRule?: boolean },
 ): string[] {
 	const lines: string[] = [];
-	lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
+	if (!options?.omitTopRule) {
+		lines.push(`${FG_BORDER}${"─".repeat(cols)}${RESET}`);
+	}
 	if (!row) {
+		lines.push(`${FG_MUTED}Select a pull request to preview its summary, CI status, and findings.${RESET}`);
 		while (lines.length < height) lines.push("");
-		return lines;
+		return lines.slice(0, height);
 	}
 
-	const reviewedMark = row.state?.lastReviewedSha === row.ref.headSha ? "✓" : "·";
+	const reviewedMark = row.state?.lastReviewedSha === row.ref.headSha ? `${GREEN}✓${RESET}` : `${FG_MUTED}·${RESET}`;
 	const draftTag = row.ref.isDraft ? ` ${YELLOW}[DRAFT]${RESET}` : "";
-	const openedStr = row.ref.createdAt ? `opened ${formatAge(row.ref.createdAt, now)} ago · ` : "";
-	const updatedStr = row.ref.updatedAt ? `updated ${formatAge(row.ref.updatedAt, now)} ago` : "";
+	const openedStr = row.ref.createdAt ? `opened ${formatAge(row.ref.createdAt, now)} ago` : "";
+	const updatedStr = row.ref.updatedAt ? `upd ${formatAge(row.ref.updatedAt, now)}` : "";
+
+	lines.push(truncateAnsi(`${FG_TEXT}${BOLD}${row.ref.title}${RESET}${draftTag}`, cols));
 	const metaParts = [
-		`${row.ref.headRef} -> ${row.ref.baseRef}`,
-		`sha ${row.ref.headSha.slice(0, 7)}${reviewedMark}`,
-		`${openedStr}${updatedStr}`.trim(),
-	].filter(Boolean);
-	const titleLine = ` ${BOLD}${row.ref.key}${RESET}${draftTag} — ${row.ref.title} ${DIM}(${metaParts.join(" · ")})${RESET}`;
-	lines.push(truncateAnsi(titleLine, cols));
+		`${CYAN}@${row.ref.author}${RESET}`,
+		`${FG_MUTED}${row.ref.headRef} → ${row.ref.baseRef}${RESET}`,
+		`${FG_MUTED}${row.ref.headSha.slice(0, 7)}${RESET}${reviewedMark}`,
+		...[openedStr, updatedStr].filter(Boolean).map((s) => `${FG_MUTED}${s}${RESET}`),
+	];
+	lines.push(truncateAnsi(metaParts.join(` ${FG_BORDER}·${RESET} `), cols));
 
 	const isWorking = row.busy || (Boolean(detail?.live?.run) && !pendingApproval);
 	if (isWorking) {
 		const since = row.startedAt ?? workingSince.get(row.ref.conversationId);
 		const elapsed = since !== undefined ? ` (${formatElapsed(now - since)})` : "";
 		const liveAct = formatLiveActivity(detail?.live) ?? row.activity ?? "working";
-		lines.push(
-			truncateAnsi(
-				` ${BRIGHT_GREEN}${BOLD}${spin} AGENT WORKING${elapsed}:${RESET} ${CYAN}${liveAct}${RESET} ${DIM}(Enter → tab 3 for full stream)${RESET}`,
-				cols,
-			),
+		const workText = padAnsiRight(
+			` ${BRIGHT_GREEN}${BOLD}${spin} AGENT WORKING${elapsed}:${RESET} ${CYAN}${liveAct}${RESET}`,
+			cols,
 		);
+		lines.push(`${BG_BANNER}${workText.replace(/\x1b\[0m/g, `${RESET}${BG_BANNER}`)}${RESET}`);
 		const liveDet = extractLiveDetail(detail?.live) ?? row.activityDetail;
 		if (liveDet) {
-			lines.push(truncateAnsi(`   ${DIM}↳ ${liveDet}${RESET}`, cols));
+			lines.push(truncateAnsi(`  ${FG_MUTED}↳ ${liveDet}${RESET}`, cols));
 		}
 	}
 
 	if (pendingApproval) {
 		const isPush = pendingApproval.kind === "push";
 		const pendingText = isPush
-			? ` ${YELLOW}${BOLD}PENDING PUSH APPROVAL (origin/${pendingApproval.headRef ?? row.ref.headRef}):${RESET} press ${BOLD}Enter${RESET} to inspect, ${BOLD}a${RESET} to approve & push, ${BOLD}x${RESET} to reject`
-			: ` ${YELLOW}${BOLD}PENDING APPROVAL [${pendingApproval.event}]:${RESET} press ${BOLD}Enter${RESET} to read draft, ${BOLD}a${RESET} to approve, ${BOLD}x${RESET} to reject`;
-		lines.push(truncateAnsi(pendingText, cols));
+			? ` ${YELLOW}${BOLD}◆ PUSH APPROVAL${RESET} ${FG_MUTED}(origin/${pendingApproval.headRef ?? row.ref.headRef})${RESET}  ${GREEN}a${RESET}${FG_MUTED}:push  ${RED}x${RESET}${FG_MUTED}:reject${RESET}`
+			: ` ${YELLOW}${BOLD}◆ APPROVAL [${pendingApproval.event}]${RESET}  ${GREEN}a${RESET}${FG_MUTED}:approve  ${CYAN}e${RESET}${FG_MUTED}:edit  ${RED}x${RESET}${FG_MUTED}:reject${RESET}`;
+		const tinted = padAnsiRight(pendingText, cols);
+		lines.push(`${BG_WARN_TINT}${tinted.replace(/\x1b\[0m/g, `${RESET}${BG_WARN_TINT}`)}${RESET}`);
 	}
 
 	const ciOverall = row.ref.ciOverall ?? detail?.ciStatus?.overall;
@@ -561,30 +638,29 @@ export function renderTablePreviewPane(
 	const reviewDec = row.ref.reviewDecision ?? row.state?.reviewDecision;
 	const mergeable = row.ref.mergeable ?? row.state?.mergeable;
 	if (mergeable === "CONFLICTING" || mergeState === "DIRTY") {
-		lines.push(
-			truncateAnsi(
-				` ${RED}${BOLD}MERGE CONFLICTS:${RESET} ${RED}branch conflicts with ${row.ref.baseRef}${RESET}  ${DIM}(press ${BOLD}U${RESET}${DIM} to rebase / hand conflicts to agent)${RESET}`,
-				cols,
-			),
+		const conflictText = padAnsiRight(
+			` ${RED}${BOLD}✗ MERGE CONFLICTS${RESET} ${RED}with ${row.ref.baseRef}${RESET}  ${FG_MUTED}(U: rebase)${RESET}`,
+			cols,
 		);
+		lines.push(`${BG_ERR_TINT}${conflictText.replace(/\x1b\[0m/g, `${RESET}${BG_ERR_TINT}`)}${RESET}`);
 	} else if (mergeState === "BLOCKED" && (ciOverall === "none" || !ciOverall)) {
 		lines.push(
 			truncateAnsi(
-				` ${YELLOW}${BOLD}MERGE BLOCKED:${RESET} ${YELLOW}no CI checks reported${reviewDec ? ` (review: ${reviewDec})` : ""}${RESET}  ${DIM}(press ${BOLD}U${RESET}${DIM} to rebase & trigger CI)${RESET}`,
+				`${YELLOW}${BOLD}◆ MERGE BLOCKED:${RESET} ${YELLOW}no CI checks reported${reviewDec ? ` (${reviewDec})` : ""}${RESET} ${FG_MUTED}(U: rebase)${RESET}`,
 				cols,
 			),
 		);
 	} else if (mergeState === "BEHIND") {
 		lines.push(
 			truncateAnsi(
-				` ${YELLOW}BEHIND ${row.ref.baseRef}${reviewDec ? ` · ${reviewDec}` : ""}${RESET}  ${DIM}(press ${BOLD}U${RESET}${DIM} to rebase onto ${row.ref.baseRef})${RESET}`,
+				`${YELLOW}↓ BEHIND ${row.ref.baseRef}${reviewDec ? ` · ${reviewDec}` : ""}${RESET} ${FG_MUTED}(U: rebase)${RESET}`,
 				cols,
 			),
 		);
 	} else if (reviewDec === "APPROVED" && ciOverall === "pass" && mergeState !== "BLOCKED") {
 		lines.push(
 			truncateAnsi(
-				` ${BRIGHT_GREEN}${BOLD}READY TO MERGE:${RESET} ${GREEN}approved & CI green${RESET}  ${DIM}(press ${BOLD}G${RESET}${DIM} to merge on GitHub)${RESET}`,
+				`${BRIGHT_GREEN}${BOLD}✓ READY TO MERGE:${RESET} ${GREEN}approved & CI green${RESET} ${FG_MUTED}(G: merge)${RESET}`,
 				cols,
 			),
 		);
@@ -599,29 +675,45 @@ export function renderTablePreviewPane(
 						.slice(0, 3)
 						.map((c) => c.name)
 						.join(", ") ?? "checks failed");
-		lines.push(
-			truncateAnsi(
-				` ${RED}${BOLD}CI FAILING:${RESET} ${RED}${failedNames}${RESET}  ${DIM}(press ${BOLD}i${RESET}${DIM} to view failure logs & why)${RESET}`,
-				cols,
-			),
+		const ciText = padAnsiRight(
+			` ${RED}${BOLD}✗ CI FAILING:${RESET} ${RED}${failedNames}${RESET} ${FG_MUTED}(i: logs)${RESET}`,
+			cols,
 		);
+		lines.push(`${BG_ERR_TINT}${ciText.replace(/\x1b\[0m/g, `${RESET}${BG_ERR_TINT}`)}${RESET}`);
 	}
 
 	const summary = detail?.summary ?? row.state?.summary;
-	if (summary) {
-		lines.push(truncateAnsi(` ${DIM}Summary:${RESET} ${summary.replace(/\s+/g, " ")}`, cols));
+	if (summary && lines.length < height - 2) {
+		lines.push(`${FG_BORDER}${"─".repeat(Math.min(cols, 60))}${RESET}`);
+		const maxSummaryLines = height >= 16 ? 4 : 2;
+		const rendered = renderMarkdownLines(summary, cols - 1, { dimBase: false }).slice(0, maxSummaryLines);
+		for (const sl of rendered) {
+			if (lines.length < height - 1) lines.push(truncateAnsi(sl, cols));
+		}
 	}
 
 	const findings = detail?.findings ?? row.state?.findings ?? [];
-	if (findings.length === 0) {
-		lines.push(` ${DIM}No findings recorded yet.${RESET}`);
-	} else {
-		const remaining = Math.max(1, height - lines.length);
-		for (const f of findings.slice(0, remaining)) {
-			const sevBadge = formatSeverity(f.severity);
-			const loc = f.file ? ` ${DIM}${f.file}${f.line ? `:${f.line}` : ""}${RESET}` : "";
-			const st = f.status === "open" ? "" : ` ${DIM}[${f.status}]${RESET}`;
-			lines.push(truncateAnsi(`  ${sevBadge} ${BOLD}${f.id}${RESET} ${f.title}${loc}${st}`, cols));
+	if (lines.length < height) {
+		const openCount = findings.filter((f) => f.status === "open").length;
+		if (height >= 12) {
+			lines.push("");
+			lines.push(
+				truncateAnsi(
+					`${FG_MUTED}${BOLD}FINDINGS${RESET} ${FG_MUTED}(${openCount} open / ${findings.length} total)${RESET}`,
+					cols,
+				),
+			);
+		}
+		if (findings.length === 0) {
+			if (lines.length < height) lines.push(`${FG_MUTED}No findings recorded yet.${RESET}`);
+		} else {
+			const remaining = Math.max(1, height - lines.length);
+			for (const f of findings.slice(0, remaining)) {
+				const sevBadge = formatSeverity(f.severity);
+				const loc = f.file ? ` ${FG_MUTED}${f.file}${f.line ? `:${f.line}` : ""}${RESET}` : "";
+				const st = f.status === "open" ? "" : ` ${FG_MUTED}[${f.status}]${RESET}`;
+				lines.push(truncateAnsi(`${sevBadge} ${BOLD}${f.id}${RESET} ${FG_TEXT}${f.title}${RESET}${loc}${st}`, cols));
+			}
 		}
 	}
 

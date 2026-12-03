@@ -21,7 +21,7 @@ import type {
 } from "../src/shepherd.ts";
 import { runInteractiveTui } from "../src/tui.ts";
 
-const COLS = 124;
+const COLS = 136;
 const ROWS = 34;
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -642,6 +642,8 @@ function ansiToHtml(ansi: string): string {
 
 	let bold = false;
 	let dim = false;
+	let italic = false;
+	let underline = false;
 	let inverse = false;
 	let fg: string | undefined;
 	let bg: string | undefined;
@@ -657,23 +659,36 @@ function ansiToHtml(ansi: string): string {
 						.slice(i + 2, mIdx)
 						.split(";")
 						.map((c) => Number.parseInt(c || "0", 10));
-					for (const code of codes) {
+					for (let ci = 0; ci < codes.length; ci++) {
+						const code = codes[ci]!;
 						if (code === 0) {
 							bold = false;
 							dim = false;
+							italic = false;
+							underline = false;
 							inverse = false;
 							fg = undefined;
 							bg = undefined;
 						} else if (code === 1) bold = true;
 						else if (code === 2) dim = true;
+						else if (code === 3) italic = true;
+						else if (code === 4) underline = true;
 						else if (code === 7) inverse = true;
 						else if (code === 22) {
 							bold = false;
 							dim = false;
-						} else if (code === 27) inverse = false;
+						} else if (code === 23) italic = false;
+						else if (code === 24) underline = false;
+						else if (code === 27) inverse = false;
 						else if (code === 39) fg = undefined;
 						else if (code === 49) bg = undefined;
-						else if (FG_MAP[code]) fg = FG_MAP[code];
+						else if (code === 38 && codes[ci + 1] === 2 && ci + 4 < codes.length) {
+							fg = `rgb(${codes[ci + 2]},${codes[ci + 3]},${codes[ci + 4]})`;
+							ci += 4;
+						} else if (code === 48 && codes[ci + 1] === 2 && ci + 4 < codes.length) {
+							bg = `rgb(${codes[ci + 2]},${codes[ci + 3]},${codes[ci + 4]})`;
+							ci += 4;
+						} else if (FG_MAP[code]) fg = FG_MAP[code];
 						else if (BG_MAP[code]) bg = BG_MAP[code];
 					}
 					i = mIdx + 1;
@@ -689,6 +704,8 @@ function ansiToHtml(ansi: string): string {
 			if (effFg) styles.push(`color:${effFg}`);
 			if (effBg) styles.push(`background:${effBg}`);
 			if (bold) styles.push("font-weight:700");
+			if (italic) styles.push("font-style:italic");
+			if (underline) styles.push("text-decoration:underline");
 			if (dim && !inverse) styles.push("opacity:0.62");
 			if (styles.length > 0) {
 				out += `<span style="${styles.join(";")}">${escapeHtml(chunk)}</span>`;
@@ -784,7 +801,7 @@ function renderPng(tmpDir: string, name: string, title: string, ansiFrame: strin
 			"--disable-gpu",
 			"--hide-scrollbars",
 			"--force-device-scale-factor=2",
-			"--window-size=1088,744",
+			"--window-size=1188,754",
 			`--screenshot=${pngPath}`,
 			`file://${htmlPath}`,
 		],

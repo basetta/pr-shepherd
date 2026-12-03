@@ -186,7 +186,7 @@ max_tokens = 16384
 
 ## Interactive TUI
 
-The TUI opens to a live PR table and switches into a 6-tab PR inspector on `Enter` (with styled ANSI Markdown in findings, drafts, transcripts, comments, and Fork modals, plus live in-tab search `/`, section jumping `{`/`}`, and cursor-editable inline prompts):
+The TUI uses a dark-slate theme with rounded panels, keycap legends, and an automatic **side-by-side split-pane layout** on wide terminals (PR table + live preview, and PR queue sidebar + 6-tab inspector; press **`z`** anytime to zoom full-width). On `Enter`, switch into the 6-tab PR inspector (with styled ANSI Markdown in findings, drafts, transcripts, comments, and Fork modals, plus live in-tab search `/`, section jumping `{`/`}`, and cursor-editable inline prompts):
 
 1. **`1:Findings`** — Structured findings & inline Q&A (`Enter`/`w` reply, `D` jump to file in `4:Changes`, `O` open `file:line` in editor, `y` copy Markdown, `P` draft focused GitHub comment, `d` cycle status)
 2. **`2:Approval`** — Parked GitHub review or git push preview (`a` approve, `e` edit in `$EDITOR`, `x` reject, `y` copy draft)
@@ -212,7 +212,7 @@ Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked s
 | `a` / `e` / `x` | Approve review, push, or PR / Edit parked draft in `$EDITOR` / Reject |
 | `r` / `s` / `f` | Queue or retry review / Steer agent / Fork isolated side-question |
 | `U` / `G` / `c` | Rebase onto base branch / Merge PR / Close PR |
-| `g` / `L` / `m` / `T` / `?` | Agents & Cost / Event log / Model picker / Thinking level / Help modal |
+| `g` / `L` / `z` / `m` / `T` / `?` | Agents & Cost / Event log / Zoom split pane / Model picker / Thinking level / Help modal |
 
 <details>
 <summary>All keybindings & live search syntax</summary>
@@ -355,7 +355,7 @@ Releases are automated on every push to `main` via `.github/workflows/release.ym
 ```text
 src/
   cli.ts           Executable entry point (`pr-shepherd`), CLI startup, and REPL
-  tui/             Full-screen terminal UI (ANSI/Markdown utils, prompt editor, views, controller)
+  tui/             Full-screen terminal UI (dark-slate theme, split panels, Markdown, prompt editor, views)
   shepherd.ts      Durable harness orchestration, PR lifecycle actions, approvals, usage
   extension/       Pi Durable extension (bash guards, prompts, reviewer tools, poller)
   git.ts           Git & GitHub CLI adapter (worktrees, diffs, CI logs, reviews, rebase, merge)

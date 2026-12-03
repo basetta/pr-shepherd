@@ -13,6 +13,7 @@ import {
 	YELLOW,
 } from "../ansi.ts";
 import { renderMarkdownLines } from "../markdown.ts";
+import { renderKeycaps, type KeycapItem } from "../theme.ts";
 import type { DetailTab, EventLogEntry, ViewMode } from "../types.ts";
 
 export function renderEventsPane(
@@ -94,7 +95,7 @@ const LEFT_HELP_SECTIONS: readonly HelpSection[] = [
 			{ key: "→ / l", desc: "Inspect PR (read-only)" },
 			{ key: "Esc/←/b/q", desc: "Back to previous view" },
 			{ key: "PgUp/Dn ^U/^D", desc: "Fast-scroll (Space/u, Home/End)" },
-			{ key: "g / L", desc: "Agents & Cost / Event log" },
+			{ key: "g / L / z", desc: "Agents / Event log / Zoom split pane" },
 			{ key: ": / Ctrl+C", desc: "Command REPL / Quit (2x if working)" },
 		],
 	},
@@ -437,26 +438,105 @@ export function renderHelpPane(
 	return compositeFloatingBox(bg, box, cols, { minTop: 0, dimStartRow: 0 });
 }
 
-export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boolean): string {
-	if (mode === "models") return `${DIM}type:filter  Ctrl+U:clear  ↑/↓:select  Tab:all/this-PR  Enter:apply  Esc:clear/cancel${RESET}`;
-	if (mode === "events") return `${DIM}Esc/L/q:back  ↑/↓/PgUp/PgDn/Home/End:scroll  Ctrl+C:quit${RESET}`;
-	if (mode === "agents") {
-		return `${DIM}Esc/g/q:back  ↑/↓:nav  Tab/v:filter  Enter:inspect/start  r:retry  s:steer  a:approve  ${hasApproval ? "x:reject  " : ""}K:abort  M:model  ?:help  Ctrl+C:quit${RESET}`;
+export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boolean, cols = 120): string {
+	let items: KeycapItem[];
+	if (mode === "models") {
+		items = [
+			{ key: "type", label: "filter" },
+			{ key: "↑/↓", label: "select" },
+			{ key: "Tab", label: "all/PR" },
+			{ key: "Enter", label: "apply", accent: GREEN },
+			{ key: "Ctrl+U", label: "clear" },
+			{ key: "Esc", label: "cancel" },
+		];
+	} else if (mode === "events") {
+		items = [
+			{ key: "Esc/L", label: "back" },
+			{ key: "↑/↓", label: "scroll" },
+			{ key: "PgUp/Dn", label: "page" },
+			{ key: "Home/End", label: "jump" },
+			{ key: "Ctrl+C", label: "quit" },
+		];
+	} else if (mode === "agents") {
+		items = [
+			{ key: "Esc/g", label: "back" },
+			{ key: "Tab/v", label: "filter" },
+			{ key: "Enter", label: "inspect", accent: GREEN },
+			{ key: "r", label: "retry" },
+			{ key: "s", label: "steer" },
+			{ key: "a", label: "approve", accent: GREEN },
+			...(hasApproval ? [{ key: "x", label: "reject", accent: RED }] : []),
+			{ key: "K", label: "abort", accent: YELLOW },
+			{ key: "M", label: "model" },
+			{ key: "?", label: "help" },
+		];
+	} else if (mode === "table") {
+		items = [
+			{ key: "Enter", label: "inspect", accent: GREEN },
+			{ key: "/", label: "search" },
+			{ key: "1-7", label: "filter" },
+			{ key: "t/R/S", label: "status/repo/sort" },
+			{ key: "a", label: "approve", accent: GREEN },
+			...(hasApproval ? [{ key: "x", label: "reject", accent: RED }] : []),
+			{ key: "i", label: "CI" },
+			{ key: "g", label: "agents" },
+			{ key: "z", label: "zoom" },
+			{ key: "L", label: "log" },
+			{ key: "?", label: "help" },
+		];
+	} else {
+		const tabSpecific: KeycapItem[] =
+			tab === "findings"
+				? [
+						{ key: "Enter/w", label: "reply", accent: GREEN },
+						{ key: "D", label: "diff" },
+						{ key: "O", label: "editor" },
+						{ key: "y", label: "copy" },
+						{ key: "P", label: "draft GH" },
+						{ key: "d", label: "status" },
+					]
+				: tab === "draft" && hasApproval
+					? [
+							{ key: "a", label: "approve", accent: GREEN },
+							{ key: "e", label: "edit($EDITOR)" },
+							{ key: "x", label: "reject", accent: RED },
+							{ key: "y", label: "copy" },
+						]
+					: tab === "changes"
+						? [
+								{ key: "v", label: "PR/agent" },
+								{ key: "{/}", label: "file" },
+								{ key: "/", label: "find" },
+							]
+						: tab === "ci"
+							? [
+									{ key: "i", label: "refresh" },
+									{ key: "w", label: "fix CI", accent: GREEN },
+									{ key: "{/}", label: "check" },
+									{ key: "/", label: "find" },
+								]
+							: tab === "comments"
+								? [
+										{ key: "6", label: "refresh" },
+										{ key: "o", label: "GitHub" },
+										{ key: "{/}", label: "entry" },
+										{ key: "/", label: "find" },
+									]
+								: [
+										{ key: "{/}", label: "msg" },
+										{ key: "/", label: "find" },
+									];
+		items = [
+			{ key: "Esc", label: "back" },
+			{ key: "[/]", label: "PR" },
+			{ key: "1-6", label: "tabs" },
+			...tabSpecific,
+			...(tab !== "draft" ? [{ key: "a", label: "approve", accent: GREEN }] : []),
+			...(tab !== "draft" && hasApproval ? [{ key: "x", label: "reject", accent: RED }] : []),
+			{ key: "s", label: "steer" },
+			{ key: "z", label: "zoom" },
+			{ key: "?", label: "help" },
+		];
 	}
-	if (mode === "table") {
-		return `${DIM}↑/↓:nav  Enter:inspect  1-7/Tab:filter  t:status  R:repo  S:sort  /:search  i:ci  a:approve  ${hasApproval ? "x:reject  " : ""}g:agents  L:log  ?:help  Ctrl+C:quit${RESET}`;
-	}
-	const extra =
-		tab === "findings"
-			? "Enter/w:answer  D:diff  O:editor  y:copy  P:draft-gh  d:status  /:find  "
-			: tab === "draft" && hasApproval
-				? "e:edit($EDITOR)  y:copy  /:find  PgUp/PgDn:scroll  "
-				: tab === "changes"
-					? "v:pr-diff/agent-edits  {/}:file  /:find  "
-					: tab === "ci"
-						? "i:refresh-ci  w:fix-ci  {/}:check  /:find  "
-						: tab === "comments"
-							? "6:refresh-comments  o:github  {/}:entry  /:find  "
-							: "{/}:msg  /:find  PgUp/PgDn:scroll  ";
-	return `${DIM}Esc:back  [/]:prev/next-PR  Tab/1-6:tabs  ${extra}U:rebase  G:merge  K:abort  X:reset  a:approve  ${hasApproval ? "x:reject  " : ""}s:steer  L:log  ?:help${RESET}`;
+	return renderKeycaps(items, cols);
 }

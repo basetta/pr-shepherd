@@ -22,7 +22,6 @@ import {
 	formatTokens,
 	GREEN,
 	highlightSearchMatches,
-	INVERSE,
 	MAGENTA,
 	padRight,
 	RED,
@@ -33,7 +32,18 @@ import {
 	wrapText,
 	YELLOW,
 } from "../ansi.ts";
-import { renderMarkdownLines } from "../markdown.ts";
+import { formatInlineMarkdown, renderMarkdownLines } from "../markdown.ts";
+import {
+	applySelectedRowBg,
+	BG_BANNER,
+	BG_ERR_TINT,
+	BG_PILL_ACTIVE,
+	BG_WARN_TINT,
+	FG_BORDER,
+	FG_MUTED,
+	FG_TEXT,
+	padAnsiRight,
+} from "../theme.ts";
 import type { ChangesSubMode, DetailNavState, DetailSectionMarker, DetailSnapshot, DetailTab } from "../types.ts";
 
 function collectMatchLines(lines: readonly string[], query: string | undefined): number[] {
@@ -126,37 +136,43 @@ export function renderDetailPane(
 		),
 	);
 
+	const compactTabs = cols < 104;
 	const openCount = detail.findings.filter((f) => f.status === "open").length;
 	const tab1 =
 		tab === "findings"
-			? `${INVERSE}${BOLD} 1:Findings (${openCount}/${detail.findings.length}) ${RESET}`
-			: ` ${DIM}1:Findings (${openCount}/${detail.findings.length})${RESET} `;
+			? `${BG_PILL_ACTIVE}${FG_TEXT}${BOLD} 1:Findings (${openCount}/${detail.findings.length}) ${RESET}`
+			: ` ${FG_MUTED}1:Findings (${openCount}/${detail.findings.length})${RESET} `;
 	const tab2Label = detail.pendingApproval
 		? detail.pendingApproval.kind === "push"
-			? `2:Push Approval [!]`
-			: `2:Approval Draft [!]`
-		: `2:Approval`;
+			? compactTabs
+				? "2:Push [!]"
+				: "2:Push Approval [!]"
+			: compactTabs
+				? "2:Approval [!]"
+				: "2:Approval Draft [!]"
+		: "2:Approval";
 	const tab2 =
 		tab === "draft"
-			? `${INVERSE}${BOLD} ${tab2Label} ${RESET}`
+			? `${BG_PILL_ACTIVE}${FG_TEXT}${BOLD} ${tab2Label} ${RESET}`
 			: detail.pendingApproval
-				? ` ${YELLOW}${tab2Label}${RESET} `
-				: ` ${DIM}${tab2Label}${RESET} `;
-	const tab3Label = isWorkingNow ? `3:Transcript & Live [${spin}]` : `3:Transcript & Live`;
+				? ` ${YELLOW}${BOLD}${tab2Label}${RESET} `
+				: ` ${FG_MUTED}${tab2Label}${RESET} `;
+	const tab3Base = compactTabs ? "3:Live" : "3:Transcript & Live";
+	const tab3Label = isWorkingNow ? `${tab3Base} [${spin}]` : tab3Base;
 	const tab3 =
 		tab === "transcript"
-			? `${INVERSE}${BOLD} ${tab3Label} ${RESET}`
+			? `${BG_PILL_ACTIVE}${FG_TEXT}${BOLD} ${tab3Label} ${RESET}`
 			: isWorkingNow
 				? ` ${CYAN}${BOLD}${tab3Label}${RESET} `
-				: ` ${DIM}${tab3Label}${RESET} `;
+				: ` ${FG_MUTED}${tab3Label}${RESET} `;
 	const hasUnpushedChanges = Boolean(detail.agentChanges?.hasChanges && detail.agentChanges.source === "worktree");
 	const tab4Label = hasUnpushedChanges ? `4:Changes [!]` : `4:Changes`;
 	const tab4 =
 		tab === "changes"
-			? `${INVERSE}${BOLD} ${tab4Label} ${RESET}`
+			? `${BG_PILL_ACTIVE}${FG_TEXT}${BOLD} ${tab4Label} ${RESET}`
 			: hasUnpushedChanges
 				? ` ${BRIGHT_GREEN}${BOLD}${tab4Label}${RESET} `
-				: ` ${DIM}${tab4Label}${RESET} `;
+				: ` ${FG_MUTED}${tab4Label}${RESET} `;
 	const ciOverall = detail.ciStatus?.overall ?? row.ref.ciOverall;
 	const tab5Label =
 		ciOverall === "fail"
@@ -168,14 +184,14 @@ export function renderDetailPane(
 					: `5:CI`;
 	const tab5 =
 		tab === "ci"
-			? `${INVERSE}${BOLD} ${tab5Label} ${RESET}`
+			? `${BG_PILL_ACTIVE}${FG_TEXT}${BOLD} ${tab5Label} ${RESET}`
 			: ciOverall === "fail"
 				? ` ${RED}${BOLD}${tab5Label}${RESET} `
 				: ciOverall === "pending"
 					? ` ${YELLOW}${tab5Label}${RESET} `
 					: ciOverall === "pass"
 						? ` ${GREEN}${tab5Label}${RESET} `
-						: ` ${DIM}${tab5Label}${RESET} `;
+						: ` ${FG_MUTED}${tab5Label}${RESET} `;
 	const commentTotal = detail.commentsSnapshot?.comments.length ?? row.ref.commentCount;
 	const hasUnread = Boolean(row.ref.hasUnreadComments || row.state?.hasUnreadComments);
 	const tab6Label = hasUnread
@@ -185,34 +201,33 @@ export function renderDetailPane(
 			: `6:Comments`;
 	const tab6 =
 		tab === "comments"
-			? `${INVERSE}${BOLD} ${tab6Label} ${RESET}`
+			? `${BG_PILL_ACTIVE}${FG_TEXT}${BOLD} ${tab6Label} ${RESET}`
 			: hasUnread
 				? ` ${MAGENTA}${BOLD}${tab6Label}${RESET} `
-				: ` ${DIM}${tab6Label}${RESET} `;
+				: ` ${FG_MUTED}${tab6Label}${RESET} `;
 
 	const searchChip = detailNav?.searchQuery?.trim()
-		? `  ${YELLOW}${BOLD}[/${detailNav.searchQuery.trim()}]${RESET}`
+		? `  ${BG_WARN_TINT}${YELLOW}${BOLD} /${detailNav.searchQuery.trim()} ${RESET}`
 		: "";
 	lines.push(truncateAnsi(` ${tab1} ${tab2} ${tab3} ${tab4} ${tab5} ${tab6}${searchChip}`, cols));
-	lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
+	lines.push(`${FG_BORDER}${"─".repeat(cols)}${RESET}`);
 
 	if (isWorkingNow) {
 		const since = row.startedAt ?? workingSince.get(row.ref.conversationId);
 		const elapsed = since !== undefined ? ` (${formatElapsed(now - since)})` : "";
 		const toolsSummary =
 			detail.live?.tools && detail.live.tools.length > 0
-				? `  ${DIM}[${detail.live.tools.map((t) => `${t.name}:${t.status}`).join(", ")}]${RESET}`
+				? `  ${FG_MUTED}[${detail.live.tools.map((t) => `${t.name}:${t.status}`).join(", ")}]${RESET}`
 				: "";
-		lines.push(
-			truncateAnsi(
-				` ${BRIGHT_GREEN}${BOLD}${spin} AGENT WORKING${elapsed}${RESET}  ${CYAN}${liveActivity ?? "working"}${RESET}${toolsSummary}`,
-				cols,
-			),
+		const workBanner = padAnsiRight(
+			` ${BRIGHT_GREEN}${BOLD}${spin} AGENT WORKING${elapsed}${RESET}  ${CYAN}${liveActivity ?? "working"}${RESET}${toolsSummary}`,
+			cols,
 		);
+		lines.push(`${BG_BANNER}${workBanner.replace(/\x1b\[0m/g, `${RESET}${BG_BANNER}`)}${RESET}`);
 		if (liveDetail) {
-			lines.push(truncateAnsi(`   ${DIM}↳ ${liveDetail}${RESET}`, cols));
+			lines.push(truncateAnsi(`   ${FG_MUTED}↳ ${liveDetail}${RESET}`, cols));
 		}
-		lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
+		lines.push(`${FG_BORDER}${"─".repeat(cols)}${RESET}`);
 	}
 
 	const contentHeight = Math.max(4, height - lines.length);
@@ -252,22 +267,14 @@ export function renderDetailPane(
 			const f = visibleFindings[i]!;
 			const isSel = nextScroll + i === selectedFindingIdx;
 			const loc = f.file ? `${f.file}${f.line ? `:${f.line}` : ""}` : "-";
-			const rawLine = `${isSel ? "▸ " : "  "}${padRight(f.status.toUpperCase(), 9)} ${padRight(f.severity.toUpperCase(), 8)} ${padRight(f.id, 6)} ${padRight(truncatePlain(loc, 26), 26)} ${f.title}`;
-			if (isSel) {
-				lines.push(`${INVERSE}${BOLD}${truncatePlain(rawLine, cols)}${RESET}`);
-			} else {
-				const stColor = f.status === "open" ? "" : DIM;
-				lines.push(
-					truncateAnsi(
-						`  ${stColor}${padRight(f.status.toUpperCase(), 9)} ${formatSeverity(f.severity)} ${padRight(f.id, 6)} ${DIM}${padRight(truncatePlain(loc, 26), 26)}${RESET} ${stColor}${f.title}${RESET}`,
-						cols,
-					),
-				);
-			}
+			const stColor = f.status === "open" ? FG_TEXT : FG_MUTED;
+			const locWidth = cols >= 96 ? 26 : 18;
+			const rowBody = `${stColor}${padRight(f.status.toUpperCase(), 9)}${RESET} ${formatSeverity(f.severity)} ${BOLD}${padRight(f.id, 5)}${RESET} ${FG_MUTED}${padRight(truncatePlain(loc, locWidth), locWidth)}${RESET} ${stColor}${isSel ? BOLD : ""}${f.title}${RESET}`;
+			lines.push(isSel ? applySelectedRowBg(rowBody, cols) : truncateAnsi(`  ${rowBody}`, cols));
 		}
 		while (lines.length < height - detailBoxHeight - 1) lines.push("");
 
-		lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
+		lines.push(`${FG_BORDER}${"─".repeat(cols)}${RESET}`);
 		const active = detail.findings[selectedFindingIdx];
 		if (active) {
 			const loc = active.file ? `${active.file}${active.line ? `:${active.line}` : ""}` : "(general)";
@@ -335,29 +342,31 @@ export function renderDetailPane(
 		} else {
 			const a = detail.pendingApproval;
 			const isPush = a.kind === "push";
-			lines.push(
-				truncateAnsi(
-					isPush
-						? a.forceWithLease
-							? ` ${RED}${BOLD}FORCE PUSH APPROVAL (--force-with-lease)${RESET}  ${DIM}Branch: origin/${a.headRef ?? row.ref.headRef} | Task ${a.taskId}${a.until ? ` | expires ${new Date(a.until).toLocaleTimeString()}` : ""}${RESET}`
-							: ` ${YELLOW}${BOLD}PUSH APPROVAL${RESET}  ${DIM}Branch: origin/${a.headRef ?? row.ref.headRef} | Task ${a.taskId}${a.until ? ` | expires ${new Date(a.until).toLocaleTimeString()}` : ""}${RESET}`
-						: ` ${YELLOW}${BOLD}Event: ${a.event}${RESET}  ${DIM}Task ${a.taskId}${a.until ? ` | expires ${new Date(a.until).toLocaleTimeString()}` : ""}${RESET}`,
-					cols,
-				),
+			const approvalBanner = padAnsiRight(
+				isPush
+					? a.forceWithLease
+						? ` ${RED}${BOLD}⚠ FORCE PUSH APPROVAL (--force-with-lease)${RESET}  ${FG_MUTED}origin/${a.headRef ?? row.ref.headRef} · Task ${a.taskId}${a.until ? ` · expires ${new Date(a.until).toLocaleTimeString()}` : ""}${RESET}`
+						: ` ${YELLOW}${BOLD}◆ PUSH APPROVAL${RESET}  ${FG_MUTED}origin/${a.headRef ?? row.ref.headRef} · Task ${a.taskId}${a.until ? ` · expires ${new Date(a.until).toLocaleTimeString()}` : ""}${RESET}`
+					: ` ${YELLOW}${BOLD}◆ Event: ${a.event}${RESET}  ${FG_MUTED}Task ${a.taskId}${a.until ? ` · expires ${new Date(a.until).toLocaleTimeString()}` : ""}${RESET}`,
+				cols,
 			);
+			const bannerBg = isPush && a.forceWithLease ? BG_ERR_TINT : BG_WARN_TINT;
+			lines.push(`${bannerBg}${approvalBanner.replace(/\x1b\[0m/g, `${RESET}${bannerBg}`)}${RESET}`);
 			lines.push(
 				isPush
-					? ` ${GREEN}Press 'a' to approve & git push${RESET}   ${CYAN}'e' to edit commit msg in $EDITOR${RESET}   ${RED}'x' to reject${RESET}   ${CYAN}'4'/'D' diff${RESET}`
-					: ` ${GREEN}Press 'a' to approve & post${RESET}   ${CYAN}'e' to edit in $EDITOR${RESET}   ${RED}'x' to reject with feedback${RESET}`,
+					? ` ${GREEN}${BOLD}a${RESET} ${FG_MUTED}approve & git push${RESET}   ${CYAN}${BOLD}e${RESET} ${FG_MUTED}edit commit msg in $EDITOR${RESET}   ${RED}${BOLD}x${RESET} ${FG_MUTED}reject${RESET}   ${CYAN}${BOLD}4/D${RESET} ${FG_MUTED}diff${RESET}`
+					: ` ${GREEN}${BOLD}a${RESET} ${FG_MUTED}approve & post${RESET}   ${CYAN}${BOLD}e${RESET} ${FG_MUTED}edit in $EDITOR${RESET}   ${RED}${BOLD}x${RESET} ${FG_MUTED}reject with feedback${RESET}   ${CYAN}${BOLD}y${RESET} ${FG_MUTED}copy${RESET}`,
 			);
-			lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
+			lines.push(`${FG_BORDER}${"─".repeat(cols)}${RESET}`);
 			const inlineCommentLines =
 				!isPush && a.inlineComments && a.inlineComments.length > 0
 					? [
 							"",
 							`${BOLD}Inline comments (${a.inlineComments.length}):${RESET}`,
 							...a.inlineComments.flatMap((c) =>
-								wrapText(`  • ${c.path}:${c.line} — ${c.body.replace(/\s+/g, " ")}`, cols - 3),
+								wrapText(`  • ${c.path}:${c.line} — ${c.body.replace(/\s+/g, " ")}`, cols - 3).map((wl) =>
+									formatInlineMarkdown(wl),
+								),
 							),
 						]
 					: [];
@@ -388,12 +397,12 @@ export function renderDetailPane(
 		const prDiff = detail.prDiff;
 		const sectionLines: DetailSectionMarker[] = [];
 		const prPill =
-			changesSubMode === "pr-diff" ? `${INVERSE}${BOLD} PR Diff ${RESET}` : `${DIM}PR Diff${RESET}`;
+			changesSubMode === "pr-diff" ? `${BG_PILL_ACTIVE}${FG_TEXT}${BOLD} PR Diff ${RESET}` : `${FG_MUTED}PR Diff${RESET}`;
 		const agentCountBadge = changes?.hasChanges ? ` ${BRIGHT_GREEN}●${RESET}` : "";
 		const agentPill =
 			changesSubMode === "agent-edits"
-				? `${INVERSE}${BOLD} Agent Edits ${RESET}${agentCountBadge}`
-				: `${DIM}Agent Edits${RESET}${agentCountBadge}`;
+				? `${BG_PILL_ACTIVE}${FG_TEXT}${BOLD} Agent Edits ${RESET}${agentCountBadge}`
+				: `${FG_MUTED}Agent Edits${RESET}${agentCountBadge}`;
 		const diffLines: string[] = [
 			`${prPill}  ${agentPill}   ${DIM}('v': switch · {/}: prev/next file · '/': search · PgUp/PgDn: scroll)${RESET}`,
 		];

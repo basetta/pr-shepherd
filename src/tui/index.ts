@@ -40,7 +40,6 @@ import {
 	type ShepherdRegistryState,
 } from "../state.ts";
 import {
-	BG_BLUE,
 	BOLD,
 	BRIGHT_GREEN,
 	CYAN,
@@ -56,10 +55,19 @@ import {
 	truncateAnsi,
 	truncatePlain,
 	visibleLength,
-	WHITE,
 	YELLOW,
 } from "./ansi.ts";
 import { applyPromptKey, renderInlinePromptLine } from "./prompt.ts";
+import {
+	BG_BRAND,
+	BG_HEADER,
+	FG_BORDER,
+	FG_MUTED,
+	FG_TEXT,
+	formatCompactModel,
+	joinColumns,
+	renderPanel,
+} from "./theme.ts";
 import {
 	nextThinkingLevel,
 	type AgentsFilterMode,
@@ -90,6 +98,7 @@ import {
 	filterPrRows,
 	getEffectivePrStatus,
 	renderPrFilterBar,
+	renderPrSidebar,
 	renderPrTable,
 	renderTablePreviewPane,
 	renderWorkingAgentsBanner,
@@ -118,6 +127,16 @@ export {
 } from "./ansi.ts";
 export { formatInlineMarkdown, renderMarkdownLines } from "./markdown.ts";
 export { applyPromptKey, renderInlinePromptLine } from "./prompt.ts";
+export {
+	applySelectedRowBg,
+	formatCompactModel,
+	joinColumns,
+	padAnsiRight,
+	renderKeycaps,
+	renderPanel,
+	type KeycapItem,
+	type PanelOptions,
+} from "./theme.ts";
 export {
 	nextThinkingLevel,
 	THINKING_LEVEL_CYCLE,
@@ -156,6 +175,7 @@ export {
 	getEffectivePrStatus,
 	isBotPr,
 	renderPrFilterBar,
+	renderPrSidebar,
 	renderPrTable,
 	renderTablePreviewPane,
 	renderWorkingAgentsBanner,
@@ -179,6 +199,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let searchQuery = "";
 	let selectedPrIndex = 0;
 	let prScrollOffset = 0;
+	let zoomPane = false;
 	let selectedFindingIndex = 0;
 	let findingScrollOffset = 0;
 	let textScrollOffset = 0;
@@ -781,37 +802,38 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 		const lines: string[] = [];
 
-		// 1. Header bar
+		// 1. Sleek dark-slate header bar
 		const model = options.currentModel();
 		const maxSlots = agentActivity.maxConcurrentReviews ?? agentsOverview.maxConcurrentReviews ?? 3;
+		const brandPill = `${BG_BRAND}${FG_TEXT}${BOLD} PR SHEPHERD ${RESET}${BG_HEADER}`;
+		const modelText = ` ${CYAN}${formatCompactModel(model, 24)}${RESET}${BG_HEADER}`;
+		const countsText = `  ${FG_MUTED}${repoCount}r · ${rows.length} PRs${RESET}${BG_HEADER}`;
+		const headerLeft = `${brandPill}${modelText}${countsText}`;
+
 		const workingBadge =
 			agentActivity.workingCount > 0
-				? ` ${BRIGHT_GREEN}${BOLD}${spin} [${agentActivity.workingCount}/${maxSlots} working]${RESET}${BG_BLUE}${WHITE}${BOLD}`
-				: ` ${DIM}working:0/${maxSlots}${RESET}${BG_BLUE}${WHITE}${BOLD}`;
+				? ` ${BRIGHT_GREEN}${BOLD}${spin} ${agentActivity.workingCount}/${maxSlots} working${RESET}${BG_HEADER}`
+				: ` ${FG_MUTED}0/${maxSlots} working${RESET}${BG_HEADER}`;
 		const pollingBadge = agentActivity.polling
-			? ` ${CYAN}${BOLD}${spin} [polling]${RESET}${BG_BLUE}${WHITE}${BOLD}`
+			? ` ${CYAN}${BOLD}${spin} polling${RESET}${BG_HEADER}`
 			: agentActivity.lastPollError
-				? ` ${RED}${BOLD}[poll err]${RESET}${BG_BLUE}${WHITE}${BOLD}`
+				? ` ${RED}${BOLD}poll err${RESET}${BG_HEADER}`
 				: agentActivity.lastPollAt
-					? ` ${DIM}polled:${formatAge(agentActivity.lastPollAt, now)}${RESET}${BG_BLUE}${WHITE}${BOLD}`
+					? ` ${FG_MUTED}polled ${formatAge(agentActivity.lastPollAt, now)}${RESET}${BG_HEADER}`
 					: "";
 		const approvalBadge =
 			pendingApprovals.length > 0
-				? ` ${YELLOW}${BOLD}[${pendingApprovals.length} approval${pendingApprovals.length === 1 ? "" : "s"}]${RESET}${BG_BLUE}${WHITE}${BOLD}`
+				? ` ${YELLOW}${BOLD}◆ ${pendingApprovals.length} approval${pendingApprovals.length === 1 ? "" : "s"}${RESET}${BG_HEADER}`
 				: "";
-		const costBadge = ` ${GREEN}cost:${formatCost(agentsOverview.sessionUsage.totalCost)}${RESET}${BG_BLUE}${WHITE}${BOLD}`;
+		const costBadge = ` ${GREEN}${formatCost(agentsOverview.sessionUsage.totalCost)}${RESET}${BG_HEADER}`;
 		const curThinking = options.shepherd.getThinkingLevel();
-		const thinkingBadge = curThinking
-			? ` ${CYAN}[thinking:${curThinking}]${RESET}${BG_BLUE}${WHITE}${BOLD}`
-			: "";
-		const commentsBadge = !options.shepherd.getPostComments()
-			? ` ${YELLOW}[no-comment]${RESET}${BG_BLUE}${WHITE}${BOLD}`
-			: "";
-		const bellBadge = notifyEnabled ? ` ${YELLOW}[bell]${RESET}${BG_BLUE}${WHITE}${BOLD}` : "";
+		const thinkingBadge = curThinking ? ` ${CYAN}thinking:${curThinking}${RESET}${BG_HEADER}` : "";
+		const commentsBadge = !options.shepherd.getPostComments() ? ` ${YELLOW}local-only${RESET}${BG_HEADER}` : "";
+		const bellBadge = notifyEnabled ? ` ${YELLOW}bell${RESET}${BG_HEADER}` : "";
 		const updateBadge = availableUpdate
-			? ` ${YELLOW}${BOLD}[update v${availableUpdate.latestVersion}]${RESET}${BG_BLUE}${WHITE}${BOLD}`
+			? ` ${YELLOW}${BOLD}↑ v${availableUpdate.latestVersion}${RESET}${BG_HEADER}`
 			: "";
-		const headerLeft = ` PR Shepherd  ${model.provider}/${model.modelId}  repos:${repoCount}  prs:${rows.length}`;
+
 		const searchChip = searchQuery ? `/${searchQuery} ` : "";
 		const statusChip = statusFilter !== "all" ? `status:${statusFilter} ` : "";
 		const repoChip = repoFilter ? `repo:${repoFilter.includes("/") ? repoFilter.split("/")[1]! : repoFilter} ` : "";
@@ -823,37 +845,40 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					? `events:${localEventLog.length} `
 					: `${searchChip}${statusChip}${repoChip}${sortChip}filter:${filterMode} `;
 		const headerRight =
-			visibleLength(headerRightRaw) > Math.floor(cols * 0.45)
-				? truncatePlain(headerRightRaw, Math.max(12, Math.floor(cols * 0.45)))
+			visibleLength(headerRightRaw) > Math.floor(cols * 0.35)
+				? truncatePlain(headerRightRaw, Math.max(12, Math.floor(cols * 0.35)))
 				: headerRightRaw;
+		const styledRight = `${FG_MUTED}${headerRight}${RESET}${BG_HEADER}`;
 
 		// Prioritize badges so narrow terminals keep the most important ones without overflowing
 		const prioritizedBadges = [
 			workingBadge,
-			pollingBadge,
 			approvalBadge,
 			updateBadge,
 			costBadge,
+			pollingBadge,
 			commentsBadge,
 			thinkingBadge,
 			bellBadge,
 		].filter(Boolean);
-		const minLeftReserve = Math.min(22, visibleLength(headerLeft));
-		const maxBadgeBudget = Math.max(0, cols - minLeftReserve - visibleLength(headerRight) - 1);
+		const leftCols = visibleLength(headerLeft);
+		const rightCols = visibleLength(headerRight);
+		const maxBadgeBudget = Math.max(0, cols - leftCols - rightCols - 2);
 		let headerBadges = "";
 		let usedBadgeCols = 0;
 		for (const badge of prioritizedBadges) {
-			const w = visibleLength(badge);
+			const sep = usedBadgeCols > 0 ? ` ${FG_BORDER}·${RESET}${BG_HEADER}` : "";
+			const w = visibleLength(sep) + visibleLength(badge);
 			if (usedBadgeCols + w <= maxBadgeBudget) {
-				headerBadges += badge;
+				headerBadges += `${sep}${badge}`;
 				usedBadgeCols += w;
 			}
 		}
-		const maxLeftWidth = Math.max(12, cols - usedBadgeCols - visibleLength(headerRight) - 1);
-		const clippedLeft = truncateAnsi(headerLeft, maxLeftWidth);
-		const padLen = Math.max(1, cols - visibleLength(clippedLeft) - usedBadgeCols - visibleLength(headerRight));
+		const maxLeftWidth = Math.max(14, cols - usedBadgeCols - rightCols - 2);
+		const clippedLeft = visibleLength(headerLeft) > maxLeftWidth ? truncateAnsi(headerLeft, maxLeftWidth) : headerLeft;
+		const padLen = Math.max(1, cols - visibleLength(clippedLeft) - usedBadgeCols - rightCols);
 		const headerLine = truncateAnsi(
-			`${BG_BLUE}${WHITE}${BOLD}${clippedLeft}${headerBadges}${" ".repeat(padLen)}${headerRight}${RESET}`,
+			`${BG_HEADER}${clippedLeft}${headerBadges}${" ".repeat(padLen)}${styledRight}${RESET}`,
 			cols,
 		);
 		lines.push(headerLine);
@@ -879,47 +904,77 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		const currentApproval = pendingApprovalFor(currentRow);
 
 		if (mode === "events") {
+			const innerW = Math.max(20, cols - 4);
+			const innerH = Math.max(4, bodyHeight - 2);
+			const content = renderEventsPane(localEventLog, eventsScrollOffset, innerW, innerH, (nextOffset) => {
+				eventsScrollOffset = nextOffset;
+			});
 			lines.push(
-				...renderEventsPane(localEventLog, eventsScrollOffset, cols, bodyHeight, (nextOffset) => {
-					eventsScrollOffset = nextOffset;
+				...renderPanel({
+					title: `Event Log (${localEventLog.length})`,
+					rightTitle: "Esc:back",
+					lines: content,
+					width: cols,
+					height: bodyHeight,
+					focused: true,
 				}),
 			);
 		} else if (mode === "models") {
 			const filtered = filteredModels();
 			modelPickerIndex = Math.max(0, Math.min(modelPickerIndex, Math.max(0, filtered.length - 1)));
+			const innerW = Math.max(20, cols - 4);
+			const innerH = Math.max(4, bodyHeight - 2);
+			const content = renderModelPickerPane(
+				filtered,
+				modelPickerIndex,
+				activeModelForPicker(),
+				modelPickerScope,
+				modelPickerTargetPrKey,
+				modelPickerQuery,
+				availableModels.length,
+				innerW,
+				innerH,
+			);
 			lines.push(
-				...renderModelPickerPane(
-					filtered,
-					modelPickerIndex,
-					activeModelForPicker(),
-					modelPickerScope,
-					modelPickerTargetPrKey,
-					modelPickerQuery,
-					availableModels.length,
-					cols,
-					bodyHeight,
-				),
+				...renderPanel({
+					title: "Model Picker",
+					rightTitle: `${filtered.length}/${availableModels.length}`,
+					lines: content,
+					width: cols,
+					height: bodyHeight,
+					focused: true,
+				}),
 			);
 		} else if (mode === "agents") {
 			const list = filteredAgents();
 			selectedAgentIndex = Math.max(0, Math.min(selectedAgentIndex, Math.max(0, list.length - 1)));
+			const innerW = Math.max(20, cols - 4);
+			const innerH = Math.max(4, bodyHeight - 2);
+			const content = renderAgentsPane(
+				agentsOverview,
+				list,
+				selectedAgentIndex,
+				agentsScrollOffset,
+				agentsFilter,
+				options.currentModel(),
+				workingSince,
+				spin,
+				now,
+				innerW,
+				innerH,
+				(nextOffset) => {
+					agentsScrollOffset = nextOffset;
+				},
+			);
 			lines.push(
-				...renderAgentsPane(
-					agentsOverview,
-					list,
-					selectedAgentIndex,
-					agentsScrollOffset,
-					agentsFilter,
-					options.currentModel(),
-					workingSince,
-					spin,
-					now,
-					cols,
-					bodyHeight,
-					(nextOffset) => {
-						agentsScrollOffset = nextOffset;
-					},
-				),
+				...renderPanel({
+					title: `Agents & Cost (${list.length})`,
+					rightTitle: `Total ${formatCost(agentsOverview.sessionUsage.totalCost)}`,
+					lines: content,
+					width: cols,
+					height: bodyHeight,
+					focused: true,
+				}),
 			);
 		} else if (mode === "table") {
 			const list = filteredRows();
@@ -936,10 +991,6 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			lines.push(filterBarLine);
 
 			const tableAreaHeight = Math.max(5, bodyHeight - 1);
-			const hasPreview = tableAreaHeight >= 13 && list.length > 0;
-			const previewHeight = hasPreview ? Math.min(10, Math.floor(tableAreaHeight * 0.44)) : 0;
-			const tableHeight = tableAreaHeight - previewHeight;
-
 			const activeFilterParts: string[] = [];
 			if (filterMode !== "all") activeFilterParts.push(`filter:${filterMode}`);
 			if (statusFilter !== "all") activeFilterParts.push(`status:${statusFilter}`);
@@ -950,75 +1001,197 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					? `No PRs match (${activeFilterParts.join(" · ")}). Press Esc to clear filters.`
 					: undefined;
 
-			const tableLines = renderPrTable(
-				list,
-				selectedPrIndex,
-				prScrollOffset,
-				spin,
-				cols,
-				tableHeight,
-				(nextOffset) => {
-					prScrollOffset = nextOffset;
-				},
-				now,
-				emptyHint,
-			);
-			lines.push(...tableLines);
+			const useSplitTable = cols >= 120 && !zoomPane && list.length > 0;
+			if (useSplitTable) {
+				const gap = 1;
+				const leftW = Math.max(58, Math.floor((cols - gap) * 0.56));
+				const rightW = cols - gap - leftW;
+				const innerH = Math.max(3, tableAreaHeight - 2);
 
-			if (hasPreview) {
-				lines.push(
-					...renderTablePreviewPane(currentRow, currentDetail, currentApproval, workingSince, spin, now, cols, previewHeight),
+				const leftContent = renderPrTable(
+					list,
+					selectedPrIndex,
+					prScrollOffset,
+					spin,
+					Math.max(20, leftW - 4),
+					innerH,
+					(nextOffset) => {
+						prScrollOffset = nextOffset;
+					},
+					now,
+					emptyHint,
 				);
+				const rightContent = renderTablePreviewPane(
+					currentRow,
+					currentDetail,
+					currentApproval,
+					workingSince,
+					spin,
+					now,
+					Math.max(20, rightW - 4),
+					innerH,
+					{ omitTopRule: true },
+				);
+
+				const leftPanel = renderPanel({
+					title: `Pull Requests (${list.length})`,
+					rightTitle: sortMode !== "default" ? `sort:${sortMode}` : undefined,
+					lines: leftContent,
+					width: leftW,
+					height: tableAreaHeight,
+					focused: true,
+				});
+				const rightPanel = renderPanel({
+					title: currentRow ? `Preview · #${currentRow.ref.number}` : "Preview",
+					rightTitle: "Enter:inspect · z:zoom",
+					lines: rightContent,
+					width: rightW,
+					height: tableAreaHeight,
+					focused: false,
+				});
+				lines.push(...joinColumns(leftPanel, rightPanel, leftW, rightW, gap));
+			} else {
+				const hasPreview = tableAreaHeight >= 14 && list.length > 0;
+				const previewHeight = hasPreview ? Math.min(11, Math.floor(tableAreaHeight * 0.44)) : 0;
+				const tableHeight = tableAreaHeight - previewHeight;
+
+				const tableContent = renderPrTable(
+					list,
+					selectedPrIndex,
+					prScrollOffset,
+					spin,
+					Math.max(20, cols - 4),
+					Math.max(3, tableHeight - 2),
+					(nextOffset) => {
+						prScrollOffset = nextOffset;
+					},
+					now,
+					emptyHint,
+				);
+				lines.push(
+					...renderPanel({
+						title: `Pull Requests (${list.length})`,
+						rightTitle: zoomPane ? "zoomed · z:split" : undefined,
+						lines: tableContent,
+						width: cols,
+						height: tableHeight,
+						focused: true,
+					}),
+				);
+
+				if (hasPreview) {
+					const previewContent = renderTablePreviewPane(
+						currentRow,
+						currentDetail,
+						currentApproval,
+						workingSince,
+						spin,
+						now,
+						Math.max(20, cols - 4),
+						Math.max(3, previewHeight - 2),
+						{ omitTopRule: true },
+					);
+					lines.push(
+						...renderPanel({
+							title: currentRow ? `${currentRow.ref.key} · Preview` : "Preview",
+							rightTitle: "Enter:inspect",
+							lines: previewContent,
+							width: cols,
+							height: previewHeight,
+							focused: false,
+						}),
+					);
+				}
 			}
 		} else {
+			const list = filteredRows();
+			const useDetailSidebar = cols >= 128 && !zoomPane && list.length > 1;
 			const activeMatchLine =
 				detailSearchQuery.trim() && lastDetailLinesMeta.matchLines.length > 0
 					? lastDetailLinesMeta.matchLines[
 							Math.max(0, Math.min(detailSearchMatchIdx, lastDetailLinesMeta.matchLines.length - 1))
 						]
 					: undefined;
-			lines.push(
-				...renderDetailPane(
-					currentRow,
-					currentDetail,
-					options.currentModel(),
-					workingSince,
-					spin,
-					now,
-					detailTab,
-					selectedFindingIndex,
-					findingScrollOffset,
-					textScrollOffset,
-					cols,
-					bodyHeight,
-					(nextOffset) => {
-						findingScrollOffset = nextOffset;
-					},
-					(nextTextOffset) => {
-						textScrollOffset = nextTextOffset;
-					},
-					changesSubMode,
-					{
-						searchQuery: detailSearchQuery,
-						activeMatchLine,
-						onLinesMeta: (meta) => {
-							lastDetailLinesMeta = meta;
-							if (pendingDiffJumpFile && detailTab === "changes" && meta.sectionLines.length > 0) {
-								const target = pendingDiffJumpFile.replace(/^\.?\//, "");
-								const matched = meta.sectionLines.find(
-									(s) => s.label === target || s.label.endsWith(`/${target}`) || target.endsWith(`/${s.label}`),
-								);
-								pendingDiffJumpFile = undefined;
-								if (matched) {
-									textScrollOffset = matched.line;
-									statusMessage = `${CYAN}Jumped to diff:${RESET} ${matched.label}`;
-									queueMicrotask(() => render());
-								}
+
+			const detailPanelW = useDetailSidebar ? cols - 35 : cols;
+			const detailInnerW = Math.max(40, detailPanelW - 4);
+			const detailInnerH = Math.max(4, bodyHeight - 2);
+			const detailContent = renderDetailPane(
+				currentRow,
+				currentDetail,
+				options.currentModel(),
+				workingSince,
+				spin,
+				now,
+				detailTab,
+				selectedFindingIndex,
+				findingScrollOffset,
+				textScrollOffset,
+				detailInnerW,
+				detailInnerH,
+				(nextOffset) => {
+					findingScrollOffset = nextOffset;
+				},
+				(nextTextOffset) => {
+					textScrollOffset = nextTextOffset;
+				},
+				changesSubMode,
+				{
+					searchQuery: detailSearchQuery,
+					activeMatchLine,
+					onLinesMeta: (meta) => {
+						lastDetailLinesMeta = meta;
+						if (pendingDiffJumpFile && detailTab === "changes" && meta.sectionLines.length > 0) {
+							const target = pendingDiffJumpFile.replace(/^\.?\//, "");
+							const matched = meta.sectionLines.find(
+								(s) => s.label === target || s.label.endsWith(`/${target}`) || target.endsWith(`/${s.label}`),
+							);
+							pendingDiffJumpFile = undefined;
+							if (matched) {
+								textScrollOffset = matched.line;
+								statusMessage = `${CYAN}Jumped to diff:${RESET} ${matched.label}`;
+								queueMicrotask(() => render());
 							}
-						},
+						}
 					},
-				),
+				},
 			);
+
+			const detailPanel = renderPanel({
+				title: currentRow ? `Inspector · ${currentRow.ref.key}` : "PR Inspector",
+				rightTitle: zoomPane ? "zoomed · z:split" : useDetailSidebar ? "z:zoom" : "[/]:PR",
+				lines: detailContent,
+				width: detailPanelW,
+				height: bodyHeight,
+				focused: true,
+			});
+
+			if (useDetailSidebar) {
+				const sidebarW = 34;
+				const activeIdx = currentRow ? Math.max(0, list.findIndex((r) => r.ref.key === currentRow.ref.key)) : selectedPrIndex;
+				const sidebarContent = renderPrSidebar(
+					list,
+					activeIdx,
+					prScrollOffset,
+					spin,
+					sidebarW - 4,
+					detailInnerH,
+					(nextOffset) => {
+						prScrollOffset = nextOffset;
+					},
+				);
+				const sidebarPanel = renderPanel({
+					title: `PR Queue (${list.length})`,
+					rightTitle: "[/]",
+					lines: sidebarContent,
+					width: sidebarW,
+					height: bodyHeight,
+					focused: false,
+				});
+				lines.push(...joinColumns(sidebarPanel, detailPanel, sidebarW, detailPanelW, 1));
+			} else {
+				lines.push(...detailPanel);
+			}
 		}
 
 		// Pad body if short
@@ -1028,25 +1201,25 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 		// Status bar
 		const statusPrefix = busyAction ? `${CYAN}${spin} ${RESET}` : "";
-		lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
+		lines.push(`${FG_BORDER}${"─".repeat(cols)}${RESET}`);
 		if (promptState) {
 			const isConfirm = promptState.kind === "confirm-abort" || promptState.kind === "confirm-reset";
 			if (isConfirm) {
-				lines.push(truncateAnsi(`${RED}${BOLD}${promptState.label}${RESET} ${YELLOW}[y/N]${RESET}`, cols));
-				lines.push(`${DIM}y: confirm   n / Enter / Esc: cancel${RESET}`);
+				lines.push(truncateAnsi(` ${RED}${BOLD}${promptState.label}${RESET} ${YELLOW}[y/N]${RESET}`, cols));
+				lines.push(` ${FG_MUTED}y: confirm   n / Enter / Esc: cancel${RESET}`);
 			} else {
 				lines.push(renderInlinePromptLine(promptState.label, promptState.value, promptState.cursor, cols));
 				lines.push(
 					truncateAnsi(
-						`${DIM}Enter: submit   Esc: cancel   ←/→ Ctrl+A/E: move   Ctrl+W/K/U: delete${RESET}`,
+						` ${FG_MUTED}Enter: submit   Esc: cancel   ←/→ Ctrl+A/E: move   Ctrl+W/K/U: delete${RESET}`,
 						cols,
 					),
 				);
 			}
 		} else {
 			const cleanStatus = statusMessage.replace(/[\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
-			lines.push(truncateAnsi(`${statusPrefix}${cleanStatus}`, cols));
-			lines.push(truncateAnsi(renderKeyLegend(mode, detailTab, Boolean(currentApproval)), cols));
+			lines.push(truncateAnsi(` ${statusPrefix}${cleanStatus}`, cols));
+			lines.push(truncateAnsi(renderKeyLegend(mode, detailTab, Boolean(currentApproval), cols), cols));
 		}
 
 		let renderedLines = lines.slice(0, termRows);
@@ -1876,6 +2049,14 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					} else {
 						openAgentsView();
 					}
+					return;
+				}
+				if (str === "z" && (mode === "table" || mode === "detail")) {
+					zoomPane = !zoomPane;
+					statusMessage = zoomPane
+						? `${CYAN}Full-width zoom enabled${RESET} ${DIM}(press 'z' to restore split-pane layout)${RESET}`
+						: `${CYAN}Split-pane layout enabled${RESET} ${DIM}(press 'z' to zoom)${RESET}`;
+					render();
 					return;
 				}
 

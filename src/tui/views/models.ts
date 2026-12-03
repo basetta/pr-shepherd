@@ -1,6 +1,7 @@
 import type { ModelRef } from "@earendil-works/pi-durable";
 import type { SelectableModel } from "../../config.ts";
-import { BOLD, CYAN, DIM, INVERSE, MAGENTA, RESET, truncateAnsi, truncatePlain, YELLOW } from "../ansi.ts";
+import { BOLD, CYAN, DIM, GREEN, INVERSE, MAGENTA, RESET, truncateAnsi, YELLOW } from "../ansi.ts";
+import { applySelectedRowBg, BG_PILL_ACTIVE, FG_BORDER, FG_MUTED, FG_TEXT } from "../theme.ts";
 
 export function renderModelPickerPane(
 	items: readonly SelectableModel[],
@@ -15,13 +16,13 @@ export function renderModelPickerPane(
 ): string[] {
 	const scopeBadge =
 		scope === "pr" && targetPrKey
-			? `${MAGENTA}${BOLD}Scope: This PR only (${targetPrKey})${RESET} ${DIM}[Tab: All PRs + Default]${RESET}`
-			: `${CYAN}${BOLD}Scope: All PRs + Default${RESET}${targetPrKey ? ` ${DIM}[Tab: This PR only (${targetPrKey})]${RESET}` : ""}`;
-	const searchLine = ` ${YELLOW}Filter:${RESET} ${query}${INVERSE} ${RESET}  ${DIM}(${items.length}/${totalCount} models — type to filter, ↑/↓ to move, Enter to apply)${RESET}`;
+			? `${BG_PILL_ACTIVE}${MAGENTA}${BOLD} Scope: This PR (${targetPrKey}) ${RESET} ${FG_MUTED}[Tab: All PRs + Default]${RESET}`
+			: `${BG_PILL_ACTIVE}${CYAN}${BOLD} Scope: All PRs + Default ${RESET}${targetPrKey ? ` ${FG_MUTED}[Tab: This PR (${targetPrKey})]${RESET}` : ""}`;
+	const searchLine = ` ${YELLOW}${BOLD}Filter:${RESET} ${FG_TEXT}${query}${RESET}${INVERSE} ${RESET}  ${FG_MUTED}(${items.length}/${totalCount} models — type to filter, ↑/↓ to move, Enter to apply)${RESET}`;
 	const lines: string[] = [
-		truncateAnsi(` ${BOLD}Select Model${RESET}   ${scopeBadge}`, cols),
+		truncateAnsi(` ${FG_TEXT}${BOLD}Select Model${RESET}   ${scopeBadge}`, cols),
 		truncateAnsi(searchLine, cols),
-		`${DIM}${"─".repeat(cols)}${RESET}`,
+		`${FG_BORDER}${"─".repeat(cols)}${RESET}`,
 	];
 	const viewport = Math.max(1, height - 3);
 	if (items.length === 0) {
@@ -35,9 +36,10 @@ export function renderModelPickerPane(
 			const item = items[i]!;
 			const isCur = item.provider === current.provider && item.modelId === current.modelId;
 			const isSel = i === selectedIndex;
-			const reasoningTag = item.reasoning ? " · reasoning" : "";
-			const raw = `${isSel ? "▸ " : "  "}${isCur ? "* " : "  "}${item.provider}/${item.modelId}  [${item.tag}${reasoningTag}]`;
-			lines.push(isSel ? `${INVERSE}${BOLD}${truncatePlain(raw, cols)}${RESET}` : truncatePlain(raw, cols));
+			const curMark = isCur ? `${GREEN}${BOLD}●${RESET} ` : "  ";
+			const reasoningTag = item.reasoning ? ` ${MAGENTA}· reasoning${RESET}` : "";
+			const body = `${curMark}${FG_TEXT}${isSel ? BOLD : ""}${item.provider}/${item.modelId}${RESET}  ${FG_MUTED}[${item.tag}${reasoningTag}${FG_MUTED}]${RESET}`;
+			lines.push(isSel ? applySelectedRowBg(body, cols) : truncateAnsi(`  ${body}`, cols));
 		}
 	}
 	while (lines.length < height) lines.push("");
