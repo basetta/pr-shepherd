@@ -350,8 +350,14 @@ test("checkBlockedBashCommand blocks direct/wrapped git push and mutating gh com
 	assert.equal(isDirectGitPushCommand("echo $(git push origin HEAD)"), true);
 	assert.equal(isDirectGitPushCommand("/usr/bin/git push"), true);
 
-	// Safe git & shell commands mentioning "push" in strings -> allowed
+	// Direct & wrapped git commit --amend -> blocked by default to avoid rewriting PR history
+	assert.match(checkBlockedBashCommand("git commit --amend") ?? "", /Amending commits/);
+	assert.match(checkBlockedBashCommand("git -C /tmp/repo commit -a --amend --no-edit") ?? "", /Amending commits/);
+	assert.match(checkBlockedBashCommand('bash -lc "git add . && git commit --amend -m fix"') ?? "", /Amending commits/);
+
+	// Safe git & shell commands mentioning "push" or "--amend" in commit message strings -> allowed
 	assert.equal(checkBlockedBashCommand('git commit -m "avoid direct git push"'), undefined);
+	assert.equal(checkBlockedBashCommand('git commit -m "do not use --amend"'), undefined);
 	assert.equal(checkBlockedBashCommand('echo "do not run git push"'), undefined);
 	assert.equal(checkBlockedBashCommand("git status && git diff"), undefined);
 	assert.equal(checkBlockedBashCommand("npm test"), undefined);

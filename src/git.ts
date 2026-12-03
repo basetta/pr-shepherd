@@ -932,13 +932,15 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 				throw new Error("No local file changes or new commits found in the worktree to push.");
 			}
 
-			let needsForceWithLease = Boolean(forceWithLease);
+			const needsForceWithLease = Boolean(forceWithLease);
 			if (!needsForceWithLease && baseHeadSha && pushedSha !== baseHeadSha) {
 				const ancestorRes = await runCmd("git", ["merge-base", "--is-ancestor", baseHeadSha, "HEAD"], worktreePath, {
 					allowExitCodes: [0, 1, 128],
 				});
 				if (ancestorRes.exitCode === 1) {
-					needsForceWithLease = true;
+					throw new Error(
+						`Refusing to force-push rewritten/amended history to origin/${headRef}: HEAD (${pushedSha.slice(0, 8)}) is not a fast-forward descendant of ${baseHeadSha.slice(0, 8)}. Create a new commit on top of ${baseHeadSha.slice(0, 8)} instead, or pass forceWithLease: true after rebasing.`,
+					);
 				}
 			}
 

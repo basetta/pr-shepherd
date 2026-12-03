@@ -64,12 +64,25 @@ test("PR Shepherd: rebase_pr tool, forceWithLease push approval, targetBranch ov
 		).stdout.trim();
 		assert.equal(remoteBefore, featSha1);
 
-		// pushPrChanges must succeed with --force-with-lease after rebase (even if forceWithLease omitted, auto-detects divergence!)
+		// pushPrChanges must REFUSE to silently force-push rewritten/rebased history when forceWithLease is not explicitly true
+		await assert.rejects(
+			() =>
+				realAdapter.pushPrChanges({
+					worktreePath: cloneDir,
+					headRef: "feat/rebase-me",
+					baseHeadSha: featSha1,
+					commitMessage: "chore: rebase onto main",
+				}),
+			/Refusing to force-push rewritten\/amended history/,
+		);
+
+		// With explicit forceWithLease: true, pushPrChanges succeeds cleanly after rebase
 		const pushRes = await realAdapter.pushPrChanges({
 			worktreePath: cloneDir,
 			headRef: "feat/rebase-me",
 			baseHeadSha: featSha1,
 			commitMessage: "chore: rebase onto main",
+			forceWithLease: true,
 		});
 		assert.equal(pushRes.pushedSha, localRebase.headSha);
 		assert.equal(pushRes.forcePushed, true);
@@ -78,19 +91,35 @@ test("PR Shepherd: rebase_pr tool, forceWithLease push approval, targetBranch ov
 		).stdout.trim();
 		assert.equal(remoteAfter1, localRebase.headSha);
 
+		// Normal follow-up edits via pushPrChanges create a NEW fast-forward commit on top of HEAD (never amending!)
+		await fs.writeFile(path.join(cloneDir, "followup-fix.txt"), "new commit fix\n", "utf8");
+		const normalPush = await realAdapter.pushPrChanges({
+			worktreePath: cloneDir,
+			headRef: "feat/rebase-me",
+			baseHeadSha: localRebase.headSha,
+			commitMessage: "fix: add follow-up fix commit",
+		});
+		assert.equal(normalPush.committed, true);
+		assert.equal(normalPush.forcePushed, false);
+		assert.notEqual(normalPush.pushedSha, localRebase.headSha);
+		const parentOfNormalPush = (
+			await execFileAsync("git", ["rev-parse", `${normalPush.pushedSha}^`], { cwd: cloneDir })
+		).stdout.trim();
+		assert.equal(parentOfNormalPush, localRebase.headSha);
+
 		// Advance origin/main a second time and test rebasePrBranch({ push: true })
 		await execFileAsync("git", ["checkout", "main"], { cwd: cloneDir });
 		await fs.writeFile(path.join(cloneDir, "main-only-2.txt"), "main update 2\n", "utf8");
 		await execFileAsync("git", ["add", "."], { cwd: cloneDir });
 		await execFileAsync("git", ["commit", "-m", "chore: advance main 2"], { cwd: cloneDir });
 		await execFileAsync("git", ["push", "origin", "main"], { cwd: cloneDir });
-		await execFileAsync("git", ["checkout", "--detach", localRebase.headSha], { cwd: cloneDir });
+		await execFileAsync("git", ["checkout", "--detach", normalPush.pushedSha], { cwd: cloneDir });
 
 		const pushedRebase = await realAdapter.rebasePrBranch!({
 			worktreePath: cloneDir,
 			baseRef: "main",
 			headRef: "feat/rebase-me",
-			expectedHeadSha: localRebase.headSha,
+			expectedHeadSha: normalPush.pushedSha,
 			push: true,
 		});
 		assert.equal(pushedRebase.status, "rebased");

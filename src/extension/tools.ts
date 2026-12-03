@@ -302,15 +302,18 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions): Tool
 	const pushPrChangesTool = defineTool({
 		name: "push_pr_changes",
 		description:
-			"Commit any uncommitted edits in the PR worktree (if needed) and push HEAD to the PR's remote branch. Set forceWithLease: true after rebasing onto main/master or rewriting branch history. Gated by human approval: it parks until the user approves or rejects pushing the changes.",
+			"Create a NEW commit on top of HEAD for any uncommitted edits in the PR worktree (if needed) and push HEAD to the PR's remote branch without rewriting history. Never amend existing commits by default. Set forceWithLease: true ONLY after rebasing onto main/master or when the human explicitly requested rewriting branch history. Gated by human approval: it parks until the user approves or rejects pushing the changes.",
 		parameters: obj({
-			commitMessage: str({ description: "Commit message for uncommitted changes in the PR worktree" }),
+			commitMessage: str({ description: "Commit message for the new commit of uncommitted changes in the PR worktree" }),
 			summary: str({
 				description:
 					"Clear markdown summary of what files were changed, why, and what build/test/lint checks were run to verify the fix",
 			}),
 			forceWithLease: opt(
-				bool({ description: "Set to true when pushing a rebased/amended branch so git push uses --force-with-lease safely." }),
+				bool({
+					description:
+						"Set to true ONLY after rebasing onto the base branch (or if the human explicitly asked to rewrite history) so git push uses --force-with-lease safely. Leave unset/false for normal new commits.",
+				}),
 			),
 		}),
 		// Intentionally NOT replay: "safe" because git push has an external side effect.

@@ -1,6 +1,9 @@
 const GIT_PUSH_BLOCK_MSG =
 	"Direct `git push` via `bash` is blocked. Commit or leave your edits in the worktree and call `push_pr_changes` so the human can review and approve before pushing.";
 
+const GIT_AMEND_BLOCK_MSG =
+	"Amending commits (`git commit --amend`) via `bash` is blocked by default to avoid rewriting PR history. Create a new commit (or leave your edits uncommitted in the worktree) and call `push_pr_changes`.";
+
 const GH_WRITE_BLOCK_MSG =
 	"Mutating GitHub CLI (`gh`) commands via `bash` are blocked. Use `post_github_review` for PR reviews (which respects human approval and `post_comments`) or let the human perform merge/close/edit actions.";
 
@@ -169,6 +172,15 @@ function inspectTokens(tokens: readonly string[], depth: number): string | undef
 			}
 			if (arg === "push") {
 				return GIT_PUSH_BLOCK_MSG;
+			}
+			if (arg === "commit") {
+				for (let j = i + 1; j < clean.length; j++) {
+					const flag = clean[j]!;
+					if (flag === "--") break;
+					if (flag === "--amend") {
+						return GIT_AMEND_BLOCK_MSG;
+					}
+				}
 			}
 			break;
 		}

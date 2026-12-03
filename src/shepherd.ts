@@ -1986,7 +1986,7 @@ export class PrShepherd {
 			"Instructions:",
 			"1. Identify the exact root cause of each failing CI check.",
 			"2. Record a clear finding via `record_findings` explaining why CI is failing.",
-			"3. If the failure is fixable in the PR worktree, reproduce it locally with `bash`, fix the code/tests with `edit`/`write`, verify locally, and call `push_pr_changes` so the human can approve pushing the fix.",
+			"3. If the failure is fixable in the PR worktree, reproduce it locally with `bash`, fix the code/tests with `edit`/`write`, verify locally, and call `push_pr_changes` (adding a new commit on top of HEAD — do not amend existing commits) so the human can approve pushing the fix.",
 		].join("\n");
 
 		return this.steerPr(ref.key, prompt, context);
@@ -2240,7 +2240,7 @@ export class PrShepherd {
 			"- Evaluate the human's response against ALL open findings/questions above — not only " +
 				`${findingInfo.id}. If this response actually addresses a different open finding (or resolves/dismisses multiple findings at once), mark EVERY addressed finding as \`resolved\` or \`dismissed\` in \`record_findings\` (moving \`userResponse\` to the right finding and clearing it with \`userResponse: ""\` on ${findingInfo.id} if ${findingInfo.id} itself was not addressed), and leave unaddressed findings \`open\`.`,
 			"- If the human is asking a clarifying question (e.g. 'what does X mean?'), put your direct, self-contained answer in `agentResponse` on that finding via `record_findings` (not just 'explanation provided') so it is displayed right under their question in the Findings pane, in addition to answering in your reply.",
-			"- If the human is asking to fix, implement, or verify something in the code, make the edits directly in the PR worktree using `edit`, `write`, and `bash`, run relevant builds/tests/linters to verify, update all affected findings via `record_findings` (including a concise `agentResponse`), and call `push_pr_changes` (which pauses for human approval before pushing to the PR branch).",
+			"- If the human is asking to fix, implement, or verify something in the code, make the edits directly in the PR worktree using `edit`, `write`, and `bash`, run relevant builds/tests/linters to verify, update all affected findings via `record_findings` (including a concise `agentResponse`), and call `push_pr_changes` (adding a new commit on top of HEAD — never amend existing commits; pauses for human approval before pushing to the PR branch).",
 			this.getPostComments(ref.ownerRepo)
 				? "- If the human is only answering a review question or clarifying scope without requesting code changes, update the addressed finding(s) via `record_findings` (including `agentResponse`) and revise your review draft via `post_github_review` if needed."
 				: "- If the human is only answering a review question or clarifying scope without requesting code changes, update the addressed finding(s) via `record_findings` (including `agentResponse`). GitHub PR commenting is disabled (`postComments: false`) — do NOT call `post_github_review`.",
