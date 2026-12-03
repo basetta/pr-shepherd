@@ -6,7 +6,7 @@ import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { runCmd, type GitHubAdapter, type GitHubPrSummary, } from "../src/git.ts";
+import { parsePrCommentsSnapshot, runCmd, type GitHubAdapter, type GitHubPrSummary } from "../src/git.ts";
 import { PrShepherd } from "../src/shepherd.ts";
 import { PrStateDoc } from "../src/state.ts";
 import { createTempGitRepo, waitUntil } from "./helpers.ts";
@@ -788,20 +788,30 @@ test("PR Shepherd: getPrComments fetches, caches, refreshes, and clears unread c
 			},
 			async getPrComments() {
 				fetchCalls += 1;
-				return {
-					fetchedAt: 1_700_000_000_000 + fetchCalls,
-					comments: [
+				return parsePrCommentsSnapshot(
+					{
+						comments: [
+							{
+								id: `issue-${fetchCalls}`,
+								author: { login: "alice" },
+								body: `Issue comment #${fetchCalls}`,
+								createdAt: "2026-12-01T12:00:30Z",
+							},
+						],
+					},
+					[
 						{
-							id: `c-${fetchCalls}`,
-							kind: "review_comment",
-							author: "bob",
+							id: fetchCalls,
+							user: { login: "bob" },
 							body: `Inline comment fetch #${fetchCalls}`,
-							createdAt: "2026-12-01T12:01:00Z",
+							created_at: "2026-12-01T12:01:00Z",
 							path: "auth.ts",
 							line: 2,
+							in_reply_to_id: null,
 						},
 					],
-				};
+					1_700_000_000_000 + fetchCalls,
+				);
 			},
 			async postReview() {
 				return "ok";
@@ -835,23 +845,24 @@ test("PR Shepherd: getPrComments fetches, caches, refreshes, and clears unread c
 		try {
 			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 1);
 
-			// First fetch hits adapter and persists in PrStateDoc
+			// First fetch hits adapter and persists in PrStateDoc (via strict JSON parsePrCommentsSnapshot)
 			const first = await shepherd.getPrComments("80", undefined, BACKGROUND_CONTEXT);
 			assert.equal(fetchCalls, 1);
-			assert.equal(first.comments.comments[0]?.body, "Inline comment fetch #1");
+			assert.equal(first.comments.comments.length, 2);
+			assert.equal(first.comments.comments[1]?.body, "Inline comment fetch #1");
 
 			// Second call without refresh uses cached snapshot
 			const cached = await shepherd.getPrComments("80", undefined, BACKGROUND_CONTEXT);
 			assert.equal(fetchCalls, 1);
-			assert.equal(cached.comments.comments[0]?.body, "Inline comment fetch #1");
+			assert.equal(cached.comments.comments[1]?.body, "Inline comment fetch #1");
 
 			// Explicit refresh re-fetches from adapter
 			const refreshed = await shepherd.getPrComments("80", { refresh: true }, BACKGROUND_CONTEXT);
 			assert.equal(fetchCalls, 2);
-			assert.equal(refreshed.comments.comments[0]?.body, "Inline comment fetch #2");
+			assert.equal(refreshed.comments.comments[1]?.body, "Inline comment fetch #2");
 
 			const details = await shepherd.getPrDetails("80", BACKGROUND_CONTEXT);
-			assert.equal(details.commentsSnapshot?.comments[0]?.body, "Inline comment fetch #2");
+			assert.equal(details.commentsSnapshot?.comments[1]?.body, "Inline comment fetch #2");
 		} finally {
 			await shepherd.close(BACKGROUND_CONTEXT);
 		}

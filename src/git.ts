@@ -1641,7 +1641,7 @@ export function parsePrCommentsSnapshot(
 			author: c.author?.login ?? "unknown",
 			body,
 			createdAt: c.createdAt ?? "",
-			url: c.url,
+			...(c.url !== undefined ? { url: c.url } : {}),
 		});
 	}
 
@@ -1658,7 +1658,7 @@ export function parsePrCommentsSnapshot(
 			body: body || `Submitted review: ${state}`,
 			createdAt: r.submittedAt ?? "",
 			state,
-			url: r.url,
+			...(r.url !== undefined ? { url: r.url } : {}),
 		});
 	}
 
@@ -1673,10 +1673,10 @@ export function parsePrCommentsSnapshot(
 			author: ic.user?.login ?? "unknown",
 			body,
 			createdAt: ic.created_at ?? "",
-			path: ic.path,
-			line,
-			inReplyToId: ic.in_reply_to_id != null ? String(ic.in_reply_to_id) : undefined,
-			url: ic.html_url,
+			...(ic.path !== undefined ? { path: ic.path } : {}),
+			...(line !== undefined ? { line } : {}),
+			...(ic.in_reply_to_id != null ? { inReplyToId: String(ic.in_reply_to_id) } : {}),
+			...(ic.html_url !== undefined ? { url: ic.html_url } : {}),
 		});
 	}
 

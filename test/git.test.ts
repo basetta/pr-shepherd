@@ -605,6 +605,12 @@ test("parsePrCommentsSnapshot merges issue comments, reviews, and inline comment
 	assert.equal(snap.fetchedAt, 1_700_000_000_000);
 	// Empty COMMENTED review wrapper should be filtered out
 	assert.equal(snap.comments.length, 4);
+	// Strict JSON check: no explicit `undefined` property values (required by pi-durable doc storage)
+	for (const entry of snap.comments) {
+		for (const [k, v] of Object.entries(entry)) {
+			assert.notEqual(v, undefined, `comment ${entry.id} field ${k} must not be undefined`);
+		}
+	}
 	assert.deepEqual(
 		snap.comments.map((c) => `${c.kind}:${c.author}`),
 		["issue_comment:alice", "review_comment:bob", "review_comment:alice", "review:carol"],
