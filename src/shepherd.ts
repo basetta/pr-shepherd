@@ -197,6 +197,14 @@ export interface AgentsOverview {
 	readonly polling: boolean;
 }
 
+export interface TuiSnapshot {
+	readonly rows: PrSummaryRow[];
+	readonly repos: WatchedRepo[];
+	readonly approvals: PendingApproval[];
+	readonly activity: AgentActivity;
+	readonly overview: AgentsOverview;
+}
+
 export function summarizeUsageState(state: UsageState | undefined): UsageSummary {
 	let inputTokens = 0;
 	let outputTokens = 0;
@@ -894,21 +902,22 @@ export class PrShepherd {
 		};
 	}
 
-	async getAgentsOverview(context: Context = BACKGROUND_CONTEXT): Promise<AgentsOverview> {
-		const [reg, approvals, inspection, rawSessionUsage] = await Promise.all([
+	async getTuiSnapshot(context: Context = BACKGROUND_CONTEXT): Promise<TuiSnapshot> {
+		const [reg, inspection, rawSessionUsage] = await Promise.all([
 			this.harness.snapshot(ShepherdRegistryDoc, context),
-			this.listPendingApprovals(context),
 			this.harness.inspect(context),
 			this.harness.usage(context),
 		]);
-
+		const approvals = await this.#extractPendingApprovals(inspection, context);
 		const records = inspection.tasks.map((t) => t.record);
 		const summary = summarizeTaskActivity(records);
 		const startedAtByConv = computeStartedAtByConv(records);
 
+		const repos = Object.values(reg?.repos ?? {});
+		const refs = Object.values(reg?.prs ?? {}).sort((a, b) => b.number - a.number);
 		const prByConv = new Map<ConversationId, TrackedPrRef>();
 		const convIds = new Set<ConversationId>();
-		for (const ref of Object.values(reg?.prs ?? {})) {
+		for (const ref of refs) {
 			prByConv.set(ref.conversationId, ref);
 			convIds.add(ref.conversationId);
 		}
@@ -921,16 +930,80 @@ export class PrShepherd {
 			convIds.add(approval.conversationId);
 		}
 
+		// Read each conversation's 4 small docs once in parallel instead of 3x sequentially.
+		const convList = [...convIds];
+		const convSnaps = await Promise.all(
+			convList.map(async (conversationId) => {
+				const [state, live, agent, usageState] = await Promise.all([
+					this.harness.snapshot(PrStateDoc, conversationId, context),
+					this.harness.snapshot(LiveDoc, conversationId, context),
+					this.harness.snapshot(AgentDoc, conversationId, context),
+					this.harness.snapshot(UsageDoc, conversationId, context),
+				]);
+				return { conversationId, state, live, agent, usageState, usage: summarizeUsageState(usageState) };
+			}),
+		);
+		const snapByConv = new Map(convSnaps.map((s) => [s.conversationId, s]));
+
+		const rows: PrSummaryRow[] = refs.map((ref) => {
+			const snap = snapByConv.get(ref.conversationId);
+			const approval = approvalByConv.get(ref.conversationId);
+			const busy = summary.workingConversationIds.has(ref.conversationId);
+			const activityDetail = busy ? extractLiveDetail(snap?.live) : undefined;
+			const startedAt = busy ? startedAtByConv.get(ref.conversationId) : undefined;
+			return {
+				ref,
+				state: snap?.state,
+				...(snap?.agent?.model ? { model: snap.agent.model } : {}),
+				usage: snap?.usage ?? summarizeUsageState(undefined),
+				busy,
+				awaitingApproval: Boolean(approval),
+				...(approval ? { approvalKind: approval.kind } : {}),
+				...(busy ? { activity: formatLiveActivity(snap?.live) ?? "working" } : {}),
+				...(activityDetail ? { activityDetail } : {}),
+				...(startedAt !== undefined ? { startedAt } : {}),
+			};
+		});
+
+		const workingAgents: WorkingAgentInfo[] = [];
+		for (const conversationId of summary.workingConversationIds) {
+			const snap = snapByConv.get(conversationId);
+			const ref = prByConv.get(conversationId);
+			const prKey = ref?.key ?? (snap?.state?.forkedFromPrKey ? `${snap.state.forkedFromPrKey} (fork)` : undefined);
+			const label = ref
+				? `#${ref.number}`
+				: snap?.state?.forkedFromPrKey
+					? `fork:${snap.state.forkedFromPrKey}`
+					: `conv:${conversationId}`;
+			const detail = extractLiveDetail(snap?.live);
+			const startedAt = startedAtByConv.get(conversationId);
+			workingAgents.push({
+				conversationId,
+				prKey,
+				label,
+				...(snap?.agent?.model ? { model: snap.agent.model } : {}),
+				activity: formatLiveActivity(snap?.live) ?? "working",
+				...(detail ? { detail } : {}),
+				...(startedAt !== undefined ? { startedAt } : {}),
+				...(snap?.live?.run?.turns !== undefined ? { turns: snap.live.run.turns } : {}),
+				cost: snap?.usage.totalCost ?? 0,
+			});
+		}
+
+		const activity: AgentActivity = {
+			workingCount: summary.workingConversationIds.size,
+			awaitingApprovalCount: summary.awaitingApprovalConversationIds.size,
+			polling: summary.polling,
+			workingConversationIds: summary.workingConversationIds,
+			workingAgents,
+			...(reg?.lastPollAt !== undefined ? { lastPollAt: reg.lastPollAt } : {}),
+			...(reg?.lastPollError ? { lastPollError: reg.lastPollError } : {}),
+			maxConcurrentReviews: this.config.maxConcurrentReviews ?? 3,
+		};
+
 		const agents: AgentRunRow[] = [];
 		let stalledCount = 0;
-		for (const conversationId of convIds) {
-			const [live, prState, agentDoc, usageState] = await Promise.all([
-				this.harness.snapshot(LiveDoc, conversationId, context),
-				this.harness.snapshot(PrStateDoc, conversationId, context),
-				this.harness.snapshot(AgentDoc, conversationId, context),
-				this.harness.snapshot(UsageDoc, conversationId, context),
-			]);
-
+		for (const { conversationId, live, state: prState, agent: agentDoc, usage } of convSnaps) {
 			const ref = prByConv.get(conversationId);
 			const approval = approvalByConv.get(conversationId);
 			const isWorking = summary.workingConversationIds.has(conversationId);
@@ -968,7 +1041,7 @@ export class PrShepherd {
 			const startedAt = isWorking ? startedAtByConv.get(conversationId) : undefined;
 			const updatedMs = ref?.updatedAt ? Date.parse(ref.updatedAt) : Number.NaN;
 			const lastActivityAt = startedAt ?? (Number.isFinite(updatedMs) ? updatedMs : undefined);
-			const activity = isWorking
+			const rowActivity = isWorking
 				? (formatLiveActivity(live) ?? "working")
 				: approval
 					? approval.kind === "push"
@@ -991,13 +1064,13 @@ export class PrShepherd {
 				...(retrying ? { retrying } : {}),
 				...(approval ? { approvalKind: approval.kind } : {}),
 				...(agentDoc?.model ? { model: agentDoc.model } : {}),
-				activity,
+				activity: rowActivity,
 				...(detail ? { detail } : {}),
 				...(liveSteps.length > 0 ? { liveSteps } : {}),
 				...(startedAt !== undefined ? { startedAt } : {}),
 				...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
 				...(live?.run?.turns !== undefined ? { turns: live.run.turns } : {}),
-				usage: summarizeUsageState(usageState),
+				usage,
 			});
 		}
 
@@ -1014,7 +1087,7 @@ export class PrShepherd {
 			return (b.prNumber ?? 0) - (a.prNumber ?? 0);
 		});
 
-		return {
+		const overview: AgentsOverview = {
 			agents,
 			sessionUsage: summarizeUsageState(rawSessionUsage),
 			workingCount: summary.workingConversationIds.size,
@@ -1023,14 +1096,20 @@ export class PrShepherd {
 			maxConcurrentReviews: this.config.maxConcurrentReviews ?? 3,
 			polling: summary.polling,
 		};
+
+		return { rows, repos, approvals, activity, overview };
+	}
+
+	async getAgentsOverview(context: Context = BACKGROUND_CONTEXT): Promise<AgentsOverview> {
+		return (await this.getTuiSnapshot(context)).overview;
 	}
 
 	async listPrs(context: Context = BACKGROUND_CONTEXT): Promise<PrSummaryRow[]> {
-		const [reg, approvals, inspection] = await Promise.all([
+		const [reg, inspection] = await Promise.all([
 			this.harness.snapshot(ShepherdRegistryDoc, context),
-			this.listPendingApprovals(context),
 			this.harness.inspect(context),
 		]);
+		const approvals = await this.#extractPendingApprovals(inspection, context);
 		const approvalByConv = new Map<ConversationId, PendingApproval>();
 		for (const approval of approvals) {
 			approvalByConv.set(approval.conversationId, approval);
@@ -1040,32 +1119,32 @@ export class PrShepherd {
 		const startedAtByConv = computeStartedAtByConv(records);
 
 		const refs = Object.values(reg?.prs ?? {}).sort((a, b) => b.number - a.number);
-		const rows: PrSummaryRow[] = [];
-		for (const ref of refs) {
-			const [state, live, agent, usageState] = await Promise.all([
-				this.harness.snapshot(PrStateDoc, ref.conversationId, context),
-				this.harness.snapshot(LiveDoc, ref.conversationId, context),
-				this.harness.snapshot(AgentDoc, ref.conversationId, context),
-				this.harness.snapshot(UsageDoc, ref.conversationId, context),
-			]);
-			const approval = approvalByConv.get(ref.conversationId);
-			const busy = taskActivity.workingConversationIds.has(ref.conversationId);
-			const activityDetail = busy ? extractLiveDetail(live) : undefined;
-			const startedAt = busy ? startedAtByConv.get(ref.conversationId) : undefined;
-			rows.push({
-				ref,
-				state,
-				...(agent?.model ? { model: agent.model } : {}),
-				usage: summarizeUsageState(usageState),
-				busy,
-				awaitingApproval: Boolean(approval),
-				...(approval ? { approvalKind: approval.kind } : {}),
-				...(busy ? { activity: formatLiveActivity(live) ?? "working" } : {}),
-				...(activityDetail ? { activityDetail } : {}),
-				...(startedAt !== undefined ? { startedAt } : {}),
-			});
-		}
-		return rows;
+		return await Promise.all(
+			refs.map(async (ref): Promise<PrSummaryRow> => {
+				const [state, live, agent, usageState] = await Promise.all([
+					this.harness.snapshot(PrStateDoc, ref.conversationId, context),
+					this.harness.snapshot(LiveDoc, ref.conversationId, context),
+					this.harness.snapshot(AgentDoc, ref.conversationId, context),
+					this.harness.snapshot(UsageDoc, ref.conversationId, context),
+				]);
+				const approval = approvalByConv.get(ref.conversationId);
+				const busy = taskActivity.workingConversationIds.has(ref.conversationId);
+				const activityDetail = busy ? extractLiveDetail(live) : undefined;
+				const startedAt = busy ? startedAtByConv.get(ref.conversationId) : undefined;
+				return {
+					ref,
+					state,
+					...(agent?.model ? { model: agent.model } : {}),
+					usage: summarizeUsageState(usageState),
+					busy,
+					awaitingApproval: Boolean(approval),
+					...(approval ? { approvalKind: approval.kind } : {}),
+					...(busy ? { activity: formatLiveActivity(live) ?? "working" } : {}),
+					...(activityDetail ? { activityDetail } : {}),
+					...(startedAt !== undefined ? { startedAt } : {}),
+				};
+			}),
+		);
 	}
 
 	async openPr(
@@ -1444,6 +1523,13 @@ export class PrShepherd {
 
 	async listPendingApprovals(context: Context = BACKGROUND_CONTEXT): Promise<PendingApproval[]> {
 		const inspection = await this.harness.inspect(context);
+		return await this.#extractPendingApprovals(inspection, context);
+	}
+
+	async #extractPendingApprovals(
+		inspection: Awaited<ReturnType<Harness["inspect"]>>,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<PendingApproval[]> {
 		const approvals: PendingApproval[] = [];
 
 		for (const item of inspection.tasks) {
@@ -1951,7 +2037,10 @@ export class PrShepherd {
 	async getPrDetails(
 		identifier: string,
 		context: Context = BACKGROUND_CONTEXT,
-		options?: { readonly includeWorktreeChanges?: boolean },
+		options?: {
+			readonly includeWorktreeChanges?: boolean;
+			readonly knownApprovals?: readonly PendingApproval[];
+		},
 	): Promise<{
 		readonly ref: TrackedPrRef;
 		readonly state: PrState | undefined;
@@ -1974,7 +2063,9 @@ export class PrShepherd {
 			this.harness.snapshot(UsageDoc, ref.conversationId, context),
 			this.harness.snapshot(LiveDoc, ref.conversationId, context),
 			conv.entries({ order: "descending" }, 60, undefined, context),
-			this.listPendingApprovals(context),
+			options?.knownApprovals !== undefined
+				? Promise.resolve(options.knownApprovals)
+				: this.listPendingApprovals(context),
 		]);
 		const lastPushedSha = state?.pushedCommits?.[state.pushedCommits.length - 1]?.sha;
 		const agentChanges =

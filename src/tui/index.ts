@@ -556,7 +556,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		}
 	};
 
-	const refreshDetail = async () => {
+	const refreshDetail = async (knownApprovals?: readonly PendingApproval[]) => {
 		if (closed) return;
 		if (detailTimer) {
 			clearTimeout(detailTimer);
@@ -567,6 +567,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			detail = undefined;
 			void stopPrWatch();
 			render();
+			return;
+		}
+		// Table preview renders directly from `rows` + `pendingApprovals`; only query full
+		// conversation transcript entries when the user is actually inspecting a PR in Detail view.
+		if (mode !== "detail") {
 			return;
 		}
 		const targetKey = current.ref.key;
@@ -580,6 +585,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		try {
 			const d = await options.shepherd.getPrDetails(targetKey, BACKGROUND_CONTEXT, {
 				includeWorktreeChanges: false,
+				...(knownApprovals ? { knownApprovals } : {}),
 			});
 			if (closed || seq !== detailSeq) return;
 			// Ignore stale detail responses if the user navigated to a different PR while loading
@@ -626,7 +632,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	};
 
 	const scheduleDetailRefresh = (delayMs = 60) => {
-		if (closed) return;
+		if (closed || mode !== "detail") return;
 		if (detailTimer) clearTimeout(detailTimer);
 		detailTimer = setTimeout(() => {
 			detailTimer = undefined;
@@ -642,13 +648,20 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		}
 		refreshInFlight = true;
 		try {
-			const [nextRows, repos, approvals, nextActivity, nextOverview] = await Promise.all([
-				options.shepherd.listPrs(BACKGROUND_CONTEXT),
-				options.shepherd.listRepos(BACKGROUND_CONTEXT),
-				options.shepherd.listPendingApprovals(BACKGROUND_CONTEXT),
-				options.shepherd.getAgentActivity(BACKGROUND_CONTEXT),
-				options.shepherd.getAgentsOverview(BACKGROUND_CONTEXT),
-			]);
+			const snapshot =
+				typeof options.shepherd.getTuiSnapshot === "function"
+					? await options.shepherd.getTuiSnapshot(BACKGROUND_CONTEXT)
+					: await (async () => {
+							const [r, rp, ap, ac, ov] = await Promise.all([
+								options.shepherd.listPrs(BACKGROUND_CONTEXT),
+								options.shepherd.listRepos(BACKGROUND_CONTEXT),
+								options.shepherd.listPendingApprovals(BACKGROUND_CONTEXT),
+								options.shepherd.getAgentActivity(BACKGROUND_CONTEXT),
+								options.shepherd.getAgentsOverview(BACKGROUND_CONTEXT),
+							]);
+							return { rows: r, repos: rp, approvals: ap, activity: ac, overview: ov };
+						})();
+			const { rows: nextRows, repos, approvals, activity: nextActivity, overview: nextOverview } = snapshot;
 			if (closed) return;
 
 			// Capture the user's CURRENT selection synchronously right before updating `rows`,
@@ -716,7 +729,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			}
 
 			render();
-			await refreshDetail();
+			if (mode === "detail") {
+				await refreshDetail(approvals);
+			}
 		} catch (error) {
 			statusMessage = `Refresh error: ${error instanceof Error ? error.message : String(error)}`;
 			if (!closed) render();

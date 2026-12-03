@@ -124,6 +124,26 @@ function applyCommonMetadata(
 	if (pr.commentCount !== undefined) prDoc.commentCount = pr.commentCount;
 }
 
+const MAX_REPO_POLL_CONCURRENCY = 4;
+
+async function mapWithConcurrency<T, R>(
+	items: readonly T[],
+	concurrency: number,
+	fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+	const results = new Array<R>(items.length);
+	let nextIndex = 0;
+	const workers = Array.from({ length: Math.min(Math.max(1, concurrency), items.length) }, async () => {
+		while (true) {
+			const idx = nextIndex++;
+			if (idx >= items.length) break;
+			results[idx] = await fn(items[idx]!, idx);
+		}
+	});
+	await Promise.all(workers);
+	return results;
+}
+
 export function createPollerTask(options: PrShepherdExtensionOptions) {
 	return defineTask<PollerInput, PollerCheckpoint, null>({
 		name: "pr-shepherd.poller",
@@ -139,16 +159,34 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 				const maxOpenPrs = Math.max(1, Math.floor(options.maxOpenPrs ?? DEFAULT_MAX_OPEN_PRS));
 				let activeWorking = options.getWorkingCount ? await options.getWorkingCount(context).catch(() => 0) : 0;
 
-				for (const repo of repos) {
-					if (runtime.signal.aborted) return;
-					let openPrs: GitHubPrSummary[];
+				// Fetch open PR lists across watched repos in parallel (bounded concurrency)
+				// so multi-repo setups don't pay N x sequential `gh pr list` round-trips.
+				const repoPollResults = await mapWithConcurrency(repos, MAX_REPO_POLL_CONCURRENCY, async (repo) => {
+					if (runtime.signal.aborted) return { repo, aborted: true as const };
 					try {
-						openPrs = await options.adapter.listOpenPrs(repo.localPath, { limit: maxOpenPrs, signal: runtime.signal });
+						const openPrs = await options.adapter.listOpenPrs(repo.localPath, {
+							limit: maxOpenPrs,
+							signal: runtime.signal,
+						});
+						return { repo, openPrs };
 					} catch (error) {
-						lastError = `${repo.ownerRepo}: ${error instanceof Error ? error.message : String(error)}`;
+						return {
+							repo,
+							error: `${repo.ownerRepo}: ${error instanceof Error ? error.message : String(error)}`,
+						};
+					}
+				});
+
+				for (const pollRes of repoPollResults) {
+					if (runtime.signal.aborted) return;
+					if ("aborted" in pollRes) return;
+					const { repo } = pollRes;
+					if ("error" in pollRes && pollRes.error !== undefined) {
+						lastError = pollRes.error;
 						options.onEvent?.(`Poll error for ${lastError}`);
 						continue;
 					}
+					const openPrs = pollRes.openPrs;
 
 					const possiblyTruncated = openPrs.length >= maxOpenPrs;
 					const activeOpenKeys = new Set<string>();
@@ -161,6 +199,7 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 					const stalePrs = Object.values(preReg?.prs ?? {}).filter(
 						(tracked) => tracked.ownerRepo === repo.ownerRepo && !activeOpenKeys.has(tracked.key),
 					);
+					let removedAnyStale = false;
 					if (possiblyTruncated && stalePrs.length > 0 && !options.adapter.getPrState) {
 						options.onEvent?.(
 							`Skipping stale PR cleanup for ${repo.ownerRepo}: open PR list hit limit (${maxOpenPrs}) and state verification is unavailable.`,
@@ -192,6 +231,7 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 								prDoc.status = "closed";
 								return undefined;
 							}, context);
+							removedAnyStale = true;
 							if (options.adapter.removeWorktree && stale.worktreePath) {
 								await options.adapter
 									.removeWorktree({ localRepoPath: stale.localRepoPath, worktreePath: stale.worktreePath })
@@ -201,13 +241,13 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 						}
 					}
 
+					const repoReg = removedAnyStale ? await runtime.snapshot(ShepherdRegistryDoc, context) : preReg;
 					for (const pr of openPrs) {
 						if (runtime.signal.aborted) return;
 						if (pr.isDraft && !options.includeDrafts) continue;
 
 						const prKey = makePrKey(repo.ownerRepo, pr.number);
-						const currentReg = await runtime.snapshot(ShepherdRegistryDoc, context);
-						const existing = currentReg?.prs[prKey];
+						const existing = repoReg?.prs[prKey];
 						const nextLabels = pr.labels && pr.labels.length > 0 ? [...pr.labels] : undefined;
 						const nextFailedNames = pr.ciFailedNames ? [...pr.ciFailedNames] : undefined;
 
