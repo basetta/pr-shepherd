@@ -221,7 +221,7 @@ Press **`?`** anywhere for the floating Help modal.
 | `PgUp` / `PgDn` (`Ctrl+U` / `Ctrl+D`, `Home` / `End`, `u` / `Space`) | Fast-scroll lists, finding replies, approval drafts, diffs, CI logs, comments, or logs |
 | `D` / `v` / `i` | Jump to `4:Changes` (`v` toggles PR Diff vs Agent Edits) / Jump to `5:CI` |
 | `d` | Cycle finding status (`open` → `dismissed` → `resolved`) |
-| `K` / `X` | Abort active agent run or parked approval / Discard uncommitted worktree edits |
+| `K` / `X` | Abort active agent run or parked approval / Discard uncommitted worktree edits (both confirm `[y/N]`) |
 | `M` / `C` / `N` | Pick model for selected PR only / Toggle GitHub comments / Toggle notifications |
 | `+` / `-` / `p` | Add watched repo / Remove watched repo / Poll GitHub immediately |
 | `:` / `Ctrl+C` | Switch to REPL / Quit cleanly (press twice within 2s while agents are working) |
