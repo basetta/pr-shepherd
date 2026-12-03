@@ -4,6 +4,21 @@ const GIT_PUSH_BLOCK_MSG =
 const GIT_AMEND_BLOCK_MSG =
 	"Amending commits (`git commit --amend`) via `bash` is blocked by default to avoid rewriting PR history. Create a new commit (or leave your edits uncommitted in the worktree) and call `push_pr_changes`.";
 
+const GIT_RESET_BLOCK_MSG =
+	"Destructive `git reset --hard` (or `--merge`) via `bash` is blocked to avoid discarding worktree changes or rewriting PR history. Make targeted file edits or let the human reset the worktree (X).";
+
+const GIT_CLEAN_BLOCK_MSG =
+	"Destructive `git clean -f` via `bash` is blocked to prevent deleting untracked files in the worktree.";
+
+const GIT_DISCARD_BLOCK_MSG =
+	"Discarding worktree edits via `git checkout` / `git restore` is blocked. Make explicit file edits or ask the human to reset the worktree (X).";
+
+const GIT_REBASE_BLOCK_MSG =
+	"Direct `git rebase` via `bash` is blocked to avoid uncoordinated history rewrites. Use the `rebase_pr` tool (which handles conflict reporting and approval-gated `--force-with-lease` pushing).";
+
+const GIT_HISTORY_REWRITE_BLOCK_MSG =
+	"Destructive git history rewriting (`git filter-branch` / `git filter-repo`) via `bash` is blocked.";
+
 const GH_WRITE_BLOCK_MSG =
 	"Mutating GitHub CLI (`gh`) commands via `bash` are blocked. Use `post_github_review` for PR reviews (which respects human approval and `post_comments`) or let the human perform merge/close/edit actions.";
 
@@ -181,6 +196,55 @@ function inspectTokens(tokens: readonly string[], depth: number): string | undef
 						return GIT_AMEND_BLOCK_MSG;
 					}
 				}
+			}
+			if (arg === "reset") {
+				for (let j = i + 1; j < clean.length; j++) {
+					const flag = clean[j]!;
+					if (flag === "--") break;
+					if (flag === "--hard" || flag === "--merge") {
+						return GIT_RESET_BLOCK_MSG;
+					}
+				}
+			}
+			if (arg === "clean") {
+				for (let j = i + 1; j < clean.length; j++) {
+					const flag = clean[j]!;
+					if (flag === "--") break;
+					if (flag === "--force" || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(flag)) {
+						return GIT_CLEAN_BLOCK_MSG;
+					}
+				}
+			}
+			if (arg === "checkout") {
+				for (let j = i + 1; j < clean.length; j++) {
+					const tok = clean[j]!;
+					if (tok === "--" || tok === "." || tok === "--force" || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(tok)) {
+						return GIT_DISCARD_BLOCK_MSG;
+					}
+				}
+			}
+			if (arg === "restore") {
+				let staged = false;
+				let worktree = false;
+				for (let j = i + 1; j < clean.length; j++) {
+					const tok = clean[j]!;
+					if (tok === "--") break;
+					if (tok === "--staged" || /^-[a-zA-Z]*S[a-zA-Z]*$/.test(tok)) staged = true;
+					if (tok === "--worktree" || /^-[a-zA-Z]*W[a-zA-Z]*$/.test(tok)) worktree = true;
+				}
+				// `git restore` defaults to --worktree unless --staged is explicitly passed alone
+				if (!staged || worktree) {
+					return GIT_DISCARD_BLOCK_MSG;
+				}
+			}
+			if (arg === "rebase") {
+				const isReadOnlyInspect = clean.slice(i + 1).some((tok) => tok === "--show-current-patch");
+				if (!isReadOnlyInspect) {
+					return GIT_REBASE_BLOCK_MSG;
+				}
+			}
+			if (arg === "filter-branch" || arg === "filter-repo") {
+				return GIT_HISTORY_REWRITE_BLOCK_MSG;
 			}
 			break;
 		}

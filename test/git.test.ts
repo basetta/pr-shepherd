@@ -357,6 +357,34 @@ test("checkBlockedBashCommand blocks direct/wrapped git push and mutating gh com
 	assert.match(checkBlockedBashCommand("git -C /tmp/repo commit -a --amend --no-edit") ?? "", /Amending commits/);
 	assert.match(checkBlockedBashCommand('bash -lc "git add . && git commit --amend -m fix"') ?? "", /Amending commits/);
 
+	// Destructive git reset / clean / checkout / restore / raw rebase / filter-branch -> blocked
+	assert.match(checkBlockedBashCommand("git reset --hard HEAD~1") ?? "", /git reset --hard/);
+	assert.match(checkBlockedBashCommand("git -C /tmp/repo reset --merge") ?? "", /git reset --hard/);
+	assert.match(checkBlockedBashCommand("git clean -fd") ?? "", /git clean -f/);
+	assert.match(checkBlockedBashCommand("git clean --force -x") ?? "", /git clean -f/);
+	assert.match(checkBlockedBashCommand("git checkout -- src/app.ts") ?? "", /Discarding worktree edits/);
+	assert.match(checkBlockedBashCommand("git checkout .") ?? "", /Discarding worktree edits/);
+	assert.match(checkBlockedBashCommand("git checkout -f main") ?? "", /Discarding worktree edits/);
+	assert.match(checkBlockedBashCommand("git restore src/app.ts") ?? "", /Discarding worktree edits/);
+	assert.match(checkBlockedBashCommand("git restore -SW src/app.ts") ?? "", /Discarding worktree edits/);
+	assert.match(checkBlockedBashCommand("git restore --staged --worktree src/app.ts") ?? "", /Discarding worktree edits/);
+	assert.match(checkBlockedBashCommand("git rebase origin/main") ?? "", /Direct `git rebase`/);
+	assert.match(checkBlockedBashCommand('bash -c "git rebase -i HEAD~3"') ?? "", /Direct `git rebase`/);
+	assert.match(checkBlockedBashCommand('bash -lc "git reset --hard && git clean -fd"') ?? "", /git reset --hard/);
+	assert.match(checkBlockedBashCommand("git filter-branch --tree-filter 'rm -f secret'") ?? "", /history rewriting/);
+	assert.match(checkBlockedBashCommand("git filter-repo --path foo") ?? "", /history rewriting/);
+
+	// Safe non-destructive git commands -> allowed
+	assert.equal(checkBlockedBashCommand("git reset HEAD src/app.ts"), undefined);
+	assert.equal(checkBlockedBashCommand("git reset --soft HEAD~1"), undefined);
+	assert.equal(checkBlockedBashCommand("git clean -n"), undefined);
+	assert.equal(checkBlockedBashCommand("git clean --dry-run"), undefined);
+	assert.equal(checkBlockedBashCommand("git checkout -b tmp-check"), undefined);
+	assert.equal(checkBlockedBashCommand("git restore --staged src/app.ts"), undefined);
+	assert.equal(checkBlockedBashCommand("git restore -S src/app.ts"), undefined);
+	assert.equal(checkBlockedBashCommand("git rebase --show-current-patch"), undefined);
+	assert.equal(checkBlockedBashCommand('git commit -m "avoid git reset --hard and git rebase"'), undefined);
+
 	// Safe git & shell commands mentioning "push" or "--amend" in commit message strings -> allowed
 	assert.equal(checkBlockedBashCommand('git commit -m "avoid direct git push"'), undefined);
 	assert.equal(checkBlockedBashCommand('git commit -m "do not use --amend"'), undefined);
