@@ -43,7 +43,7 @@ Each open pull request gets its own persistent conversation thread and isolated 
 brew install basetta/tap/pr-shepherd
 ```
 
-Upgrade later with `brew upgrade pr-shepherd`.
+Upgrade later with `brew upgrade pr-shepherd`. On startup, PR Shepherd performs a cached daily background check against GitHub Releases and shows an update notice when a newer version is available (set `PR_SHEPHERD_NO_UPDATE_CHECK=1` to disable).
 
 ### First Run
 
@@ -186,16 +186,16 @@ max_tokens = 16384
 
 ## Interactive TUI
 
-The TUI opens to a live PR table and switches into a 6-tab PR inspector on `Enter`:
+The TUI opens to a live PR table and switches into a 6-tab PR inspector on `Enter` (with styled ANSI Markdown in findings, drafts, transcripts, comments, and Fork modals, plus live in-tab search `/`, section jumping `{`/`}`, and cursor-editable inline prompts):
 
-1. **`1:Findings`** — Structured findings & inline Q&A (`Enter`/`w` reply, `O` open `file:line` in editor, `y` copy Markdown, `P` draft focused GitHub comment, `d` cycle status)
+1. **`1:Findings`** — Structured findings & inline Q&A (`Enter`/`w` reply, `D` jump to file in `4:Changes`, `O` open `file:line` in editor, `y` copy Markdown, `P` draft focused GitHub comment, `d` cycle status)
 2. **`2:Approval`** — Parked GitHub review or git push preview (`a` approve, `e` edit in `$EDITOR`, `x` reject, `y` copy draft)
-3. **`3:Live`** — Streaming agent thinking, active tool calls, and conversation transcript
-4. **`4:Changes`** — Full colorized PR diff (`base..head`, omitting lockfiles) and local agent edits (`v` toggles between **PR Diff** and **Agent Edits**)
-5. **`5:CI`** — Check statuses and failing GitHub Actions logs (`i` refresh, `w` ask agent to fix CI)
-6. **`6:Comments`** — GitHub issue comments, reviews, and inline threads (`6` refresh)
+3. **`3:Live`** — Streaming agent thinking, active tool calls, and conversation transcript (`{`/`}` jump messages)
+4. **`4:Changes`** — Full colorized PR diff (`base..head`, omitting lockfiles) and local agent edits (`v` toggles between **PR Diff** and **Agent Edits**, `{`/`}` jump files)
+5. **`5:CI`** — Check statuses and failing GitHub Actions logs (`i` refresh, `w` ask agent to fix CI, `{`/`}` jump checks)
+6. **`6:Comments`** — GitHub issue comments, reviews, and inline threads (`6` refresh, `{`/`}` jump entries)
 
-Press **`?`** anywhere for the floating Help modal.
+Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked side-question and read the full Markdown answer in a scrollable modal (`y` to copy).
 
 ### Keybindings
 
@@ -354,19 +354,20 @@ Releases are automated on every push to `main` via `.github/workflows/release.ym
 
 ```text
 src/
-  cli.ts         Executable entry point (`pr-shepherd`), CLI startup, and REPL
-  tui/           Full-screen terminal UI (ANSI utils, pure views, controller)
-  shepherd.ts    Durable harness orchestration, PR lifecycle actions, approvals, usage
-  extension/     Pi Durable extension (bash guards, prompts, reviewer tools, poller)
-  git.ts         Git & GitHub CLI adapter (worktrees, diffs, CI logs, reviews, rebase, merge)
-  state.ts       Durable document schemas and approval/poller signals
-  config.ts      CLI/env/TOML parsing, filters, custom prompts, and model discovery
-  preflight.ts   Startup & `doctor` checks
-  export.ts      Markdown PR review, finding, and approval formatters
-  pi-models.ts   ~/.pi/agent/ loader and pricing fallback
-  notify.ts      Desktop notifications, clipboard copy, and editor launcher
-test/            Node test suite (unit + real git/SQLite integration tests)
-tools/           Screenshot generator and Homebrew formula renderer
+  cli.ts           Executable entry point (`pr-shepherd`), CLI startup, and REPL
+  tui/             Full-screen terminal UI (ANSI/Markdown utils, prompt editor, views, controller)
+  shepherd.ts      Durable harness orchestration, PR lifecycle actions, approvals, usage
+  extension/       Pi Durable extension (bash guards, prompts, reviewer tools, poller)
+  git.ts           Git & GitHub CLI adapter (worktrees, diffs, CI logs, reviews, rebase, merge)
+  state.ts         Durable document schemas and approval/poller signals
+  config.ts        CLI/env/TOML parsing, filters, custom prompts, and model discovery
+  preflight.ts     Startup & `doctor` checks
+  update-check.ts  Cached daily GitHub Releases update checker (Homebrew/source hints)
+  export.ts        Markdown PR review, finding, and approval formatters
+  pi-models.ts     ~/.pi/agent/ loader and pricing fallback
+  notify.ts        Desktop notifications, clipboard copy, and editor launcher
+test/              Node test suite (unit + real git/SQLite integration tests)
+tools/             Screenshot generator, Conventional Commits version bumper, and Homebrew formula renderer
 ```
 
 </details>
