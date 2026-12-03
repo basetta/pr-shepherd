@@ -2169,3 +2169,30 @@ test("peer GitHub approval sign renders in PR table, preview pane, merge badge, 
 
 	assert.match(stripAnsi(formatMergeBadge("MERGEABLE", "CLEAN", "APPROVED", ["bob", "carol"])), /GH:APPR \(@bob \+1\)/);
 });
+
+test("renderHelpModal supports category tabs (1-4) and live keybinding search filtering", () => {
+	// Category 4: Search & Badges displays the GitHub approval signs legend
+	const badgesBox = renderHelpModal({ cols: 120, rows: 30, activeMode: "table", category: "badges" });
+	const badgesPlain = badgesBox.lines.map(stripAnsi).join("\n");
+	assert.match(badgesPlain, /STATUS & APPROVAL SIGNS/);
+	assert.match(badgesPlain, /✓ GH APPR/);
+	assert.match(badgesPlain, /\[✓ @user\]/);
+
+	// Live search filters across all sections & badges
+	const filteredBox = renderHelpModal({
+		cols: 120,
+		rows: 30,
+		activeMode: "table",
+		searchQuery: "rebase",
+		searchFocused: true,
+	});
+	const filteredPlain = filteredBox.lines.map(stripAnsi).join("\n");
+	assert.match(filteredPlain, /\/rebase▌/);
+	assert.match(filteredPlain, /Showing 1 matching keybinding for "rebase"/);
+	assert.match(filteredPlain, /Rebase onto base/);
+	assert.doesNotMatch(filteredPlain, /Model picker/);
+
+	// No-match query displays helpful empty state
+	const emptyBox = renderHelpModal({ cols: 120, rows: 24, activeMode: "table", searchQuery: "zzzz-no-match" });
+	assert.match(emptyBox.lines.map(stripAnsi).join("\n"), /No keybindings match "zzzz-no-match"/);
+});

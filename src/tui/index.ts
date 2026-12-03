@@ -88,10 +88,12 @@ import { filterAgentRows, renderAgentsPane } from "./views/agents.ts";
 import { renderDetailPane } from "./views/detail.ts";
 import {
 	compositeFloatingBox,
+	HELP_CATEGORIES,
 	renderEventsPane,
 	renderHelpModal,
 	renderKeyLegend,
 	renderTextModal,
+	type HelpCategory,
 } from "./views/events.ts";
 import { renderModelPickerPane } from "./views/models.ts";
 import {
@@ -279,6 +281,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let statusMessage = DEFAULT_READY_STATUS;
 	let showHelpOverlay = false;
 	let helpScrollOffset = 0;
+	let helpCategory: HelpCategory = "all";
+	let helpSearchQuery = "";
+	let helpSearchFocused = false;
 	let promptState: InputPromptState | undefined;
 	let busyAction = false;
 
@@ -1245,6 +1250,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				cols,
 				rows: Math.max(8, termRows - 2),
 				activeMode: mode,
+				category: helpCategory,
+				searchQuery: helpSearchQuery,
+				searchFocused: helpSearchFocused,
 				scrollOffset: helpScrollOffset,
 				setScrollOffset: (nextOffset) => {
 					helpScrollOffset = nextOffset;
@@ -1799,8 +1807,78 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				}
 
 				if (showHelpOverlay) {
-					if (key.name === "escape" || str === "?" || str === "q" || key.name === "return" || key.name === "enter") {
+					if (helpSearchFocused) {
+						if (key.name === "escape") {
+							if (helpSearchQuery.length > 0) {
+								helpSearchQuery = "";
+								helpScrollOffset = 0;
+							} else {
+								helpSearchFocused = false;
+							}
+							render();
+							return;
+						}
+						if (key.name === "return" || key.name === "enter") {
+							helpSearchFocused = false;
+							render();
+							return;
+						}
+						if (key.name === "backspace") {
+							helpSearchQuery = helpSearchQuery.slice(0, -1);
+							helpScrollOffset = 0;
+							render();
+							return;
+						}
+						if (key.ctrl && key.name === "u") {
+							helpSearchQuery = "";
+							helpScrollOffset = 0;
+							render();
+							return;
+						}
+						if (str && !key.ctrl && !key.meta && str.length === 1 && str >= " ") {
+							helpSearchQuery += str;
+							helpScrollOffset = 0;
+							render();
+							return;
+						}
+						return;
+					}
+					if (str === "/") {
+						helpSearchFocused = true;
+						helpScrollOffset = 0;
+						render();
+						return;
+					}
+					if (key.name === "escape") {
+						if (helpSearchQuery.length > 0) {
+							helpSearchQuery = "";
+							helpScrollOffset = 0;
+						} else {
+							showHelpOverlay = false;
+						}
+						render();
+						return;
+					}
+					if (str === "?" || str === "q" || key.name === "return" || key.name === "enter") {
 						showHelpOverlay = false;
+						helpSearchQuery = "";
+						helpSearchFocused = false;
+						render();
+						return;
+					}
+					if (key.name === "tab") {
+						const idx = HELP_CATEGORIES.indexOf(helpCategory);
+						const delta = key.shift ? -1 : 1;
+						helpCategory = HELP_CATEGORIES[(idx + delta + HELP_CATEGORIES.length) % HELP_CATEGORIES.length]!;
+						helpSearchQuery = "";
+						helpScrollOffset = 0;
+						render();
+						return;
+					}
+					if (str === "1" || str === "2" || str === "3" || str === "4") {
+						helpCategory = HELP_CATEGORIES[Number(str) - 1] ?? "all";
+						helpSearchQuery = "";
+						helpScrollOffset = 0;
 						render();
 						return;
 					}
@@ -1840,6 +1918,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				if (str === "?") {
 					showHelpOverlay = true;
 					helpScrollOffset = 0;
+					helpCategory = "all";
+					helpSearchQuery = "";
+					helpSearchFocused = false;
 					render();
 					return;
 				}

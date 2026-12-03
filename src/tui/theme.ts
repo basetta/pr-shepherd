@@ -13,6 +13,7 @@ import {
 
 // Cohesive Tokyo Night / dark-slate truecolor surfaces & accents
 export const BG_HEADER = `${ESC}[48;2;24;30;46m`;
+export const BG_MODAL = `${ESC}[48;2;23;28;43m`;
 export const BG_BRAND = `${ESC}[48;2;61;89;161m`;
 export const BG_SELECTED = `${ESC}[48;2;39;50;76m`;
 export const BG_PILL_ACTIVE = `${ESC}[48;2;49;66;104m`;
