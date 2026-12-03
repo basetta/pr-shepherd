@@ -197,10 +197,10 @@ jobs:
           cd "$WORK_DIR"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git diff --quiet && git diff --cached --quiet; then
+          git add Formula/pr-shepherd.rb
+          if git diff --cached --quiet; then
             echo "Formula/pr-shepherd.rb is already up to date."
           else
-            git add Formula/pr-shepherd.rb
             git commit -m "pr-shepherd ${{ steps.plan.outputs.version }}"
             git push origin HEAD
           fi
