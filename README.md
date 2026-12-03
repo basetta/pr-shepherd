@@ -26,7 +26,7 @@ Each open pull request gets its own persistent conversation thread and isolated 
 - **Durable per-PR conversations & worktrees**: Each PR runs in an isolated git worktree, reviews incremental diffs across new commits/force-pushes, avoids re-raising resolved findings, and cleans up worktrees when PRs merge or close.
 - **Structured findings, Q&A & editor jump**: Track `critical`/`major`/`minor`/`question` findings with inline `Your reply:` / `Agent reply:` threads, jump straight to `file:line` in Cursor/`$EDITOR` (`O`), or copy findings/reviews as GitHub-ready Markdown (`y` / `Y`).
 - **Full PR diff, CI logs & GitHub comments**: Inspect the full PR diff (omitting noisy lockfiles) or local agent edits (`4:Changes`), fetch failing CI job logs and hand them to the agent (`5:CI`), and read GitHub comment threads with unread detection (`6:Comments`).
-- **Fast filtering & live token search**: Filter PRs with pills (`1`–`7`), status (`t`), repo (`R`), sort (`S`), or live search (`/`) supporting `status:`, `repo:`, `@author`, `ci:`, `label:`, `is:draft|bot|human|unread|stalled`, and `-negation`.
+- **Fast filtering & live token search**: Filter PRs with pills (`1`–`7`, plus `8:Mine` & `9:Req` when signed in via `gh`), status (`t`), repo (`R`), sort (`S`), or live search (`/`) supporting `status:`, `repo:`, `@me`, `@author`, `ci:`, `label:`, `is:mine|requested|draft|bot|human|unread|approved|stalled`, and `-negation`.
 - **Multi-provider models & cost tracking**: Works with standard provider env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, etc.), `~/.pi/agent/` configs, or custom proxy providers in `config.toml`, with live model switching (`m`/`M`), reasoning effort cycling (`T`), and per-PR token/cost stats (`g`).
 
 ## Install & Quick Start
@@ -150,6 +150,7 @@ repos = [
 [filters]
 auto_review = true     # set false to track PRs as queued and review on demand (r)
 skip_approved = true   # skip auto-reviewing PRs already approved on GitHub (set false to review anyway)
+skip_own_prs = false   # set true to skip auto-reviewing PRs authored by your signed-in GitHub user (@me)
 ignore_authors = ["dependabot[bot]", "renovate[bot]"]
 # include_authors = []
 # include_labels = []

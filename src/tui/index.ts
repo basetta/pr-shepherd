@@ -251,6 +251,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let rows: PrSummaryRow[] = [];
 	let repoCount = 0;
 	let watchedRepoNames: string[] = [];
+	let viewerLogin: string | undefined;
+	let viewerLookupAttempted = false;
 	let pendingApprovals: PendingApproval[] = [];
 	let agentActivity: AgentActivity = {
 		workingCount: 0,
@@ -386,6 +388,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			filterPrRows(rows, filterMode, searchQuery, {
 				statusFilter,
 				...(repoFilter ? { repoFilter } : {}),
+				...(viewerLogin ? { viewerLogin } : {}),
 			}),
 			sortMode,
 		);
@@ -705,9 +708,23 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 								options.shepherd.getAgentActivity(BACKGROUND_CONTEXT),
 								options.shepherd.getAgentsOverview(BACKGROUND_CONTEXT),
 							]);
-							return { rows: r, repos: rp, approvals: ap, activity: ac, overview: ov };
+							return {
+								rows: r,
+								repos: rp,
+								approvals: ap,
+								activity: ac,
+								overview: ov,
+								viewerLogin: undefined as string | undefined,
+							};
 						})();
-			const { rows: nextRows, repos, approvals, activity: nextActivity, overview: nextOverview } = snapshot;
+			const {
+				rows: nextRows,
+				repos,
+				approvals,
+				activity: nextActivity,
+				overview: nextOverview,
+				viewerLogin: snapshotViewerLogin,
+			} = snapshot;
 			if (closed) return;
 
 			// Capture the user's CURRENT selection synchronously right before updating `rows`,
@@ -717,6 +734,20 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			rows = nextRows;
 			repoCount = repos.length;
 			watchedRepoNames = repos.map((r) => r.ownerRepo);
+			if (snapshotViewerLogin) {
+				viewerLogin = snapshotViewerLogin;
+			} else if (!viewerLogin && !viewerLookupAttempted && repos.length > 0 && typeof options.shepherd.getViewerLogin === "function") {
+				viewerLookupAttempted = true;
+				void options.shepherd
+					.getViewerLogin(BACKGROUND_CONTEXT)
+					.then((login) => {
+						if (login && !closed) {
+							viewerLogin = login;
+							render();
+						}
+					})
+					.catch(() => {});
+			}
 			if (repoFilter && !availableFilterRepos().includes(repoFilter)) {
 				repoFilter = undefined;
 			}
@@ -834,6 +865,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		const curThinking = options.shepherd.getThinkingLevel();
 		const thinkingBadge = curThinking ? ` ${CYAN}thinking:${curThinking}${RESET}${BG_HEADER}` : "";
 		const commentsBadge = !options.shepherd.getPostComments() ? ` ${YELLOW}local-only${RESET}${BG_HEADER}` : "";
+		const viewerBadge = viewerLogin ? ` ${FG_MUTED}@${viewerLogin}${RESET}${BG_HEADER}` : "";
 		const bellBadge = notifyEnabled ? ` ${YELLOW}bell${RESET}${BG_HEADER}` : "";
 		const updateBadge = availableUpdate
 			? ` ${YELLOW}${BOLD}↑ v${availableUpdate.latestVersion}${RESET}${BG_HEADER}`
@@ -863,6 +895,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			costBadge,
 			pollingBadge,
 			commentsBadge,
+			viewerBadge,
 			thinkingBadge,
 			bellBadge,
 		].filter(Boolean);
@@ -992,6 +1025,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				sortMode,
 				searchQuery,
 				cols,
+				...(viewerLogin ? { viewerLogin } : {}),
 			});
 			lines.push(filterBarLine);
 
@@ -1025,6 +1059,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					},
 					now,
 					emptyHint,
+					viewerLogin,
 				);
 				const rightContent = renderTablePreviewPane(
 					currentRow,
@@ -1035,7 +1070,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					now,
 					Math.max(20, rightW - 4),
 					innerH,
-					{ omitTopRule: true },
+					{ omitTopRule: true, ...(viewerLogin ? { viewerLogin } : {}) },
 				);
 
 				const leftPanel = renderPanel({
@@ -1072,6 +1107,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					},
 					now,
 					emptyHint,
+					viewerLogin,
 				);
 				lines.push(
 					...renderPanel({
@@ -1094,7 +1130,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						now,
 						Math.max(20, cols - 4),
 						Math.max(3, previewHeight - 2),
-						{ omitTopRule: true },
+						{ omitTopRule: true, ...(viewerLogin ? { viewerLogin } : {}) },
 					);
 					lines.push(
 						...renderPanel({
@@ -2317,8 +2353,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						}
 						return;
 					}
-					const filterOrder: readonly FilterMode[] = ["all", "attention", "active", "ci-fail", "ready", "human", "bots"];
-					if (str >= "1" && str <= "7") {
+					const filterOrder: readonly FilterMode[] = viewerLogin
+						? ["all", "attention", "active", "ci-fail", "ready", "human", "bots", "mine", "requested"]
+						: ["all", "attention", "active", "ci-fail", "ready", "human", "bots"];
+					if (str >= "1" && str <= "9") {
 						const nextFilter = filterOrder[Number(str) - 1];
 						if (nextFilter) {
 							filterMode = nextFilter;

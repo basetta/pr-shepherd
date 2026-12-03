@@ -9,7 +9,7 @@ import type { UpdateCheckResult } from "../update-check.ts";
 export type ViewMode = "table" | "detail" | "models" | "agents" | "events";
 export type DetailTab = "findings" | "draft" | "transcript" | "changes" | "ci" | "comments";
 export type ChangesSubMode = "pr-diff" | "agent-edits";
-export type FilterMode = "all" | "attention" | "active" | "ci-fail" | "ready" | "human" | "bots";
+export type FilterMode = "all" | "attention" | "active" | "ci-fail" | "ready" | "human" | "bots" | "mine" | "requested";
 export type StatusFilterMode = "all" | "working" | "approval" | "reviewing" | "reviewed" | "approved" | "queued";
 export type SortMode = "default" | "updated" | "oldest" | "newest" | "findings" | "status";
 export type AgentsFilterMode = "running" | "attention" | "all";

@@ -2175,8 +2175,9 @@ test("renderHelpModal supports category tabs (1-4) and live keybinding search fi
 	const badgesBox = renderHelpModal({ cols: 120, rows: 30, activeMode: "table", category: "badges" });
 	const badgesPlain = badgesBox.lines.map(stripAnsi).join("\n");
 	assert.match(badgesPlain, /STATUS & APPROVAL SIGNS/);
+	assert.match(badgesPlain, /\[👀 req\]/);
 	assert.match(badgesPlain, /✓ GH APPR/);
-	assert.match(badgesPlain, /\[✓ @user\]/);
+	assert.match(badgesPlain, /\[✓ @me\/@user\]/);
 
 	// Live search filters across all sections & badges
 	const filteredBox = renderHelpModal({
@@ -2195,4 +2196,113 @@ test("renderHelpModal supports category tabs (1-4) and live keybinding search fi
 	// No-match query displays helpful empty state
 	const emptyBox = renderHelpModal({ cols: 120, rows: 24, activeMode: "table", searchQuery: "zzzz-no-match" });
 	assert.match(emptyBox.lines.map(stripAnsi).join("\n"), /No keybindings match "zzzz-no-match"/);
+});
+
+test("GitHub identity awareness: Mine/Req filters, @me & is:requested tokens, and table/preview badges", () => {
+	const ownRef = makePrRef({
+		number: 801,
+		title: "My own branch",
+		author: "me-dev",
+		approvedBy: ["bob"],
+		reviewDecision: "APPROVED",
+	});
+	const ownRow = makePrRow(ownRef, { state: makePrState(ownRef, { status: "queued", approvedBy: ["bob"] }) });
+
+	const reqRef = makePrRef({
+		number: 802,
+		title: "Needs my review",
+		author: "teammate",
+		requestedReviewers: ["me-dev"],
+	});
+	const reqRow = makePrRow(reqRef, { state: makePrState(reqRef, { status: "reviewed", requestedReviewers: ["me-dev"] }) });
+
+	const selfApprRef = makePrRef({
+		number: 803,
+		title: "I approved this",
+		author: "carol",
+		approvedBy: ["me-dev"],
+		reviewDecision: "APPROVED",
+	});
+	const selfApprRow = makePrRow(selfApprRef, {
+		state: makePrState(selfApprRef, { status: "reviewed", approvedBy: ["me-dev"] }),
+	});
+
+	const all = [ownRow, reqRow, selfApprRow];
+	assert.deepEqual(
+		filterPrRows(all, "mine", "", { viewerLogin: "me-dev" }).map((r) => r.ref.number),
+		[801],
+	);
+	assert.deepEqual(
+		filterPrRows(all, "requested", "", { viewerLogin: "me-dev" }).map((r) => r.ref.number),
+		[802],
+	);
+	assert.deepEqual(
+		filterPrRows(all, "all", "@me", { viewerLogin: "me-dev" }).map((r) => r.ref.number),
+		[801],
+	);
+	assert.deepEqual(
+		filterPrRows(all, "all", "is:mine", { viewerLogin: "me-dev" }).map((r) => r.ref.number),
+		[801],
+	);
+	assert.deepEqual(
+		filterPrRows(all, "all", "is:requested", { viewerLogin: "me-dev" }).map((r) => r.ref.number),
+		[802],
+	);
+	assert.deepEqual(
+		filterPrRows(all, "all", "-is:mine", { viewerLogin: "me-dev" }).map((r) => r.ref.number),
+		[802, 803],
+	);
+
+	// Filter bar renders 8:Mine & 9:Req only when viewerLogin is set
+	const barWithoutViewer = stripAnsi(
+		renderPrFilterBar({
+			allRows: all,
+			filterMode: "all",
+			statusFilter: "all",
+			repoCount: 1,
+			sortMode: "default",
+			searchQuery: "",
+			cols: 140,
+		}),
+	);
+	assert.doesNotMatch(barWithoutViewer, /8:Mine/);
+
+	const barWithViewer = stripAnsi(
+		renderPrFilterBar({
+			allRows: all,
+			filterMode: "mine",
+			statusFilter: "all",
+			repoCount: 1,
+			sortMode: "default",
+			searchQuery: "",
+			cols: 140,
+			viewerLogin: "me-dev",
+		}),
+	);
+	assert.match(barWithViewer, /8:Mine 1/);
+	assert.match(barWithViewer, /9:Req 1/);
+
+	// Table shows [👀 req], [✓ @me] vs [✓ @bob], and @me-dev★ for own PR
+	const tablePlain = renderPrTable(all, 0, 0, "⠋", 130, 8, () => {}, Date.now(), undefined, "me-dev")
+		.map(stripAnsi)
+		.join("\n");
+	assert.match(tablePlain, /@me-dev★/);
+	assert.match(tablePlain, /\[👀 req\]/);
+	assert.match(tablePlain, /\[✓ @me\]/);
+	assert.match(tablePlain, /\[✓ @bob\]/);
+
+	// Preview pane shows REVIEW REQUESTED banner and "by you (@me-dev)" distinction
+	const reqPreview = renderTablePreviewPane(reqRow, undefined, undefined, new Map(), "⠋", Date.now(), 100, 10, {
+		viewerLogin: "me-dev",
+	})
+		.map(stripAnsi)
+		.join("\n");
+	assert.match(reqPreview, /👀 REVIEW REQUESTED from @me-dev/);
+
+	const selfApprPreview = renderTablePreviewPane(selfApprRow, undefined, undefined, new Map(), "⠋", Date.now(), 100, 10, {
+		viewerLogin: "me-dev",
+	})
+		.map(stripAnsi)
+		.join("\n");
+	assert.match(selfApprPreview, /✓ APPROVED ON GITHUB by you \(@me-dev\)/);
 });

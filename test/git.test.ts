@@ -12,6 +12,7 @@ import {
 	createCliGitHubAdapter,
 	extractApproversFromReviews,
 	extractFailureLogSnippet,
+	extractRequestedReviewers,
 	isGitRemoteAuthError,
 	isNoisyDiffFile,
 	parseActionsRunAndJob,
@@ -731,4 +732,17 @@ test("extractApproversFromReviews tracks latest decisive approval per reviewer a
 	);
 	assert.deepEqual(approvers, ["bob", "eve"]);
 	assert.deepEqual(extractApproversFromReviews([]), []);
+});
+
+test("extractRequestedReviewers extracts unique user logins and ignores team requests", () => {
+	const reviewers = extractRequestedReviewers([
+		{ __typename: "User", login: "alice" },
+		{ __typename: "Team", name: "Core Team", slug: "core-team" },
+		{ login: "Bob" },
+		{ login: "ALICE" },
+		{ __typename: "User", login: "  " },
+		{},
+	]);
+	assert.deepEqual(reviewers, ["alice", "Bob"]);
+	assert.deepEqual(extractRequestedReviewers(undefined), []);
 });

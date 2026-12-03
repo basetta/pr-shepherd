@@ -42,6 +42,9 @@ function initPrDoc(
 	if (pr.mergeStateStatus !== undefined) prDoc.mergeStateStatus = pr.mergeStateStatus;
 	if (pr.reviewDecision !== undefined) prDoc.reviewDecision = pr.reviewDecision;
 	if (pr.approvedBy && pr.approvedBy.length > 0) prDoc.approvedBy = [...pr.approvedBy];
+	if (pr.requestedReviewers && pr.requestedReviewers.length > 0) {
+		prDoc.requestedReviewers = [...pr.requestedReviewers];
+	}
 	if (pr.commentCount !== undefined) prDoc.commentCount = pr.commentCount;
 	prDoc.hasUnreadComments = false;
 }
@@ -55,6 +58,7 @@ function createTrackedRef(
 	nextFailedNames: string[] | undefined,
 	nextLabels: string[] | undefined,
 	nextApprovedBy: string[] | undefined,
+	nextRequestedReviewers: string[] | undefined,
 ): TrackedPrRef {
 	return {
 		key: prKey,
@@ -79,6 +83,7 @@ function createTrackedRef(
 		...(pr.mergeStateStatus !== undefined ? { mergeStateStatus: pr.mergeStateStatus } : {}),
 		...(pr.reviewDecision !== undefined ? { reviewDecision: pr.reviewDecision } : {}),
 		...(nextApprovedBy !== undefined ? { approvedBy: nextApprovedBy } : {}),
+		...(nextRequestedReviewers !== undefined ? { requestedReviewers: nextRequestedReviewers } : {}),
 		...(nextLabels !== undefined ? { labels: nextLabels } : {}),
 		...(pr.commentCount !== undefined
 			? { commentCount: pr.commentCount, lastSeenCommentCount: pr.commentCount, hasUnreadComments: false }
@@ -93,6 +98,7 @@ function applyCommonMetadata(
 	nextFailedNames: string[] | undefined,
 	nextLabels: string[] | undefined,
 	nextApprovedBy: string[] | undefined,
+	nextRequestedReviewers: string[] | undefined,
 ): void {
 	tracked.title = pr.title;
 	tracked.baseRef = pr.baseRefName;
@@ -113,6 +119,8 @@ function applyCommonMetadata(
 	if (pr.reviewDecision !== undefined) tracked.reviewDecision = pr.reviewDecision;
 	if (nextApprovedBy !== undefined) tracked.approvedBy = nextApprovedBy;
 	else delete tracked.approvedBy;
+	if (nextRequestedReviewers !== undefined) tracked.requestedReviewers = nextRequestedReviewers;
+	else delete tracked.requestedReviewers;
 	if (nextLabels !== undefined) tracked.labels = nextLabels;
 	else delete tracked.labels;
 
@@ -129,6 +137,8 @@ function applyCommonMetadata(
 	if (pr.reviewDecision !== undefined) prDoc.reviewDecision = pr.reviewDecision;
 	if (nextApprovedBy !== undefined) prDoc.approvedBy = nextApprovedBy;
 	else delete prDoc.approvedBy;
+	if (nextRequestedReviewers !== undefined) prDoc.requestedReviewers = nextRequestedReviewers;
+	else delete prDoc.requestedReviewers;
 	if (pr.commentCount !== undefined) prDoc.commentCount = pr.commentCount;
 }
 
@@ -161,6 +171,24 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 			poll: async (_task, runtime, context) => {
 				const registryState = await runtime.snapshot(ShepherdRegistryDoc, context);
 				const repos = Object.values(registryState?.repos ?? {});
+				let viewerLogin = registryState?.viewerLogin;
+				if (!viewerLogin && repos.length > 0 && options.adapter.getViewerLogin) {
+					try {
+						const detected = await options.adapter.getViewerLogin(repos[0]!.localPath, {
+							signal: runtime.signal,
+						});
+						if (detected?.trim()) {
+							viewerLogin = detected.trim();
+							await runtime.commit(async (tx) => {
+								const reg = await tx.doc(ShepherdRegistryDoc);
+								reg.viewerLogin = viewerLogin;
+								return undefined;
+							}, context);
+						}
+					} catch {
+						// Non-fatal: viewer identity is best-effort
+					}
+				}
 				let lastError: string | undefined;
 				let deferredByConcurrency = false;
 				const maxConcurrent = options.maxConcurrentReviews ?? 3;
@@ -259,6 +287,8 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 						const nextLabels = pr.labels && pr.labels.length > 0 ? [...pr.labels] : undefined;
 						const nextFailedNames = pr.ciFailedNames ? [...pr.ciFailedNames] : undefined;
 						const nextApprovedBy = pr.approvedBy && pr.approvedBy.length > 0 ? [...pr.approvedBy] : undefined;
+						const nextRequestedReviewers =
+							pr.requestedReviewers && pr.requestedReviewers.length > 0 ? [...pr.requestedReviewers] : undefined;
 
 						const syncMetadataIfChanged = async (target: TrackedPrRef | undefined): Promise<void> => {
 							if (!target) return;
@@ -268,11 +298,14 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 								JSON.stringify(target.ciFailedNames ?? []) !== JSON.stringify(nextFailedNames ?? []);
 							const approvedByChanged =
 								JSON.stringify(target.approvedBy ?? []) !== JSON.stringify(nextApprovedBy ?? []);
+							const requestedChanged =
+								JSON.stringify(target.requestedReviewers ?? []) !== JSON.stringify(nextRequestedReviewers ?? []);
 							const mergeChanged =
 								target.mergeable !== pr.mergeable ||
 								target.mergeStateStatus !== pr.mergeStateStatus ||
 								target.reviewDecision !== pr.reviewDecision ||
-								approvedByChanged;
+								approvedByChanged ||
+								requestedChanged;
 							const labelsChanged = JSON.stringify(target.labels ?? []) !== JSON.stringify(nextLabels ?? []);
 							const prevCommentCount = target.commentCount;
 							const commentCountChanged = pr.commentCount !== undefined && pr.commentCount !== prevCommentCount;
@@ -302,12 +335,28 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 								newApprovers.length === 0 &&
 								target.reviewDecision !== "APPROVED" &&
 								pr.reviewDecision === "APPROVED";
+							const normViewer = viewerLogin?.toLowerCase();
+							const wasViewerRequested = Boolean(
+								normViewer && (target.requestedReviewers ?? []).some((u) => u.toLowerCase() === normViewer),
+							);
+							const isNowViewerRequested = Boolean(
+								normViewer && (nextRequestedReviewers ?? []).some((u) => u.toLowerCase() === normViewer),
+							);
+							const newlyRequestedViewer = !wasViewerRequested && isNowViewerRequested;
 							await runtime.commit(async (tx) => {
 								const reg = await tx.doc(ShepherdRegistryDoc);
 								const tracked = reg.prs[prKey];
 								if (!tracked) return undefined;
 								const prDoc = await tx.doc(PrStateDoc, tracked.conversationId);
-								applyCommonMetadata(tracked, prDoc, pr, nextFailedNames, nextLabels, nextApprovedBy);
+								applyCommonMetadata(
+									tracked,
+									prDoc,
+									pr,
+									nextFailedNames,
+									nextLabels,
+									nextApprovedBy,
+									nextRequestedReviewers,
+								);
 								if (pr.commentCount !== undefined) {
 									if (tracked.commentCount === undefined) tracked.lastSeenCommentCount = pr.commentCount;
 									tracked.commentCount = pr.commentCount;
@@ -330,6 +379,9 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 							} else if (newlyApprovedWithoutLogins) {
 								options.onEvent?.(`${prKey} approved on GitHub`);
 							}
+							if (newlyRequestedViewer && viewerLogin) {
+								options.onEvent?.(`Review requested from @${viewerLogin} on ${prKey}`);
+							}
 							if (newCommentDelta > 0) {
 								options.onEvent?.(`New GitHub comment(s) on ${prKey} (+${newCommentDelta}, total ${pr.commentCount})`);
 							}
@@ -343,7 +395,7 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 						const effectiveFilters = options.filtersForRepo
 							? options.filtersForRepo(repo.ownerRepo)
 							: options.filters;
-						const filterDecision = shouldAutoReviewPr(pr, effectiveFilters);
+						const filterDecision = shouldAutoReviewPr(pr, effectiveFilters, { viewerLogin });
 						if (!filterDecision.autoReview) {
 							if (!existing) {
 								await runtime.commit(async (tx) => {
@@ -367,6 +419,7 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 										nextFailedNames,
 										nextLabels,
 										nextApprovedBy,
+										nextRequestedReviewers,
 									);
 									return undefined;
 								}, context);
@@ -445,6 +498,7 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 									nextFailedNames,
 									nextLabels,
 									nextApprovedBy,
+									nextRequestedReviewers,
 								);
 								conversationId = created.id;
 							} else {
@@ -452,7 +506,15 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 								await configure(tx, conversationId, { cwd: worktreePath });
 								const prDoc = await tx.doc(PrStateDoc, conversationId);
 								previousSha = prDoc.lastReviewedSha;
-								applyCommonMetadata(tracked, prDoc, pr, nextFailedNames, nextLabels, nextApprovedBy);
+								applyCommonMetadata(
+									tracked,
+									prDoc,
+									pr,
+									nextFailedNames,
+									nextLabels,
+									nextApprovedBy,
+									nextRequestedReviewers,
+								);
 								tracked.worktreePath = worktreePath;
 								prDoc.worktreePath = worktreePath;
 								prDoc.status = "reviewing";
@@ -494,6 +556,7 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 							headSha: pr.headRefOid,
 							previousSha,
 							postComments: options.postComments ? options.postComments(repo.ownerRepo) : false,
+							viewerLogin,
 						});
 
 						await conv.submit(

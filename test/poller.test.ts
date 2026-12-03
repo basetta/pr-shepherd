@@ -1115,3 +1115,122 @@ test("PR Shepherd poller: skips auto-reviewing PRs already approved by another p
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("poller detects viewerLogin, enforces skipOwnPrs, and syncs requestedReviewers with notification event", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-viewer-"));
+	try {
+		const { repoPath, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.db");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		let openPrs: GitHubPrSummary[] = [
+			{
+				number: 701,
+				title: "My own feature PR",
+				author: "me-dev",
+				baseRefName: "main",
+				headRefName: "feat/own",
+				headRefOid: prSha,
+				url: "https://github.com/acme/demo/pull/701",
+				isDraft: false,
+				updatedAt: new Date().toISOString(),
+			},
+			{
+				number: 702,
+				title: "Teammate PR needing review",
+				author: "teammate",
+				baseRefName: "main",
+				headRefName: "feat/teammate",
+				headRefOid: prSha,
+				url: "https://github.com/acme/demo/pull/702",
+				isDraft: false,
+				updatedAt: new Date().toISOString(),
+				requestedReviewers: [],
+			},
+		];
+
+		let ensureWorktreeCalls = 0;
+		const adapter: GitHubAdapter = {
+			resolveOwnerRepo: async () => "acme/demo",
+			getViewerLogin: async () => "me-dev",
+			listOpenPrs: async () => openPrs,
+			ensureWorktree: async () => {
+				ensureWorktreeCalls++;
+				return repoPath;
+			},
+			getPrDiff: async () => ({
+				mode: "full",
+				range: "main...HEAD",
+				changedFiles: "a.ts",
+				diff: "+1",
+				truncated: false,
+			}),
+			getPrChecksAndComments: async () => "checks ok",
+			postReview: async () => "ok",
+			pushPrChanges: async ({ baseHeadSha }) => ({ pushedSha: baseHeadSha, committed: false, output: "noop" }),
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "m1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([
+			fauxAssistantMessage(
+				[fauxToolCall("record_findings", { summary: "Reviewed #702", findings: [] }, { id: "rec-702" })],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Done #702."),
+		]);
+
+		const events: string[] = [];
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "m1" },
+					initialRepos: [repoPath],
+					filters: { skipOwnPrs: true },
+				},
+				models,
+				adapter,
+				onEvent: (msg) => events.push(msg),
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => {
+				const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+				return rows.length === 2 && rows.some((r) => r.ref.number === 702 && r.state?.status === "reviewed");
+			});
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			assert.equal(await shepherd.getViewerLogin(BACKGROUND_CONTEXT), "me-dev");
+			const snapshot = await shepherd.getTuiSnapshot(BACKGROUND_CONTEXT);
+			assert.equal(snapshot.viewerLogin, "me-dev");
+
+			const pr701 = snapshot.rows.find((r) => r.ref.number === 701)!;
+			const pr702 = snapshot.rows.find((r) => r.ref.number === 702)!;
+			assert.equal(pr701.state?.status, "queued");
+			assert.equal(pr702.state?.status, "reviewed");
+			assert.equal(ensureWorktreeCalls, 1);
+			assert.ok(events.some((e) => e.includes("acme/demo#701") && e.includes("own PR (@me-dev)")));
+
+			// Later @me-dev is requested as reviewer on #702 -> syncs requestedReviewers & emits event
+			openPrs = openPrs.map((p) => (p.number === 702 ? { ...p, requestedReviewers: ["me-dev"] } : p));
+			await shepherd.triggerPoll("req-sync", BACKGROUND_CONTEXT);
+			await waitUntil(async () => {
+				const updated = (await shepherd.listPrs(BACKGROUND_CONTEXT)).find((r) => r.ref.number === 702);
+				return updated?.ref.requestedReviewers?.[0] === "me-dev";
+			});
+			assert.ok(events.some((e) => e.includes("Review requested from @me-dev on acme/demo#702")));
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

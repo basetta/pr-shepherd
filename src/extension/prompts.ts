@@ -18,15 +18,23 @@ export function buildReviewPrompt(pr: {
 	readonly headSha: string;
 	readonly previousSha?: string;
 	readonly postComments?: boolean;
+	readonly viewerLogin?: string;
 }): string {
 	const shortSha = pr.headSha.slice(0, 8);
 	const allowComments = pr.postComments === true;
 	const isBot = isBotAuthorOrBranch(pr.author, pr.headRef);
+	const isOwnPr = Boolean(
+		pr.viewerLogin && pr.author.trim().toLowerCase() === pr.viewerLogin.trim().toLowerCase(),
+	);
+	const ownPrHint = isOwnPr
+		? `Note: This PR is authored by the signed-in user (@${pr.viewerLogin}). Act as a proactive pre-merge self-check and CI-fix partner — flag real bugs, edge cases, missing tests, or CI failures directly without lecturing.`
+		: undefined;
 
 	if (pr.previousSha && pr.previousSha !== pr.headSha) {
 		return [
 			`New commits arrived on PR #${pr.number} (${pr.ownerRepo}): "${pr.title}".`,
 			`HEAD moved from ${pr.previousSha.slice(0, 8)} to ${shortSha} (${pr.headRef} -> ${pr.baseRef}).`,
+			...(ownPrHint ? [ownPrHint] : []),
 			"1. Call `get_pr_diff` and `get_pr_checks` to inspect the incremental changes, commit messages, CI status/logs, and any new GitHub comments or inline threads.",
 			"2. Read the full modified files with `read` and trace callers/tests with `grep_files` to verify whether previous findings are genuinely fixed and no regressions were introduced.",
 			"3. Call `record_findings` to update resolved/dismissed/open findings and record a crisp verdict summary for this SHA (only raise verified, concrete findings — 0 open findings is great when clean).",
@@ -42,6 +50,7 @@ export function buildReviewPrompt(pr: {
 
 	return [
 		`Please review PR #${pr.number} (${pr.ownerRepo}): "${pr.title}" by @${pr.author} (${pr.headRef} -> ${pr.baseRef}, HEAD ${shortSha}).`,
+		...(ownPrHint ? [ownPrHint] : []),
 		"1. Call `get_pr_diff` and `get_pr_checks` to inspect the commits, changed files, diff, PR description, CI status/failure logs, and existing GitHub review/inline comments.",
 		"2. Investigate thoroughly in the PR worktree before concluding:",
 		botStep,

@@ -126,7 +126,7 @@ const LEFT_HELP_SECTIONS: readonly HelpSection[] = [
 		title: "PR TABLE FILTERS & SORT",
 		activeIn: ["table"],
 		entries: [
-			{ key: "1–7", desc: "All/Attn/Active/CI/Ready/Human/Bots" },
+			{ key: "1–7  8–9", desc: "All/Attn/Active/CI/Ready/Human/Bots + Mine/Req" },
 			{ key: "Tab/S-Tab/v", desc: "Cycle PR filter pills" },
 			{ key: "t / R / S", desc: "Cycle status / repository / sort order" },
 			{ key: "/", desc: "Live search (filters PRs as you type)" },
@@ -139,9 +139,9 @@ const LEFT_HELP_SECTIONS: readonly HelpSection[] = [
 		activeIn: ["table"],
 		entries: [
 			{ key: "status:/st:", desc: "working|approval|reviewing|approved", accent: "yellow" },
-			{ key: "repo: @user", desc: "Match repo, PR author, or approver", accent: "yellow" },
+			{ key: "repo: @me", desc: "Match repo, @me (own PRs), or @user", accent: "yellow" },
 			{ key: "ci: label:", desc: "CI (pass|fail|pending) or PR label", accent: "yellow" },
-			{ key: "is:", desc: "draft|bot|human|unread|approved|open", accent: "yellow" },
+			{ key: "is:", desc: "mine|requested|draft|bot|human|unread|approved|open", accent: "yellow" },
 			{ key: "-term -is:bot", desc: "Negate / exclude matching PRs", accent: "yellow" },
 		],
 	},
@@ -194,8 +194,9 @@ const BADGE_LEGEND_SECTIONS: readonly HelpSection[] = [
 		id: "badges",
 		title: "STATUS & APPROVAL SIGNS",
 		entries: [
+			{ key: "[👀 req]", desc: "Your GitHub review is explicitly requested on this PR", accent: "cyan" },
 			{ key: "✓ GH APPR", desc: "Approved on GitHub by another reviewer (auto-review skipped; press r to review)", accent: "green" },
-			{ key: "[✓ @user]", desc: "Peer reviewer(s) who approved this PR on GitHub", accent: "green" },
+			{ key: "[✓ @me/@user]", desc: "Who approved this PR on GitHub (@me = you, @user = teammate)", accent: "green" },
 			{ key: "✓ APPROVED", desc: "Approved on this commit via PR Shepherd", accent: "green" },
 			{ key: "◆ APPROVAL", desc: "Agent review or git push parked awaiting your approval (a/e/x)", accent: "yellow" },
 			{ key: "⠋ WORKING", desc: "Agent is actively reviewing or investigating this PR", accent: "cyan" },

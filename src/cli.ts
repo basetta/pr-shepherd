@@ -146,16 +146,18 @@ async function runOneShotCommand(
 	}
 
 	if (command === "status") {
-		const [repos, prs, approvals] = await Promise.all([
+		const [repos, prs, approvals, viewerLogin] = await Promise.all([
 			shepherd.listRepos(BACKGROUND_CONTEXT),
 			shepherd.listPrs(BACKGROUND_CONTEXT),
 			shepherd.listPendingApprovals(BACKGROUND_CONTEXT),
+			shepherd.getViewerLogin(BACKGROUND_CONTEXT).catch(() => undefined),
 		]);
 		const payload = {
 			dbPath: shepherd.config.dbPath,
 			postComments: shepherd.getPostComments(),
 			model: shepherd.getDefaultModel(),
 			thinkingLevel: shepherd.getThinkingLevel() ?? null,
+			viewerLogin: viewerLogin ?? null,
 			repoCount: repos.length,
 			prCount: prs.length,
 			approvalCount: approvals.length,
@@ -172,6 +174,7 @@ async function runOneShotCommand(
 				awaitingApproval: p.awaitingApproval,
 				reviewDecision: p.ref.reviewDecision ?? p.state?.reviewDecision ?? null,
 				approvedBy: p.ref.approvedBy ?? p.state?.approvedBy ?? [],
+				requestedReviewers: p.ref.requestedReviewers ?? p.state?.requestedReviewers ?? [],
 				hasUnreadComments: Boolean(p.ref.hasUnreadComments || p.state?.hasUnreadComments),
 				url: p.ref.url,
 			})),
@@ -180,9 +183,11 @@ async function runOneShotCommand(
 			console.log(JSON.stringify(payload, null, 2));
 			return;
 		}
+		const viewerNote = payload.viewerLogin ? ` (@${payload.viewerLogin})` : "";
 		console.log(
-			`PR Shepherd Status — ${payload.repoCount} repo(s), ${payload.prCount} PR(s), ${payload.approvalCount} pending approval(s)`,
+			`PR Shepherd Status${viewerNote} — ${payload.repoCount} repo(s), ${payload.prCount} PR(s), ${payload.approvalCount} pending approval(s)`,
 		);
+		const normViewer = payload.viewerLogin?.toLowerCase();
 		for (const p of payload.prs) {
 			const approverBadge =
 				p.approvedBy.length > 0
@@ -190,8 +195,10 @@ async function runOneShotCommand(
 					: p.reviewDecision === "APPROVED"
 						? ["approved:GH"]
 						: [];
+			const reqForViewer = Boolean(normViewer && p.requestedReviewers.some((u) => u.toLowerCase() === normViewer));
 			const badges = [
 				p.status,
+				...(reqForViewer ? ["review-requested"] : []),
 				...approverBadge,
 				`ci:${p.ciOverall}`,
 				`findings:${p.openFindings}/${p.totalFindings}`,

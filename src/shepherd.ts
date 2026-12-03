@@ -203,6 +203,7 @@ export interface TuiSnapshot {
 	readonly approvals: PendingApproval[];
 	readonly activity: AgentActivity;
 	readonly overview: AgentsOverview;
+	readonly viewerLogin?: string;
 }
 
 export function summarizeUsageState(state: UsageState | undefined): UsageSummary {
@@ -810,6 +811,26 @@ export class PrShepherd {
 		return Object.values(reg?.repos ?? {});
 	}
 
+	async getViewerLogin(context: Context = BACKGROUND_CONTEXT): Promise<string | undefined> {
+		const reg = await this.harness.snapshot(ShepherdRegistryDoc, context);
+		if (reg?.viewerLogin) return reg.viewerLogin;
+		const firstRepo = Object.values(reg?.repos ?? {})[0];
+		if (!firstRepo || !this.adapter.getViewerLogin) return undefined;
+		try {
+			const detected = await this.adapter.getViewerLogin(firstRepo.localPath);
+			if (!detected?.trim()) return undefined;
+			const login = detected.trim();
+			await this.#root.commit(async (tx) => {
+				const doc = await tx.doc(ShepherdRegistryDoc);
+				doc.viewerLogin = login;
+				return undefined;
+			}, context);
+			return login;
+		} catch {
+			return undefined;
+		}
+	}
+
 	async removeRepo(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<WatchedRepo> {
 		const trimmed = identifier.trim();
 		const resolvedPath = path.resolve(
@@ -1097,7 +1118,7 @@ export class PrShepherd {
 			polling: summary.polling,
 		};
 
-		return { rows, repos, approvals, activity, overview };
+		return { rows, repos, approvals, activity, overview, ...(reg?.viewerLogin ? { viewerLogin: reg.viewerLogin } : {}) };
 	}
 
 	async getAgentsOverview(context: Context = BACKGROUND_CONTEXT): Promise<AgentsOverview> {
@@ -1265,7 +1286,10 @@ export class PrShepherd {
 			return undefined;
 		}, context);
 
-		const state = await this.harness.snapshot(PrStateDoc, ref.conversationId, context);
+		const [state, viewerLogin] = await Promise.all([
+			this.harness.snapshot(PrStateDoc, ref.conversationId, context),
+			this.getViewerLogin(context).catch(() => undefined),
+		]);
 		const prompt = buildReviewPrompt({
 			ownerRepo: ref.ownerRepo,
 			number: ref.number,
@@ -1276,6 +1300,7 @@ export class PrShepherd {
 			headSha: ref.headSha,
 			previousSha: state?.lastReviewedSha,
 			postComments: this.getPostComments(ref.ownerRepo),
+			viewerLogin,
 		});
 
 		await conv.submit(

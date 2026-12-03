@@ -99,6 +99,7 @@ export type TrackedPrRef = {
 	mergeStateStatus?: string;
 	reviewDecision?: string;
 	approvedBy?: string[];
+	requestedReviewers?: string[];
 	labels?: string[];
 	commentCount?: number;
 	lastSeenCommentCount?: number;
@@ -108,6 +109,7 @@ export type TrackedPrRef = {
 export type ShepherdRegistryState = {
 	repos: Record<string, WatchedRepo>;
 	prs: Record<string, TrackedPrRef>;
+	viewerLogin?: string;
 	defaultModel?: ModelRef;
 	thinkingLevel?: ModelThinkingLevel;
 	postComments?: boolean;
@@ -169,6 +171,7 @@ export type PrState = {
 	mergeStateStatus?: string;
 	reviewDecision?: string;
 	approvedBy?: string[];
+	requestedReviewers?: string[];
 	commentCount?: number;
 	hasUnreadComments?: boolean;
 	commentsSnapshot?: PrCommentsSnapshot;

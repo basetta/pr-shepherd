@@ -15,6 +15,7 @@ export function shouldAutoReviewPr(
 		readonly approvedBy?: readonly string[];
 	},
 	filters?: PrFilterConfig,
+	options?: { readonly viewerLogin?: string },
 ): { readonly autoReview: boolean; readonly reason?: string } {
 	if (filters?.skipApproved !== false && isPrApprovedOnGitHub(pr)) {
 		const approvers = (pr.approvedBy ?? []).filter(Boolean);
@@ -28,6 +29,10 @@ export function shouldAutoReviewPr(
 	if (filters.autoReview === false) return { autoReview: false, reason: "auto_review disabled" };
 
 	const normAuthor = pr.author.trim().toLowerCase();
+	const normViewer = options?.viewerLogin?.trim().toLowerCase();
+	if (filters.skipOwnPrs === true && normViewer && normAuthor === normViewer) {
+		return { autoReview: false, reason: `own PR (@${pr.author})` };
+	}
 	if (filters.ignoreAuthors && filters.ignoreAuthors.length > 0) {
 		const ignored = new Set(filters.ignoreAuthors.map((a) => a.trim().toLowerCase()).filter(Boolean));
 		if (ignored.has(normAuthor)) return { autoReview: false, reason: `author @${pr.author} ignored` };

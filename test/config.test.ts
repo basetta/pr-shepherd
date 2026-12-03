@@ -17,7 +17,7 @@ import {
 	resolveRepoOverride,
 	writeStarterConfig,
 } from "../src/config.ts";
-import { shouldAutoReviewPr } from "../src/extension.ts";
+import { buildReviewPrompt, shouldAutoReviewPr } from "../src/extension.ts";
 import type { GitHubAdapter } from "../src/git.ts";
 import { PrShepherd } from "../src/shepherd.ts";
 import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
@@ -718,6 +718,66 @@ test("custom ~/.config/pr-shepherd/prompt.md and per-repo review_prompt are load
 		assert.match(paymentsPrompt ?? "", /backwards-compatible/);
 		assert.match(paymentsPrompt ?? "", /Stripe idempotency keys/);
 		assert.match(paymentsPrompt ?? "", /unauthenticated endpoints as critical/);
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("skip_own_prs config parsing, shouldAutoReviewPr with viewerLogin, and self-check buildReviewPrompt", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-skip-own-"));
+	try {
+		const cfgPath = path.join(tmpDir, "config.toml");
+		await fs.writeFile(
+			cfgPath,
+			[
+				"[filters]",
+				"skip_own_prs = true",
+				"",
+				'[repo."acme/self-check".filters]',
+				"skip_own_prs = false",
+			].join("\n"),
+			"utf8",
+		);
+		const { data: loaded } = loadConfigFile({ configPath: cfgPath });
+		assert.equal(loaded.filters?.skipOwnPrs, true);
+		const override = resolveRepoOverride(loaded.repoOverrides, "acme/self-check");
+		const merged = mergePrFilters(loaded.filters, override?.filters);
+		assert.equal(merged?.skipOwnPrs, false);
+
+		// Skips viewer's own PR (case-insensitive) when skipOwnPrs = true
+		const ownSkip = shouldAutoReviewPr({ author: "Alice" }, { skipOwnPrs: true }, { viewerLogin: "alice" });
+		assert.equal(ownSkip.autoReview, false);
+		assert.match(ownSkip.reason ?? "", /own PR \(@Alice\)/);
+
+		// Does not skip teammate's PR or when viewerLogin is unknown
+		assert.equal(shouldAutoReviewPr({ author: "bob" }, { skipOwnPrs: true }, { viewerLogin: "alice" }).autoReview, true);
+		assert.equal(shouldAutoReviewPr({ author: "alice" }, { skipOwnPrs: true }).autoReview, true);
+		assert.equal(shouldAutoReviewPr({ author: "alice" }, { skipOwnPrs: false }, { viewerLogin: "alice" }).autoReview, true);
+
+		// Self-check hint included in review prompt only when author matches viewerLogin
+		const ownPrompt = buildReviewPrompt({
+			ownerRepo: "acme/demo",
+			number: 7,
+			title: "My PR",
+			author: "Alice",
+			baseRef: "main",
+			headRef: "feat/my-pr",
+			headSha: "1234567890abcdef",
+			viewerLogin: "alice",
+		});
+		assert.match(ownPrompt, /pre-merge self-check and CI-fix partner/);
+
+		const peerPrompt = buildReviewPrompt({
+			ownerRepo: "acme/demo",
+			number: 8,
+			title: "Peer PR",
+			author: "bob",
+			baseRef: "main",
+			headRef: "feat/peer-pr",
+			headSha: "abcdef1234567890",
+			viewerLogin: "alice",
+		});
+		assert.doesNotMatch(peerPrompt, /pre-merge self-check/);
 	} finally {
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}

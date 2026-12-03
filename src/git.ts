@@ -47,8 +47,37 @@ export interface GitHubPrSummary {
 	readonly mergeStateStatus?: string;
 	readonly reviewDecision?: string;
 	readonly approvedBy?: readonly string[];
+	readonly requestedReviewers?: readonly string[];
 	readonly labels?: readonly string[];
 	readonly commentCount?: number;
+}
+
+export interface RawGitHubReviewRequestEntry {
+	readonly __typename?: string;
+	readonly login?: string;
+	readonly slug?: string;
+	readonly name?: string;
+}
+
+/**
+ * Extract unique GitHub user logins from `gh pr list --json reviewRequests`.
+ * Team review requests (which have `slug`/`name` instead of `login`) are omitted.
+ */
+export function extractRequestedReviewers(
+	reviewRequests: readonly RawGitHubReviewRequestEntry[] | undefined,
+): string[] {
+	if (!Array.isArray(reviewRequests) || reviewRequests.length === 0) return [];
+	const seen = new Set<string>();
+	const users: string[] = [];
+	for (const req of reviewRequests) {
+		const login = typeof req?.login === "string" ? req.login.trim() : "";
+		if (!login) continue;
+		const norm = login.toLowerCase();
+		if (seen.has(norm)) continue;
+		seen.add(norm);
+		users.push(login);
+	}
+	return users;
 }
 
 export interface RawGitHubReviewEntry {
@@ -181,6 +210,10 @@ export type GitHubPrState = "OPEN" | "CLOSED" | "MERGED" | "UNKNOWN";
 
 export interface GitHubAdapter {
 	resolveOwnerRepo(localRepoPath: string): Promise<string>;
+	getViewerLogin?(
+		localRepoPath: string,
+		options?: { readonly signal?: AbortSignal },
+	): Promise<string | undefined>;
 	listOpenPrs(
 		localRepoPath: string,
 		options?: { readonly limit?: number; readonly signal?: AbortSignal },
@@ -419,6 +452,7 @@ export async function runCmd(
 }
 
 export function createCliGitHubAdapter(): GitHubAdapter {
+	const viewerLoginCache = new Map<string, string | null>();
 	return {
 		async resolveOwnerRepo(localRepoPath: string): Promise<string> {
 			const { stdout } = await runCmd("gh", ["repo", "view", "--json", "nameWithOwner"], localRepoPath);
@@ -427,6 +461,26 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 				throw new Error(`Could not resolve GitHub owner/repo for ${localRepoPath}`);
 			}
 			return parsed.nameWithOwner;
+		},
+
+		async getViewerLogin(
+			localRepoPath: string,
+			options?: { readonly signal?: AbortSignal },
+		): Promise<string | undefined> {
+			const cached = viewerLoginCache.get(localRepoPath);
+			if (cached !== undefined) return cached ?? undefined;
+			try {
+				const { stdout } = await runCmd("gh", ["api", "user", "--jq", ".login"], localRepoPath, {
+					signal: options?.signal,
+					timeoutMs: 10_000,
+				});
+				const login = stdout.trim();
+				viewerLoginCache.set(localRepoPath, login || null);
+				return login || undefined;
+			} catch {
+				viewerLoginCache.set(localRepoPath, null);
+				return undefined;
+			}
 		},
 
 		async listOpenPrs(
@@ -444,7 +498,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					"--limit",
 					String(limit),
 					"--json",
-					"number,title,author,url,baseRefName,headRefName,headRefOid,isDraft,createdAt,updatedAt,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,labels,comments,reviews",
+					"number,title,author,url,baseRefName,headRefName,headRefOid,isDraft,createdAt,updatedAt,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,labels,comments,reviews,reviewRequests",
 				],
 				localRepoPath,
 				{ signal: options?.signal },
@@ -467,6 +521,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 				labels?: Array<{ name?: string } | string>;
 				comments?: unknown[];
 				reviews?: RawGitHubReviewEntry[];
+				reviewRequests?: RawGitHubReviewRequestEntry[];
 			}>;
 			return raw.map((pr) => {
 				const rollup = summarizeStatusCheckRollup(pr.statusCheckRollup);
@@ -481,6 +536,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 						(Array.isArray(pr.reviews) ? pr.reviews.length : 0)
 					: undefined;
 				const approvedBy = extractApproversFromReviews(pr.reviews, pr.author?.login);
+				const requestedReviewers = extractRequestedReviewers(pr.reviewRequests);
 				return {
 					number: pr.number,
 					title: pr.title,
@@ -499,6 +555,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					...(pr.mergeStateStatus ? { mergeStateStatus: pr.mergeStateStatus } : {}),
 					...(pr.reviewDecision ? { reviewDecision: pr.reviewDecision } : {}),
 					...(approvedBy.length > 0 ? { approvedBy } : {}),
+					...(requestedReviewers.length > 0 ? { requestedReviewers } : {}),
 					...(labels && labels.length > 0 ? { labels } : {}),
 					...(commentCount !== undefined ? { commentCount } : {}),
 				};
