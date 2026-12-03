@@ -14,7 +14,8 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ],
   "engines": {
     "node": ">=24.0.0"
@@ -23,6 +24,7 @@
     "start": "node src/cli.ts",
     "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli.js",
     "prepack": "npm run build",
+    "changelog": "node tools/update-changelog.ts --regenerate",
     "screenshots": "node tools/generate-screenshots.ts",
     "lint": "biome lint",
     "format": "biome format --write",

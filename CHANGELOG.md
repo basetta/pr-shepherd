@@ -1,0 +1,137 @@
+# Changelog
+
+All notable changes to **PR Shepherd** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
+driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
+
+## [Unreleased]
+
+### Added
+
+- **identity,tui:** Add GitHub viewer awareness (@me, Mine/Req filters, skip_own_prs) ([`bb821cc`](https://github.com/basetta/pr-shepherd/commit/bb821cccc745fa29d3af8088372bb8a23960fcb9))
+
+### Fixed
+
+- **git,guards:** Block git commit --amend and refuse silent force-push on rewritten history ([`7c72189`](https://github.com/basetta/pr-shepherd/commit/7c72189f3ca44d2c19cdbd6b74fdf022b9b10ec6))
+
+## [0.5.0] - 2026-12-03
+
+### Added
+
+- **tui:** Upgrade Help modal with dark-slate surface, keycaps, category tabs, badge legend, and live filter ([`91783fd`](https://github.com/basetta/pr-shepherd/commit/91783fd3aaba912fd2d5621c01393ef563065303))
+- **poller,tui:** Show GitHub peer-approval signs and skip auto-reviewing approved PRs ([`04db68e`](https://github.com/basetta/pr-shepherd/commit/04db68e8ea757a5e7c7cc4ac837fd55b057cf1ce))
+
+## [0.4.0] - 2026-12-03
+
+### Added
+
+- **tui:** Redesign TUI with dark-slate theme, rounded panels, keycaps, and split-pane layout ([`bfc74a4`](https://github.com/basetta/pr-shepherd/commit/bfc74a4a59b3840922a96c3cbbfc154fb4d8509d))
+
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- **tui:** Add Markdown rendering, in-tab search/section jump, fork modal, and cursor-aware prompts ([`d62f896`](https://github.com/basetta/pr-shepherd/commit/d62f89614fe6aff3d33d9ad7bb21de88da4a5db6))
+
+### Documentation
+
+- **readme:** Document update check, TUI Markdown/search/fork modal, and project structure ([`0bf543b`](https://github.com/basetta/pr-shepherd/commit/0bf543b0857f4e7fd3964f1be34ebf7a9175be74))
+
+## [0.2.1] - 2026-12-03
+
+### Fixed
+
+- **release:** Stage Formula/pr-shepherd.rb before checking git diff ([`8e20ee5`](https://github.com/basetta/pr-shepherd/commit/8e20ee5e8921afa328b04fc87bbfd4ad94b982b3))
+
+## [0.2.0] - 2026-12-03
+
+### Added
+
+- **cli,tui:** Check GitHub Releases for newer versions on startup ([`c268c20`](https://github.com/basetta/pr-shepherd/commit/c268c20a14b01d1f2561d6ef535011a4662c7b58))
+- **tui:** Require y/N confirmation before destructive K (abort) and X (reset worktree) ([`80603a7`](https://github.com/basetta/pr-shepherd/commit/80603a74b2a90026c8a0642e24cb61ab355221c1))
+- **tui:** Add [/] prev/next PR in Detail, Shift+Tab reverse tabs, and Home/End/Ctrl+U/D nav ([`23be1a4`](https://github.com/basetta/pr-shepherd/commit/23be1a4d9210f4a97caaff7beecc8af6d3326cb1))
+
+### Fixed
+
+- **git:** Omit undefined optional fields in parsePrCommentsSnapshot for strict JSON storage ([`1809107`](https://github.com/basetta/pr-shepherd/commit/1809107be1f8371b8a9f8d10714a2a3037bc0558))
+
+### Performance
+
+- **tui,poller:** Add unified TUI snapshot, skip table detail loads, and parallelize repo polling ([`a24ed96`](https://github.com/basetta/pr-shepherd/commit/a24ed96fd8b484755365f4363dc87f4dae70f5d2))
+
+### Documentation
+
+- **readme:** Note [y/N] confirmation for K (abort) and X (reset) ([`5a998b6`](https://github.com/basetta/pr-shepherd/commit/5a998b6a2fdc1c02f6a6729e422cbc4014b10ebe))
+- **readme:** Streamline layout, add TOC, simple config example, and collapsible references ([`05ff29d`](https://github.com/basetta/pr-shepherd/commit/05ff29dbb9dd06c3bb36d4309b51a2bc417727cf))
+
+### Maintenance
+
+- **release:** Auto-bump version and release to Homebrew on push to main ([`445c195`](https://github.com/basetta/pr-shepherd/commit/445c195a83a52c69928bbc446271e5f2e39ef696))
+
+## [0.1.0] - 2026-12-02
+
+### Added
+
+- **tui:** Open finding file:line in editor (O) and update help/README ([`70c9079`](https://github.com/basetta/pr-shepherd/commit/70c9079cc8f8bb7b863651d97630ec7e170b911f))
+- **tui,shepherd:** Add clipboard copy (y/Y) and on-demand review draft (P) ([`7f7997a`](https://github.com/basetta/pr-shepherd/commit/7f7997a59a25f333b05380f4a933c7159f65734e))
+- **tui:** Add full PR diff viewer toggle inside 4:Changes tab ([`07c5e2e`](https://github.com/basetta/pr-shepherd/commit/07c5e2eaee4fceab4e0f82f9eb705bc688b32bcc))
+- **config:** Support custom ~/.config/pr-shepherd/prompt.md and per-repo review prompts ([`e276ea3`](https://github.com/basetta/pr-shepherd/commit/e276ea39524c425b3e8507e8e8acc15f4cbc1732))
+- **git:** Exclude noisy lockfiles from get_pr_diff and add path filter ([`1a92c89`](https://github.com/basetta/pr-shepherd/commit/1a92c8999fd34e35116e0b1d924b9821ec628812))
+- **prompts:** Overhaul PR reviewer rubric and enrich diff/comment context ([`67891e9`](https://github.com/basetta/pr-shepherd/commit/67891e94409b92eea62147e914b5eff63cf51828))
+- **config:** Default post_comments to false for local-only reviews ([`a4ac8b6`](https://github.com/basetta/pr-shepherd/commit/a4ac8b69200b3304eabe383937a19089cb4e76e4))
+- **tui:** Redesign ? help as a floating modal window and update README ([`f1fcba6`](https://github.com/basetta/pr-shepherd/commit/f1fcba6287cb3aa76a1381c43bbe02513fd26239))
+- **tui:** Add interactive filter bar with status/repo filters and live token search ([`1802492`](https://github.com/basetta/pr-shepherd/commit/1802492dd5d19a79badeee2e142d71c26919ab30))
+- **tui:** Use Ctrl+C to quit with double-press guard while agents are working ([`1768077`](https://github.com/basetta/pr-shepherd/commit/17680775d8cce1c36cac6f639c00a1d6d48401d0))
+- **tui:** Add PR age, sorting, responsive columns, and richer Agents view ([`1d642f6`](https://github.com/basetta/pr-shepherd/commit/1d642f682032a3867f6b5d240d6cea3e7ab72c67))
+- **tui:** Start review when pressing Enter on an idle REVIEWING PR ([`30f45d1`](https://github.com/basetta/pr-shepherd/commit/30f45d179d410d6385e8bec302998a651c3c7ec2))
+- **preflight:** Verify active AI model credentials and live completion ([`2833fc5`](https://github.com/basetta/pr-shepherd/commit/2833fc5d1105c1d1a094011ceff202cd2e90fd78))
+- **preflight:** Probe AI model endpoint reachability on startup ([`b905211`](https://github.com/basetta/pr-shepherd/commit/b9052112544e1e62b050d992a4e5191d3274abec))
+- **cli:** Run startup preflight checks and add doctor command ([`2171065`](https://github.com/basetta/pr-shepherd/commit/217106550cc3b4f3a4e14bf1c2996bdfdf2213fc))
+- **cli:** Add one-shot status/approvals/gc/export subcommands and Markdown review export ([`5d1ace3`](https://github.com/basetta/pr-shepherd/commit/5d1ace310cff96e077be47decda25b5a675f43d6))
+- **config:** Add per-repository overrides in config.toml ([`6339668`](https://github.com/basetta/pr-shepherd/commit/633966871827e820808c51b8e3f3e8d84e53dbb5))
+- **tui:** Add GitHub PR comments viewer tab and REPL comments command ([`3b920bf`](https://github.com/basetta/pr-shepherd/commit/3b920bfc817cc72d3e5e42970a3aa1d8c4232df2))
+- **notify:** Add native macOS and Linux desktop notifications ([`93110b3`](https://github.com/basetta/pr-shepherd/commit/93110b37063314cbb0163261b2a4ecd26cddc388))
+- **poller:** Detect new GitHub comments and reviews without new commits ([`6eade70`](https://github.com/basetta/pr-shepherd/commit/6eade70265f6375bef3b2fe21d356a332a8b7b94))
+- **config:** Add runtime thinking_level switching and config source visibility ([`46060a0`](https://github.com/basetta/pr-shepherd/commit/46060a005da0da7d1de7a29db2fd9b8335d1d976))
+- **filters:** Add selective PR watching and config.toml filter rules ([`d4d6fad`](https://github.com/basetta/pr-shepherd/commit/d4d6fada3e72b96b2d506115648622b340daf3f7))
+- **git:** Add orphaned worktree garbage collection and REPL gc command ([`c3a4b2d`](https://github.com/basetta/pr-shepherd/commit/c3a4b2d5287af03281c12087f21595efc8da99fd))
+- **git:** Enforce subprocess timeouts and AbortSignal propagation ([`202e01d`](https://github.com/basetta/pr-shepherd/commit/202e01d232021126f32d29d3bb0a08fbfad91b23))
+- **config:** Add model, thinking level, and provider settings ([`150992c`](https://github.com/basetta/pr-shepherd/commit/150992ca6dd93eb1342942839c0eae107c190d9a))
+
+### Fixed
+
+- **tui:** Pin open detail PR key across background refreshes and filter updates ([`871c2a6`](https://github.com/basetta/pr-shepherd/commit/871c2a64589bfcbcee92fa804195308208b4c165))
+- **git:** Detach subprocesses from /dev/tty and disable interactive prompts ([`6c9a866`](https://github.com/basetta/pr-shepherd/commit/6c9a866a1f74a7e6876111225ea5215e5e049507))
+- **tui:** Prevent PR detail view from stalling on enter, watch races, and Esc delay ([`3ea818c`](https://github.com/basetta/pr-shepherd/commit/3ea818cdea8245cb348b91c9130f885af17a46a4))
+- **tui:** Prevent arrow-key lag, selection snap-back, and scroll overscroll ([`e2dbc96`](https://github.com/basetta/pr-shepherd/commit/e2dbc96ff54481339077d908005ee95b0340bffa))
+- **safety:** Block mutating gh commands and subshell-wrapped git push ([`77cb893`](https://github.com/basetta/pr-shepherd/commit/77cb893fbb5e62cee015e322159e8721782bf541))
+- **poller:** Protect open PRs from false eviction on pagination limit ([`a949417`](https://github.com/basetta/pr-shepherd/commit/a949417a8e6387ffa85d385fdb037d0d8b7f768a))
+
+### Changed
+
+- **tui:** Split src/tui.ts into modular views and add TUI unit tests ([`0604e4c`](https://github.com/basetta/pr-shepherd/commit/0604e4c7c63b7023713404a60a3fd99e7491a060))
+- **extension:** Split monolithic src/extension.ts into focused modules ([`db6e9dc`](https://github.com/basetta/pr-shepherd/commit/db6e9dc27980ac740e36e07835ce4fc6f1206262))
+
+### Documentation
+
+- **screenshots:** Regenerate TUI screenshots and add floating help modal preview ([`27e5a1d`](https://github.com/basetta/pr-shepherd/commit/27e5a1d2ade6bd07a9700ff75566d35babe719c3))
+- **plans:** Add 4-phase improvement roadmap and detailed task plans ([`3471ac9`](https://github.com/basetta/pr-shepherd/commit/3471ac9c5f196ac90104e673a6baa79c49a25494))
+- Add TUI screenshots and screenshot generator script ([`dc3d609`](https://github.com/basetta/pr-shepherd/commit/dc3d6093352e7581afede9f7e12d3204b5627582))
+
+### Maintenance
+
+- **release:** Add dist build, --version flag, and Homebrew tap release workflow ([`32c8cdf`](https://github.com/basetta/pr-shepherd/commit/32c8cdf4d3d981c3beaa178f310e645858027655))
+- **ci:** Add Biome linting/formatting and GitHub Actions CI workflow ([`e66d320`](https://github.com/basetta/pr-shepherd/commit/e66d320500fb9cc350f979c621dcf8e23a5f8548))
+- **packaging:** Add global pr-shepherd CLI binary, --help, and repo hygiene ([`9e91f74`](https://github.com/basetta/pr-shepherd/commit/9e91f74d84520e5920e57264ddf56cd83e64a129))
+- Split monolithic test/shepherd.test.ts into domain-focused test files ([`07611d3`](https://github.com/basetta/pr-shepherd/commit/07611d3ea1bed693054b671aa37cafbcf5c16d30))
+- Initial Commit ([`90281de`](https://github.com/basetta/pr-shepherd/commit/90281de4b8f73bf498beb717f8d830bd77d0996d))
+
+[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/basetta/pr-shepherd/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/basetta/pr-shepherd/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/basetta/pr-shepherd/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/basetta/pr-shepherd/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/basetta/pr-shepherd/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/basetta/pr-shepherd/releases/tag/v0.1.0

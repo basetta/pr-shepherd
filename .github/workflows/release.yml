@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   release:
-    if: ${{ github.event_name != 'push' || github.ref_type == 'tag' || !startsWith(github.event.head_commit.message, 'chore(release):') }}
+    if: ${{ github.event_name != 'push' || github.ref_type == 'tag' || !startsWith(github.event.head_commit.message, 'chore(release): v') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -99,6 +99,7 @@ jobs:
           echo "needs_bump=true" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$NEXT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "last_tag=$LAST_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
         if: steps.plan.outputs.should_release == 'true'
@@ -108,17 +109,24 @@ jobs:
         if: steps.plan.outputs.should_release == 'true'
         run: npm run check
 
-      - name: Bump version, commit, and tag on main
+      - name: Bump version, update CHANGELOG, commit, and tag on main
         if: steps.plan.outputs.should_release == 'true' && steps.plan.outputs.needs_bump == 'true'
         shell: bash
         run: |
           set -euo pipefail
           VERSION="${{ steps.plan.outputs.version }}"
           TAG="${{ steps.plan.outputs.tag }}"
+          LAST_TAG="${{ steps.plan.outputs.last_tag }}"
+          REPO_URL="https://github.com/${{ github.repository }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           npm version "$VERSION" --no-git-tag-version
-          git add package.json package-lock.json
+          CHANGELOG_ARGS=(--version "$VERSION" --repo-url "$REPO_URL" --print-section release-notes.md)
+          if [ -n "$LAST_TAG" ]; then
+            CHANGELOG_ARGS+=(--from-tag "$LAST_TAG")
+          fi
+          node tools/update-changelog.ts "${CHANGELOG_ARGS[@]}"
+          git add package.json package-lock.json CHANGELOG.md
           git commit -m "chore(release): ${TAG} [skip ci]"
           git tag -a "$TAG" -m "$TAG"
           git push origin HEAD:main "refs/tags/${TAG}"
@@ -171,6 +179,10 @@ jobs:
           TARBALL="${{ steps.pack.outputs.tarball }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$TARBALL" SHA256SUMS.txt pr-shepherd.rb --clobber
+          elif [ -s release-notes.md ]; then
+            gh release create "$TAG" "$TARBALL" SHA256SUMS.txt pr-shepherd.rb \
+              --title "$TAG" \
+              --notes-file release-notes.md
           else
             gh release create "$TAG" "$TARBALL" SHA256SUMS.txt pr-shepherd.rb \
               --title "$TAG" \

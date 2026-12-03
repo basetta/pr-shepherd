@@ -11,6 +11,13 @@ import { formatApprovalMarkdown, formatFindingMarkdown, formatPrReviewMarkdown }
 import { checkForUpdate, compareSemver, detectInstallMethod } from "../src/update-check.ts";
 import { bumpSemver, classifyCommit, computeNextVersion, parseGitLogOutput } from "../tools/compute-next-version.ts";
 import { renderHomebrewFormula } from "../tools/render-homebrew-formula.ts";
+import {
+	generateFullChangelog,
+	parseConventionalCommit,
+	parseGitChangelogCommits,
+	renderVersionSection,
+	upsertChangelog,
+} from "../tools/update-changelog.ts";
 import type { GitHubAdapter } from "../src/git.ts";
 import { formatPreflightReport, parseGitRemoteUrl, runStartupPreflight, type PreflightCmdRunner } from "../src/preflight.ts";
 import { PrShepherd } from "../src/shepherd.ts";
@@ -585,4 +592,67 @@ test("checkForUpdate compares semver, detects Homebrew installs, caches results 
 	} finally {
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
+});
+
+test("update-changelog parses Conventional Commits, renders sections, and idempotently upserts CHANGELOG.md", () => {
+	const raw = [
+		"1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1ffeat(tui): add viewer badges\x1f\x1e",
+		"2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\x1ffix(git): guard commit amend\x1f\x1e",
+		"3333333ccccccccccccccccccccccccccccccccc\x1fchore(release): v0.6.0 [skip ci]\x1f\x1e",
+		"4444444ddddddddddddddddddddddddddddddddd\x1ffeat(cli)!: drop old flag\x1fBREAKING CHANGE: use --new-flag\x1e",
+	].join("");
+	const commits = parseGitChangelogCommits(raw);
+	assert.equal(commits.length, 4);
+	assert.equal(parseConventionalCommit(commits[2]!), undefined);
+	assert.equal(parseConventionalCommit(commits[3]!)?.breaking, true);
+
+	const section = renderVersionSection({
+		version: "0.6.0",
+		date: "2026-12-03",
+		commits,
+		repoUrl: "https://github.com/basetta/pr-shepherd",
+	});
+	assert.match(section, /## \[0\.6\.0\] - 2026-12-03/);
+	assert.match(section, /### Breaking Changes/);
+	assert.match(section, /\*\*cli:\*\* Drop old flag — use --new-flag/);
+	assert.match(section, /### Added/);
+	assert.match(section, /\*\*tui:\*\* Add viewer badges \(\[`1111111`\]/);
+	assert.match(section, /### Fixed/);
+	assert.match(section, /\*\*git:\*\* Guard commit amend/);
+	assert.doesNotMatch(section, /chore\(release\)/);
+
+	// Generate initial changelog with v0.5.0 and unreleased commits, then release v0.6.0
+	const initial = generateFullChangelog({
+		releasesNewestFirst: [
+			{
+				version: "0.5.0",
+				tag: "v0.5.0",
+				date: "2026-12-03",
+				commits: [{ sha: "aaaaaaa000000000000000000000000000000000", subject: "feat(tui): upgrade help modal" }],
+			},
+		],
+		unreleasedCommits: [commits[0]!],
+	});
+	assert.match(initial, /\[Unreleased\]: https:\/\/github\.com\/basetta\/pr-shepherd\/compare\/v0\.5\.0\.\.\.HEAD/);
+	assert.match(initial, /\[0\.5\.0\]: https:\/\/github\.com\/basetta\/pr-shepherd\/releases\/tag\/v0\.5\.0/);
+
+	const released = upsertChangelog(initial, {
+		version: "0.6.0",
+		date: "2026-12-04",
+		commits,
+		clearUnreleased: true,
+	});
+	assert.match(released.content, /## \[Unreleased\]\n\n## \[0\.6\.0\] - 2026-12-04/);
+	assert.match(released.content, /\[Unreleased\]: https:\/\/github\.com\/basetta\/pr-shepherd\/compare\/v0\.6\.0\.\.\.HEAD/);
+	assert.match(released.content, /\[0\.6\.0\]: https:\/\/github\.com\/basetta\/pr-shepherd\/compare\/v0\.5\.0\.\.\.v0\.6\.0/);
+	assert.match(released.sectionBody, /### Added/);
+
+	// Re-running upsert for the exact same version replaces in place without duplicating
+	const idempotent = upsertChangelog(released.content, {
+		version: "0.6.0",
+		date: "2026-12-04",
+		commits,
+		clearUnreleased: true,
+	});
+	assert.equal(idempotent.content, released.content);
 });
