@@ -36,6 +36,7 @@ import {
 	renderPrFilterBar,
 	renderPrSidebar,
 	renderPrTable,
+	renderSideBySideDiffLines,
 	renderTablePreviewPane,
 	renderTextModal,
 	renderWorkingAgentsBanner,
@@ -2489,5 +2490,178 @@ test("6:Comments tab renders selectable threads with resolved/outdated badges an
 	assert.match(lastFrames, /4:Changes/);
 
 	fakeInput.write("\x03"); // Quit
+	await tuiPromise;
+});
+
+test("Phase 3: inline push diff preview in 2:Approval, side-by-side diff in 4:Changes, and ! worktree shell", async () => {
+	const sampleDiff = [
+		"diff --git a/src/math.ts b/src/math.ts",
+		"index 1111111..2222222 100644",
+		"--- a/src/math.ts",
+		"+++ b/src/math.ts",
+		"@@ -1,3 +1,3 @@",
+		" export function add(a: number, b: number) {",
+		"-  return a - b;",
+		"+  return a + b;",
+		" }",
+	].join("\n");
+
+	// 1. renderSideBySideDiffLines pairs deletions and additions side-by-side with line numbers & section markers
+	const split = renderSideBySideDiffLines(sampleDiff, 100);
+	assert.deepEqual(split.sectionLines, [{ line: 0, label: "src/math.ts" }]);
+	const splitPlain = split.lines.map(stripAnsi).join("\n");
+	assert.match(splitPlain, /2 -\s+return a - b;.*│.*2 \+\s+return a \+ b;/);
+
+	// Narrow terminal falls back cleanly to unified diff
+	const narrow = renderSideBySideDiffLines(sampleDiff, 60);
+	assert.match(narrow.lines.map(stripAnsi).join("\n"), /Side-by-side diff requires ≥ 80 cols/);
+
+	// 2. Inline push diff preview in 2:Approval
+	const ref = makePrRef({ number: 860, title: "Fix addition bug", worktreePath: process.cwd() });
+	const state = makePrState(ref, { status: "reviewed" });
+	const row = makePrRow(ref, { state, awaitingApproval: true, approvalKind: "push" });
+	const pendingPush: PendingApproval = {
+		taskId: 42 as TaskId,
+		conversationId: ref.conversationId,
+		prKey: ref.key,
+		prNumber: ref.number,
+		prTitle: ref.title,
+		signalKey: "push-1",
+		kind: "push",
+		event: "PUSH",
+		body: "Ready to push fix commit.",
+		headRef: ref.headRef,
+		commitMessage: "fix: add instead of subtract",
+	};
+	const detail: DetailSnapshot = {
+		prKey: ref.key,
+		model: DEFAULT_MODEL,
+		findings: [],
+		recentMessages: [],
+		pendingApproval: pendingPush,
+		prDiff: { mode: "full", range: "main...HEAD", changedFiles: "src/math.ts", diff: sampleDiff, truncated: false },
+		agentChanges: {
+			worktreePath: process.cwd(),
+			baseHeadSha: "0000000000000000",
+			currentHeadSha: "abcdef1234567890",
+			source: "worktree",
+			hasChanges: true,
+			statusShort: " M src/math.ts",
+			untrackedFiles: [],
+			localCommits: [{ sha: "abcdef1234567890", subject: "fix: add instead of subtract" }],
+			diffStat: " src/math.ts | 2 +-",
+			diff: sampleDiff,
+			truncated: false,
+		},
+	};
+
+	const draftLines = renderDetailPane(
+		row,
+		detail,
+		DEFAULT_MODEL,
+		new Map(),
+		"⠋",
+		Date.now(),
+		"draft",
+		0,
+		0,
+		0,
+		110,
+		26,
+		() => {},
+		() => {},
+		"pr-diff",
+	)
+		.map(stripAnsi)
+		.join("\n");
+	assert.match(draftLines, /Local unpushed commits \(1\)/);
+	assert.match(draftLines, /Inline push diff preview/);
+	assert.match(draftLines, /\+\s+return a \+ b;/);
+
+	// 3. Interactive TUI: 'w' toggles side-by-side in 4:Changes and '!' spawns worktree shell
+	const spawnedShells: Array<{ worktreePath: string; prKey: string }> = [];
+	const fakeInput = new PassThrough() as PassThrough & { isTTY?: boolean; setRawMode?: (m: boolean) => void };
+	fakeInput.isTTY = true;
+	fakeInput.setRawMode = () => {};
+	const frames: string[] = [];
+	const fakeOutput = new PassThrough() as PassThrough & { isTTY?: boolean; columns?: number; rows?: number };
+	fakeOutput.isTTY = true;
+	fakeOutput.columns = 120;
+	fakeOutput.rows = 30;
+	fakeOutput.on("data", (chunk) => frames.push(chunk.toString("utf8")));
+	const inertWatch = () => ({ value: { docs: {}, tasks: {} }, start() {}, async stop() {} });
+
+	const fakeShepherd = {
+		harness: { watchDoc: async () => inertWatch(), watchTaskGraph: async () => inertWatch() },
+		getDefaultModel: () => DEFAULT_MODEL,
+		getThinkingLevel: () => undefined,
+		setThinkingLevel: async () => {},
+		getPostComments: () => false,
+		listPrs: async () => [row],
+		listRepos: async () => [{ ownerRepo: "acme/web", localPath: process.cwd(), addedAt: Date.now() }],
+		listPendingApprovals: async () => [pendingPush],
+		getAgentActivity: async () => ({
+			workingCount: 0,
+			awaitingApprovalCount: 1,
+			maxConcurrentReviews: 3,
+			polling: false,
+			workingConversationIds: new Set<ConversationId>(),
+			workingAgents: [],
+		}),
+		getAgentsOverview: async () => ({
+			agents: [],
+			sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			workingCount: 0,
+			awaitingApprovalCount: 1,
+			stalledCount: 0,
+			maxConcurrentReviews: 3,
+			polling: false,
+		}),
+		watchPr: async () => inertWatch(),
+		getPrDetails: async () => ({
+			ref,
+			state,
+			model: DEFAULT_MODEL,
+			usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			live: undefined,
+			recentMessages: [],
+			pendingApproval: pendingPush,
+		}),
+		getPrDiff: async () => ({ ref, diff: detail.prDiff! }),
+		getAgentChanges: async () => ({ ref, changes: detail.agentChanges! }),
+		markCommentsSeen: async () => ref,
+	} as unknown as PrShepherd;
+
+	const tuiPromise = runInteractiveTui({
+		shepherd: fakeShepherd,
+		models: { getModels: () => [], getModel: () => undefined, getAvailable: async () => [] } as unknown as Models,
+		piConfig: { agentDir: "/tmp", loadedProviders: [], authProviders: [], enabledModels: [] } as LoadedPiConfig,
+		currentModel: () => DEFAULT_MODEL,
+		onModelChanged: () => {},
+		input: fakeInput as unknown as NodeJS.ReadStream,
+		output: fakeOutput as unknown as NodeJS.WriteStream,
+		spawnShell: (worktreePath, prKey) => {
+			spawnedShells.push({ worktreePath, prKey });
+			return { status: 0 };
+		},
+	});
+
+	await new Promise((r) => setTimeout(r, 60));
+	fakeInput.write("\r"); // Open Detail
+	await new Promise((r) => setTimeout(r, 60));
+	fakeInput.write("4"); // 4:Changes
+	await new Promise((r) => setTimeout(r, 60));
+	fakeInput.write("w"); // Toggle Side-by-Side
+	await new Promise((r) => setTimeout(r, 60));
+	const splitFrames = frames.slice(-3).map(stripAnsi).join("\n");
+	assert.match(splitFrames, /Side-by-Side/);
+	assert.match(splitFrames, /return a - b;.*│.*return a \+ b;/);
+
+	fakeInput.write("!"); // Open interactive worktree shell
+	await new Promise((r) => setTimeout(r, 60));
+	assert.deepEqual(spawnedShells, [{ worktreePath: process.cwd(), prKey: ref.key }]);
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Returned from shell in acme\/web#860/);
+
+	fakeInput.write("\x03");
 	await tuiPromise;
 });

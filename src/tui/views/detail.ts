@@ -76,6 +76,128 @@ function extractDiffFilePath(rawLine: string): string {
 	return match?.[2] ?? rawLine.slice("diff --git ".length).trim();
 }
 
+export function renderSideBySideDiffLines(
+	diffText: string,
+	cols: number,
+	baseLineOffset = 0,
+): { readonly lines: string[]; readonly sectionLines: DetailSectionMarker[] } {
+	const lines: string[] = [];
+	const sectionLines: DetailSectionMarker[] = [];
+	const rawLines = diffText.split("\n");
+
+	// Minimum 80 cols for readable two-column split; fall back gracefully on narrow terminals
+	if (cols < 80) {
+		lines.push(`${YELLOW}${DIM}(Side-by-side diff requires ≥ 80 cols — showing unified diff)${RESET}`);
+		for (const raw of rawLines) {
+			if (raw.startsWith("diff --git ")) {
+				sectionLines.push({ line: baseLineOffset + lines.length, label: extractDiffFilePath(raw) });
+			}
+			lines.push(colorizeDiffLine(raw));
+		}
+		return { lines, sectionLines };
+	}
+
+	// Layout: [4-char oldNum] [1sp] [leftCode] │ [4-char newNum] [1sp] [rightCode]
+	const divider = ` ${FG_BORDER}│${RESET} `;
+	const halfW = Math.max(20, Math.floor((cols - 4) / 2));
+	const gutterW = 4;
+	const codeW = Math.max(10, halfW - gutterW - 2);
+
+	const formatHalf = (
+		lineNum: number | undefined,
+		marker: string,
+		text: string | undefined,
+		color: string,
+	): string => {
+		const numStr = lineNum !== undefined ? String(lineNum).padStart(gutterW, " ") : " ".repeat(gutterW);
+		if (text === undefined) {
+			return `${FG_MUTED}${numStr}${RESET} ${" ".repeat(codeW + 1)}`;
+		}
+		const clean = text.replace(/\t/g, "  ");
+		const clipped = truncatePlain(clean, codeW);
+		const padded = padRight(clipped, codeW);
+		return `${FG_MUTED}${numStr}${RESET} ${color}${marker}${padded}${RESET}`;
+	};
+
+	let oldLine = 0;
+	let newLine = 0;
+	let inHunk = false;
+	let pendingDel: Array<{ num: number; text: string }> = [];
+	let pendingAdd: Array<{ num: number; text: string }> = [];
+
+	const flushPair = () => {
+		const count = Math.max(pendingDel.length, pendingAdd.length);
+		for (let i = 0; i < count; i++) {
+			const d = pendingDel[i];
+			const a = pendingAdd[i];
+			const left = d ? formatHalf(d.num, "-", d.text, RED) : formatHalf(undefined, " ", undefined, "");
+			const right = a ? formatHalf(a.num, "+", a.text, GREEN) : formatHalf(undefined, " ", undefined, "");
+			lines.push(`${left}${divider}${right}`);
+		}
+		pendingDel = [];
+		pendingAdd = [];
+	};
+
+	for (const raw of rawLines) {
+		if (raw.startsWith("diff --git ")) {
+			flushPair();
+			inHunk = false;
+			sectionLines.push({ line: baseLineOffset + lines.length, label: extractDiffFilePath(raw) });
+			lines.push(colorizeDiffLine(raw));
+			continue;
+		}
+		if (
+			raw.startsWith("index ") ||
+			raw.startsWith("new file ") ||
+			raw.startsWith("deleted file ") ||
+			raw.startsWith("similarity ") ||
+			raw.startsWith("rename ") ||
+			raw.startsWith("Binary files ") ||
+			raw.startsWith("--- ") ||
+			raw.startsWith("+++ ")
+		) {
+			flushPair();
+			lines.push(colorizeDiffLine(raw));
+			continue;
+		}
+		if (raw.startsWith("@@ ")) {
+			flushPair();
+			inHunk = true;
+			const hunkMatch = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+			if (hunkMatch) {
+				oldLine = Number(hunkMatch[1]);
+				newLine = Number(hunkMatch[2]);
+			}
+			lines.push(colorizeDiffLine(raw));
+			continue;
+		}
+		if (!inHunk) {
+			lines.push(colorizeDiffLine(raw));
+			continue;
+		}
+		if (raw.startsWith("-")) {
+			pendingDel.push({ num: oldLine++, text: raw.slice(1) });
+			continue;
+		}
+		if (raw.startsWith("+")) {
+			pendingAdd.push({ num: newLine++, text: raw.slice(1) });
+			continue;
+		}
+		if (raw.startsWith("\\")) {
+			flushPair();
+			lines.push(`${DIM}${raw}${RESET}`);
+			continue;
+		}
+		flushPair();
+		const body = raw.startsWith(" ") ? raw.slice(1) : raw;
+		const left = formatHalf(oldLine++, " ", body, FG_TEXT);
+		const right = formatHalf(newLine++, " ", body, FG_TEXT);
+		lines.push(`${left}${divider}${right}`);
+	}
+	flushPair();
+	return { lines, sectionLines };
+}
+
 export function renderDetailPane(
 	row: PrSummaryRow | undefined,
 	detail: DetailSnapshot | undefined,
@@ -371,17 +493,60 @@ export function renderDetailPane(
 							),
 						]
 					: [];
-			const extraStatLines =
-				isPush && detail.agentChanges?.diffStat
-					? ["", `${BOLD}Changed files in worktree:${RESET}`, ...detail.agentChanges.diffStat.split("\n").map((l) => `  ${DIM}${l}${RESET}`)]
-					: [];
-			const bodyLines = [
-				...renderMarkdownLines(a.body, cols - 3, { indent: "  " }),
-				...inlineCommentLines,
-				...extraStatLines,
-			];
+			const extraStatLines: string[] = [];
+			const pushSectionLines: DetailSectionMarker[] = [];
+			if (isPush) {
+				const ac = detail.agentChanges;
+				if (!ac) {
+					extraStatLines.push("", `${DIM}Loading worktree diff preview... (press 4/D to inspect full diff)${RESET}`);
+				} else {
+					if (ac.localCommits.length > 0) {
+						extraStatLines.push("", `${YELLOW}${BOLD}Local unpushed commits (${ac.localCommits.length}):${RESET}`);
+						for (const c of ac.localCommits) {
+							extraStatLines.push(`  ${YELLOW}${c.sha.slice(0, 8)}${RESET} ${c.subject}`);
+						}
+					}
+					if (ac.diffStat) {
+						extraStatLines.push("", `${BOLD}Changed files in worktree:${RESET}`);
+						for (const l of ac.diffStat.split("\n")) {
+							extraStatLines.push(`  ${DIM}${l}${RESET}`);
+						}
+					}
+					if (ac.diff.trim().length > 0) {
+						const MAX_PREVIEW_LINES = 200;
+						const allDiffLines = ac.diff.split("\n");
+						const shownDiffLines = allDiffLines.slice(0, MAX_PREVIEW_LINES);
+						extraStatLines.push(
+							"",
+							`${CYAN}${BOLD}Inline push diff preview${RESET}  ${DIM}({/}: jump file · 4/D: full Changes tab)${RESET}`,
+							`${FG_BORDER}${"─".repeat(Math.min(72, cols - 2))}${RESET}`,
+						);
+						for (const rawDiffLine of shownDiffLines) {
+							if (rawDiffLine.startsWith("diff --git ")) {
+								pushSectionLines.push({
+									line: extraStatLines.length,
+									label: extractDiffFilePath(rawDiffLine),
+								});
+							}
+							extraStatLines.push(`  ${colorizeDiffLine(rawDiffLine)}`);
+						}
+						if (allDiffLines.length > MAX_PREVIEW_LINES) {
+							extraStatLines.push(
+								`  ${YELLOW}${DIM}... (+${allDiffLines.length - MAX_PREVIEW_LINES} more diff lines — press 4 or D to view full diff)${RESET}`,
+							);
+						}
+					}
+				}
+			}
+			const mdBodyLines = renderMarkdownLines(a.body, cols - 3, { indent: "  " });
+			const baseOffset = mdBodyLines.length + inlineCommentLines.length;
+			const adjustedSections: DetailSectionMarker[] = pushSectionLines.map((s) => ({
+				line: baseOffset + s.line,
+				label: s.label,
+			}));
+			const bodyLines = [...mdBodyLines, ...inlineCommentLines, ...extraStatLines];
 			const matchLines = collectMatchLines(bodyLines, detailNav?.searchQuery);
-			detailNav?.onLinesMeta?.({ matchLines, sectionLines: [] });
+			detailNav?.onLinesMeta?.({ matchLines, sectionLines: adjustedSections });
 			const viewportRows = Math.max(1, contentHeight - 3);
 			const maxOffset = Math.max(0, bodyLines.length - viewportRows);
 			const offset = Math.min(textScrollOffset, maxOffset);
@@ -397,6 +562,7 @@ export function renderDetailPane(
 		const changes = detail.agentChanges;
 		const prDiff = detail.prDiff;
 		const sectionLines: DetailSectionMarker[] = [];
+		const diffLayout = detailNav?.diffLayout ?? "unified";
 		const prPill =
 			changesSubMode === "pr-diff" ? `${BG_PILL_ACTIVE}${FG_TEXT}${BOLD} PR Diff ${RESET}` : `${FG_MUTED}PR Diff${RESET}`;
 		const agentCountBadge = changes?.hasChanges ? ` ${BRIGHT_GREEN}●${RESET}` : "";
@@ -404,9 +570,28 @@ export function renderDetailPane(
 			changesSubMode === "agent-edits"
 				? `${BG_PILL_ACTIVE}${FG_TEXT}${BOLD} Agent Edits ${RESET}${agentCountBadge}`
 				: `${FG_MUTED}Agent Edits${RESET}${agentCountBadge}`;
+		const layoutPill =
+			diffLayout === "side-by-side"
+				? `${BG_PILL_ACTIVE}${CYAN}${BOLD} Side-by-Side ${RESET}`
+				: `${FG_MUTED}Unified${RESET}`;
 		const diffLines: string[] = [
-			`${prPill}  ${agentPill}   ${DIM}('v': switch · {/}: prev/next file · '/': search · PgUp/PgDn: scroll)${RESET}`,
+			`${prPill}  ${agentPill}  ${FG_BORDER}│${RESET}  ${layoutPill}   ${DIM}('v': PR/agent · 'w': split/unified · {/}: file · '/': search)${RESET}`,
 		];
+
+		const appendFormattedDiff = (rawDiff: string) => {
+			if (diffLayout === "side-by-side") {
+				const rendered = renderSideBySideDiffLines(rawDiff, Math.max(20, cols - 2), diffLines.length);
+				diffLines.push(...rendered.lines);
+				sectionLines.push(...rendered.sectionLines);
+				return;
+			}
+			for (const rawLine of rawDiff.split("\n")) {
+				if (rawLine.startsWith("diff --git ")) {
+					sectionLines.push({ line: diffLines.length, label: extractDiffFilePath(rawLine) });
+				}
+				diffLines.push(colorizeDiffLine(rawLine));
+			}
+		};
 
 		if (changesSubMode === "pr-diff") {
 			if (!prDiff) {
@@ -439,12 +624,7 @@ export function renderDetailPane(
 				}
 				if (prDiff.diff.trim().length > 0) {
 					diffLines.push(`${DIM}${"─".repeat(Math.min(60, cols - 2))}${RESET}`);
-					for (const rawLine of prDiff.diff.split("\n")) {
-						if (rawLine.startsWith("diff --git ")) {
-							sectionLines.push({ line: diffLines.length, label: extractDiffFilePath(rawLine) });
-						}
-						diffLines.push(colorizeDiffLine(rawLine));
-					}
+					appendFormattedDiff(prDiff.diff);
 				} else if (!row.ref.worktreePath) {
 					diffLines.push(`${DIM}No local worktree yet (queued PR). Press 'r' to start review and checkout worktree.${RESET}`);
 				} else {
@@ -476,12 +656,7 @@ export function renderDetailPane(
 			}
 			if (changes.hasChanges && changes.diff.trim().length > 0) {
 				diffLines.push(`${DIM}${"─".repeat(Math.min(50, cols - 2))}${RESET}`);
-				for (const rawLine of changes.diff.split("\n")) {
-					if (rawLine.startsWith("diff --git ")) {
-						sectionLines.push({ line: diffLines.length, label: extractDiffFilePath(rawLine) });
-					}
-					diffLines.push(colorizeDiffLine(rawLine));
-				}
+				appendFormattedDiff(changes.diff);
 			} else if (!changes.note) {
 				diffLines.push(`${DIM}Working tree matches PR HEAD (${row.ref.headSha.slice(0, 8)}).${RESET}`);
 			}

@@ -191,9 +191,9 @@ max_tokens = 16384
 The TUI uses a dark-slate theme with rounded panels, keycap legends, and an automatic **side-by-side split-pane layout** on wide terminals (PR table + live preview, and PR queue sidebar + 6-tab inspector; press **`z`** anytime to zoom full-width). On `Enter`, switch into the 6-tab PR inspector (with styled ANSI Markdown in findings, drafts, transcripts, comments, and Fork modals, plus live in-tab search `/`, section jumping `{`/`}`, and cursor-editable inline prompts):
 
 1. **`1:Findings`** — Structured findings & inline Q&A (`Enter`/`w` reply, `D` jump to file in `4:Changes`, `O` open `file:line` in editor, `y` copy Markdown, `P` draft focused GitHub comment, `d` cycle status)
-2. **`2:Approval`** — Parked GitHub review or git push preview (`a` approve, `e` edit in `$EDITOR`, `x` reject, `y` copy draft)
+2. **`2:Approval`** — Parked GitHub review or git push preview with inline push diff preview (`a` approve, `e` edit in `$EDITOR`, `x` reject, `y` copy draft)
 3. **`3:Live`** — Streaming agent thinking, active tool calls, and conversation transcript (`{`/`}` jump messages)
-4. **`4:Changes`** — Full colorized PR diff (`base..head`, omitting lockfiles) and local agent edits (`v` toggles between **PR Diff** and **Agent Edits**, `{`/`}` jump files)
+4. **`4:Changes`** — Full colorized PR diff (`base..head`, omitting lockfiles) and local agent edits (`v` toggle **PR Diff** / **Agent Edits**, `w` toggle **Unified** / **Side-by-Side** diff, `!` open interactive worktree shell, `{`/`}` jump files)
 5. **`5:CI`** — Check statuses and failing GitHub Actions logs (`i` refresh, `w` ask agent to fix CI, `{`/`}` jump checks)
 6. **`6:Comments`** — Selectable GitHub issue comments, reviews, and inline threads with resolved/outdated status (`↑`/`↓` select, `w` address with agent, `R` reply on GitHub, `d` resolve/unresolve thread, `D` jump to diff, `O` open in editor, `6` refresh)
 

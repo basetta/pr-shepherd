@@ -9,6 +9,7 @@ import type { UpdateCheckResult } from "../update-check.ts";
 export type ViewMode = "table" | "detail" | "models" | "agents" | "events";
 export type DetailTab = "findings" | "draft" | "transcript" | "changes" | "ci" | "comments";
 export type ChangesSubMode = "pr-diff" | "agent-edits";
+export type DiffLayoutMode = "unified" | "side-by-side";
 export type FilterMode = "all" | "attention" | "active" | "ci-fail" | "ready" | "human" | "bots" | "mine" | "requested";
 export type StatusFilterMode = "all" | "working" | "approval" | "reviewing" | "reviewed" | "approved" | "queued";
 export type SortMode = "default" | "updated" | "oldest" | "newest" | "findings" | "status";
@@ -78,6 +79,7 @@ export interface DetailNavState {
 	readonly searchQuery?: string;
 	readonly activeMatchLine?: number;
 	readonly selectedCommentIndex?: number;
+	readonly diffLayout?: DiffLayoutMode;
 	readonly onLinesMeta?: (meta: DetailLinesMeta) => void;
 }
 
@@ -116,4 +118,5 @@ export interface RunTuiOptions {
 	readonly updateCheck?: Promise<UpdateCheckResult | undefined>;
 	readonly input?: NodeJS.ReadStream;
 	readonly output?: NodeJS.WriteStream;
+	readonly spawnShell?: (worktreePath: string, prKey: string) => { readonly status?: number | null; readonly error?: Error };
 }

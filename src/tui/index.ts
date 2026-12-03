@@ -75,6 +75,7 @@ import {
 	type DetailLinesMeta,
 	type DetailSnapshot,
 	type DetailTab,
+	type DiffLayoutMode,
 	type EventLogEntry,
 	type FilterMode,
 	type InputPromptState,
@@ -149,6 +150,7 @@ export {
 	type DetailSectionMarker,
 	type DetailSnapshot,
 	type DetailTab,
+	type DiffLayoutMode,
 	type EventLogEntry,
 	type FilterMode,
 	type InputPromptState,
@@ -159,7 +161,7 @@ export {
 	type ViewMode,
 } from "./types.ts";
 export { filterAgentRows, renderAgentsPane } from "./views/agents.ts";
-export { renderDetailPane } from "./views/detail.ts";
+export { renderDetailPane, renderSideBySideDiffLines } from "./views/detail.ts";
 export {
 	compositeFloatingBox,
 	renderEventsPane,
@@ -194,6 +196,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let mode: ViewMode = "table";
 	let detailTab: DetailTab = "findings";
 	let changesSubMode: ChangesSubMode = "pr-diff";
+	let diffLayout: DiffLayoutMode = "unified";
 	let filterMode: FilterMode = "all";
 	let statusFilter: StatusFilterMode = "all";
 	let repoFilter: string | undefined;
@@ -1182,6 +1185,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					searchQuery: detailSearchQuery,
 					activeMatchLine,
 					selectedCommentIndex,
+					diffLayout,
 					onLinesMeta: (meta) => {
 						lastDetailLinesMeta = meta;
 						if (pendingDiffJumpFile && detailTab === "changes" && meta.sectionLines.length > 0) {
@@ -1424,6 +1428,58 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			? `${RED}Editor error: ${editorErr}${RESET}`
 			: `${GREEN}Closed ${invocation.label} (${displayLabel}).${RESET}`;
 		render();
+	};
+
+	const openWorktreeShell = (worktreePath: string, prKey: string) => {
+		if (input.isTTY) input.setRawMode(false);
+		output.write(`${ESC}[?25h${ESC}[?1049l`);
+		let shellErr: string | undefined;
+		try {
+			if (options.spawnShell) {
+				const res = options.spawnShell(worktreePath, prKey);
+				if (res.error) shellErr = res.error.message;
+				else if (res.status !== 0 && res.status !== null && res.status !== undefined) {
+					shellErr = `shell exited with status ${res.status}`;
+				}
+			} else {
+				const shellBin =
+					process.platform === "win32"
+						? process.env.ComSpec?.trim() || "cmd.exe"
+						: process.env.SHELL?.trim() || "/bin/sh";
+				output.write(
+					`\n${CYAN}${BOLD}PR Shepherd${RESET} — interactive shell in ${BOLD}${prKey}${RESET} (${worktreePath})\n${DIM}Type 'exit' or press Ctrl+D to return to PR Shepherd.${RESET}\n\n`,
+				);
+				const res = spawnSync(shellBin, [], {
+					cwd: worktreePath,
+					stdio: "inherit",
+					env: {
+						...process.env,
+						PR_SHEPHERD_PR_KEY: prKey,
+						PR_SHEPHERD_WORKTREE: worktreePath,
+					},
+				});
+				if (res.error) shellErr = res.error.message;
+				else if (res.status !== 0 && res.status !== null) {
+					shellErr = `${path.basename(shellBin)} exited with status ${res.status}`;
+				}
+			}
+		} catch (e) {
+			shellErr = e instanceof Error ? e.message : String(e);
+		} finally {
+			output.write(`${ESC}[?1049h${ESC}[?25l`);
+			if (input.isTTY) input.setRawMode(true);
+			input.resume();
+		}
+
+		statusMessage = shellErr
+			? `${YELLOW}Shell returned (${prKey}): ${shellErr}${RESET}`
+			: `${GREEN}Returned from shell in ${prKey}.${RESET}`;
+		render();
+		void refreshData();
+		void refreshWorktreeChanges(prKey);
+		if (mode === "detail" && detailTab === "changes" && changesSubMode === "pr-diff") {
+			void refreshPrDiff(prKey);
+		}
 	};
 
 	const editPendingApprovalInEditor = (pending: PendingApproval) => {
@@ -2676,6 +2732,15 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						else void refreshWorktreeChanges(current?.ref.key);
 						return;
 					}
+					if (str === "w" && detailTab === "changes") {
+						diffLayout = diffLayout === "unified" ? "side-by-side" : "unified";
+						statusMessage =
+							diffLayout === "side-by-side"
+								? `${CYAN}Diff layout: Side-by-Side${RESET}`
+								: `${CYAN}Diff layout: Unified${RESET}`;
+						render();
+						return;
+					}
 					if (str === "5") {
 						detailTab = "ci";
 						textScrollOffset = 0;
@@ -3045,6 +3110,17 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						statusMessage = `${YELLOW}Open a file-anchored finding in 1:Findings with O (or set PR_SHEPHERD_EDITOR=cursor to open the worktree folder).${RESET}`;
 						render();
 					}
+					return;
+				}
+
+				if (str === "!") {
+					const worktreePath = current.state?.worktreePath || current.ref.worktreePath;
+					if (!worktreePath || !fs.existsSync(worktreePath)) {
+						statusMessage = `${YELLOW}Worktree not prepared yet for ${current.ref.key} — start a review first (r).${RESET}`;
+						render();
+						return;
+					}
+					openWorktreeShell(worktreePath, current.ref.key);
 					return;
 				}
 

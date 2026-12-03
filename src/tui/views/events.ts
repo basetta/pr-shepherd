@@ -157,9 +157,9 @@ const RIGHT_HELP_SECTIONS: readonly HelpSection[] = [
 			{ key: "[ / ]", desc: "Previous / Next PR (stays in inspector)" },
 			{ key: "/  n / N", desc: "Search inside active tab (next / prev)" },
 			{ key: "{ / }", desc: "Jump prev / next file, check, or entry" },
-			{ key: "Enter / w", desc: "Answer finding (Tab 1) or address comment (Tab 6)", accent: "green" },
+			{ key: "Enter / w", desc: "Answer finding (1), split diff (4), fix CI (5), address (6)", accent: "green" },
 			{ key: "R / d", desc: "Reply on GH (Tab 6) / Status or resolve thread" },
-			{ key: "O / D", desc: "Open file:line in editor / Jump to file diff" },
+			{ key: "O / ! / D", desc: "Open in editor / Worktree shell / Jump to file diff" },
 			{ key: "y / Y", desc: "Copy finding/comment/draft/URL / Full Markdown" },
 			{ key: "e / v / i / 6", desc: "Edit draft / Diff mode / CI / Comments" },
 		],
@@ -650,6 +650,8 @@ export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boo
 					: tab === "changes"
 						? [
 								{ key: "v", label: "PR/agent" },
+								{ key: "w", label: "split diff", accent: CYAN },
+								{ key: "!", label: "shell" },
 								{ key: "{/}", label: "file" },
 								{ key: "/", label: "find" },
 							]
