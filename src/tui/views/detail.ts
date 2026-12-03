@@ -21,17 +21,50 @@ import {
 	formatSeverity,
 	formatTokens,
 	GREEN,
+	highlightSearchMatches,
 	INVERSE,
 	MAGENTA,
 	padRight,
 	RED,
 	RESET,
+	stripAnsi,
 	truncateAnsi,
 	truncatePlain,
 	wrapText,
 	YELLOW,
 } from "../ansi.ts";
-import type { ChangesSubMode, DetailSnapshot, DetailTab } from "../types.ts";
+import { renderMarkdownLines } from "../markdown.ts";
+import type { ChangesSubMode, DetailNavState, DetailSectionMarker, DetailSnapshot, DetailTab } from "../types.ts";
+
+function collectMatchLines(lines: readonly string[], query: string | undefined): number[] {
+	const needle = query?.trim().toLowerCase();
+	if (!needle) return [];
+	const matches: number[] = [];
+	for (let i = 0; i < lines.length; i++) {
+		if (stripAnsi(lines[i]!).toLowerCase().includes(needle)) {
+			matches.push(i);
+		}
+	}
+	return matches;
+}
+
+function applySearchHighlight(
+	line: string,
+	lineIdx: number,
+	query: string | undefined,
+	activeMatchLine: number | undefined,
+	cols: number,
+	prefix = " ",
+): string {
+	const styled = query?.trim() ? highlightSearchMatches(line, query) : line;
+	const marker = activeMatchLine === lineIdx ? `${YELLOW}${BOLD}▶${RESET}` : prefix;
+	return truncateAnsi(`${marker}${styled}`, cols);
+}
+
+function extractDiffFilePath(rawLine: string): string {
+	const match = rawLine.match(/^diff --git a\/(.+?) b\/(.+)$/);
+	return match?.[2] ?? rawLine.slice("diff --git ".length).trim();
+}
 
 export function renderDetailPane(
 	row: PrSummaryRow | undefined,
@@ -49,6 +82,7 @@ export function renderDetailPane(
 	setFindingScroll: (next: number) => void,
 	setTextScroll?: (next: number) => void,
 	changesSubMode: ChangesSubMode = "pr-diff",
+	detailNav?: DetailNavState,
 ): string[] {
 	const lines: string[] = [];
 	if (!row || !detail) {
@@ -156,7 +190,10 @@ export function renderDetailPane(
 				? ` ${MAGENTA}${BOLD}${tab6Label}${RESET} `
 				: ` ${DIM}${tab6Label}${RESET} `;
 
-	lines.push(truncateAnsi(` ${tab1} ${tab2} ${tab3} ${tab4} ${tab5} ${tab6}`, cols));
+	const searchChip = detailNav?.searchQuery?.trim()
+		? `  ${YELLOW}${BOLD}[/${detailNav.searchQuery.trim()}]${RESET}`
+		: "";
+	lines.push(truncateAnsi(` ${tab1} ${tab2} ${tab3} ${tab4} ${tab5} ${tab6}${searchChip}`, cols));
 	lines.push(`${DIM}${"─".repeat(cols)}${RESET}`);
 
 	if (isWorkingNow) {
@@ -253,15 +290,7 @@ export function renderDetailPane(
 			}
 			if (active.agentResponse) {
 				bodyLines.push(`  ${CYAN}${BOLD}Agent reply:${RESET}`);
-				for (const rawLine of active.agentResponse.split("\n")) {
-					if (rawLine.trim().length === 0) {
-						bodyLines.push("");
-						continue;
-					}
-					for (const w of wrapText(rawLine, cols - 5)) {
-						bodyLines.push(`    ${w}`);
-					}
-				}
+				bodyLines.push(...renderMarkdownLines(active.agentResponse, cols - 2, { indent: "    " }));
 			} else if (active.userResponse && isWorkingNow) {
 				bodyLines.push(`  ${CYAN}${BOLD}Agent reply:${RESET} ${CYAN}${spin} Thinking...${RESET}`);
 			}
@@ -269,11 +298,10 @@ export function renderDetailPane(
 				bodyLines.push("");
 				bodyLines.push(`  ${DIM}${BOLD}Finding details:${RESET}`);
 			}
-			for (const rawLine of active.details.split("\n")) {
-				for (const w of wrapText(rawLine, cols - 3)) {
-					bodyLines.push(hasReplyThread ? `  ${DIM}${w}${RESET}` : `  ${w}`);
-				}
-			}
+			bodyLines.push(...renderMarkdownLines(active.details, cols - 2, { indent: "  ", dimBase: hasReplyThread }));
+
+			const matchLines = collectMatchLines(bodyLines, detailNav?.searchQuery);
+			detailNav?.onLinesMeta?.({ matchLines, sectionLines: [] });
 
 			const availableBodyRows = Math.max(1, detailBoxHeight - 1);
 			const needsScroll = bodyLines.length > availableBodyRows;
@@ -281,22 +309,28 @@ export function renderDetailPane(
 			const maxOffset = Math.max(0, bodyLines.length - visibleBodyRows);
 			const offset = Math.min(textScrollOffset, maxOffset);
 			setTextScroll?.(offset);
-			for (const line of bodyLines.slice(offset, offset + visibleBodyRows)) {
-				lines.push(truncateAnsi(line, cols));
+			for (let i = 0; i < visibleBodyRows && offset + i < bodyLines.length; i++) {
+				const lineIdx = offset + i;
+				lines.push(
+					applySearchHighlight(bodyLines[lineIdx]!, lineIdx, detailNav?.searchQuery, detailNav?.activeMatchLine, cols, ""),
+				);
 			}
 			if (needsScroll) {
 				const end = Math.min(bodyLines.length, offset + visibleBodyRows);
 				const moreBelow = bodyLines.length - end;
 				const scrollHint =
 					moreBelow > 0
-						? `  ${DIM}↓ ${moreBelow} more line(s) (${offset + 1}-${end}/${bodyLines.length}) · Space/PgDn or [ / ] to scroll · 3:transcript${RESET}`
-						: `  ${DIM}↑ end (${offset + 1}-${end}/${bodyLines.length}) · u/PgUp or [ / ] to scroll up · 3:transcript${RESET}`;
+						? `  ${DIM}↓ ${moreBelow} more line(s) (${offset + 1}-${end}/${bodyLines.length}) · Space/PgDn or Ctrl+D/U to scroll · [/]: PR · 3:transcript${RESET}`
+						: `  ${DIM}↑ end (${offset + 1}-${end}/${bodyLines.length}) · u/PgUp or Ctrl+U to scroll up · [/]: PR · 3:transcript${RESET}`;
 				lines.push(truncateAnsi(scrollHint, cols));
 			}
+		} else {
+			detailNav?.onLinesMeta?.({ matchLines: [], sectionLines: [] });
 		}
 	} else if (tab === "draft") {
 		if (!detail.pendingApproval) {
 			setTextScroll?.(0);
+			detailNav?.onLinesMeta?.({ matchLines: [], sectionLines: [] });
 			lines.push(` ${DIM}No review or git push is currently awaiting approval for this PR.${RESET}`);
 		} else {
 			const a = detail.pendingApproval;
@@ -321,27 +355,38 @@ export function renderDetailPane(
 				!isPush && a.inlineComments && a.inlineComments.length > 0
 					? [
 							"",
-							`Inline comments (${a.inlineComments.length}):`,
-							...a.inlineComments.map((c) => `  • ${c.path}:${c.line} — ${c.body.replace(/\s+/g, " ")}`),
+							`${BOLD}Inline comments (${a.inlineComments.length}):${RESET}`,
+							...a.inlineComments.flatMap((c) =>
+								wrapText(`  • ${c.path}:${c.line} — ${c.body.replace(/\s+/g, " ")}`, cols - 3),
+							),
 						]
 					: [];
 			const extraStatLines =
 				isPush && detail.agentChanges?.diffStat
-					? ["", "Changed files in worktree:", ...detail.agentChanges.diffStat.split("\n")]
+					? ["", `${BOLD}Changed files in worktree:${RESET}`, ...detail.agentChanges.diffStat.split("\n").map((l) => `  ${DIM}${l}${RESET}`)]
 					: [];
-			const bodyLines = [...a.body.split("\n"), ...inlineCommentLines, ...extraStatLines].flatMap((line) =>
-				wrapText(line, cols - 3),
-			);
-			const maxOffset = Math.max(0, bodyLines.length - Math.max(1, contentHeight - 3));
+			const bodyLines = [
+				...renderMarkdownLines(a.body, cols - 3, { indent: "  " }),
+				...inlineCommentLines,
+				...extraStatLines,
+			];
+			const matchLines = collectMatchLines(bodyLines, detailNav?.searchQuery);
+			detailNav?.onLinesMeta?.({ matchLines, sectionLines: [] });
+			const viewportRows = Math.max(1, contentHeight - 3);
+			const maxOffset = Math.max(0, bodyLines.length - viewportRows);
 			const offset = Math.min(textScrollOffset, maxOffset);
 			setTextScroll?.(offset);
-			for (const b of bodyLines.slice(offset, offset + Math.max(1, contentHeight - 3))) {
-				lines.push(`  ${b}`);
+			for (let i = 0; i < viewportRows && offset + i < bodyLines.length; i++) {
+				const lineIdx = offset + i;
+				lines.push(
+					applySearchHighlight(bodyLines[lineIdx]!, lineIdx, detailNav?.searchQuery, detailNav?.activeMatchLine, cols, ""),
+				);
 			}
 		}
 	} else if (tab === "changes") {
 		const changes = detail.agentChanges;
 		const prDiff = detail.prDiff;
+		const sectionLines: DetailSectionMarker[] = [];
 		const prPill =
 			changesSubMode === "pr-diff" ? `${INVERSE}${BOLD} PR Diff ${RESET}` : `${DIM}PR Diff${RESET}`;
 		const agentCountBadge = changes?.hasChanges ? ` ${BRIGHT_GREEN}●${RESET}` : "";
@@ -350,7 +395,7 @@ export function renderDetailPane(
 				? `${INVERSE}${BOLD} Agent Edits ${RESET}${agentCountBadge}`
 				: `${DIM}Agent Edits${RESET}${agentCountBadge}`;
 		const diffLines: string[] = [
-			`${prPill}  ${agentPill}   ${DIM}(press 'v' to switch · PgUp/PgDn to scroll)${RESET}`,
+			`${prPill}  ${agentPill}   ${DIM}('v': switch · {/}: prev/next file · '/': search · PgUp/PgDn: scroll)${RESET}`,
 		];
 
 		if (changesSubMode === "pr-diff") {
@@ -385,6 +430,9 @@ export function renderDetailPane(
 				if (prDiff.diff.trim().length > 0) {
 					diffLines.push(`${DIM}${"─".repeat(Math.min(60, cols - 2))}${RESET}`);
 					for (const rawLine of prDiff.diff.split("\n")) {
+						if (rawLine.startsWith("diff --git ")) {
+							sectionLines.push({ line: diffLines.length, label: extractDiffFilePath(rawLine) });
+						}
 						diffLines.push(colorizeDiffLine(rawLine));
 					}
 				} else if (!row.ref.worktreePath) {
@@ -419,21 +467,30 @@ export function renderDetailPane(
 			if (changes.hasChanges && changes.diff.trim().length > 0) {
 				diffLines.push(`${DIM}${"─".repeat(Math.min(50, cols - 2))}${RESET}`);
 				for (const rawLine of changes.diff.split("\n")) {
+					if (rawLine.startsWith("diff --git ")) {
+						sectionLines.push({ line: diffLines.length, label: extractDiffFilePath(rawLine) });
+					}
 					diffLines.push(colorizeDiffLine(rawLine));
 				}
 			} else if (!changes.note) {
 				diffLines.push(`${DIM}Working tree matches PR HEAD (${row.ref.headSha.slice(0, 8)}).${RESET}`);
 			}
 		}
+		const matchLines = collectMatchLines(diffLines, detailNav?.searchQuery);
+		detailNav?.onLinesMeta?.({ matchLines, sectionLines });
 		const maxOffset = Math.max(0, diffLines.length - contentHeight);
 		const offset = Math.min(textScrollOffset, maxOffset);
 		setTextScroll?.(offset);
-		for (const dl of diffLines.slice(offset, offset + contentHeight)) {
-			lines.push(` ${truncateAnsi(dl, cols - 1)}`);
+		for (let i = 0; i < contentHeight && offset + i < diffLines.length; i++) {
+			const lineIdx = offset + i;
+			lines.push(
+				applySearchHighlight(diffLines[lineIdx]!, lineIdx, detailNav?.searchQuery, detailNav?.activeMatchLine, cols, " "),
+			);
 		}
 	} else if (tab === "ci") {
 		const ci = detail.ciStatus;
 		const ciLines: string[] = [];
+		const sectionLines: DetailSectionMarker[] = [];
 		if (!ci) {
 			ciLines.push(`${DIM}No detailed CI checks loaded yet. Press ${BOLD}i${RESET}${DIM} to fetch checks & failure logs.${RESET}`);
 			if (row.ref.ciOverall === "fail" && row.ref.ciFailedNames?.length) {
@@ -452,8 +509,8 @@ export function renderDetailPane(
 			ciLines.push(`${overallBadge}  ${DIM}fetched ${fetchedStr}${RESET}`);
 			ciLines.push(
 				ci.failed > 0
-					? `${DIM}Press ${BOLD}i${RESET}${DIM} to refresh logs   ${CYAN}${BOLD}w${RESET}${DIM}: ask agent to diagnose & fix CI failure   PgUp/PgDn: scroll${RESET}`
-					: `${DIM}Press ${BOLD}i${RESET}${DIM} to refresh checks${RESET}`,
+					? `${DIM}'i': refresh   ${CYAN}${BOLD}'w'${RESET}${DIM}: fix CI   {/}: prev/next check   '/': search   PgUp/PgDn: scroll${RESET}`
+					: `${DIM}'i': refresh   {/}: prev/next check   '/': search${RESET}`,
 			);
 			if (ci.error) ciLines.push(`${YELLOW}${ci.error}${RESET}`);
 			ciLines.push(`${DIM}${"─".repeat(Math.min(60, cols - 2))}${RESET}`);
@@ -462,6 +519,7 @@ export function renderDetailPane(
 				ciLines.push(`${DIM}No CI checks reported on this PR.${RESET}`);
 			} else {
 				for (const check of ci.checks) {
+					sectionLines.push({ line: ciLines.length, label: check.name });
 					const icon =
 						check.bucket === "fail"
 							? `${RED}${BOLD}✗ FAIL${RESET}`
@@ -494,14 +552,20 @@ export function renderDetailPane(
 				}
 			}
 		}
+		const matchLines = collectMatchLines(ciLines, detailNav?.searchQuery);
+		detailNav?.onLinesMeta?.({ matchLines, sectionLines });
 		const maxOffset = Math.max(0, ciLines.length - contentHeight);
 		const offset = Math.min(textScrollOffset, maxOffset);
 		setTextScroll?.(offset);
-		for (const cl of ciLines.slice(offset, offset + contentHeight)) {
-			lines.push(` ${truncateAnsi(cl, cols - 1)}`);
+		for (let i = 0; i < contentHeight && offset + i < ciLines.length; i++) {
+			const lineIdx = offset + i;
+			lines.push(
+				applySearchHighlight(ciLines[lineIdx]!, lineIdx, detailNav?.searchQuery, detailNav?.activeMatchLine, cols, " "),
+			);
 		}
 	} else if (tab === "transcript") {
 		const streamLines: string[] = [];
+		const sectionLines: DetailSectionMarker[] = [];
 		const live = detail.live;
 		if (!isWorkingNow) {
 			if (detail.pendingApproval) {
@@ -560,7 +624,7 @@ export function renderDetailPane(
 		const partialText = partial ? extractAssistantText(partial) : "";
 		if (partialText) {
 			streamLines.push(`${CYAN}${BOLD}Streaming:${RESET}`);
-			streamLines.push(...wrapText(partialText, cols - 3));
+			streamLines.push(...renderMarkdownLines(partialText, cols - 3, { indent: "  " }));
 		}
 		if (live?.runFailure) {
 			streamLines.push(`${RED}Last run failure: ${live.runFailure.reason} ${live.runFailure.detail ?? ""}${RESET}`);
@@ -583,32 +647,40 @@ export function renderDetailPane(
 					streamLines.push(`${GREEN}✓${RESET} ${DIM}${msg.toolName ?? "tool"}${dur}${ts}:${RESET} ${DIM}${firstPreview}${RESET}`);
 				}
 			} else if (msg.role === "user") {
+				sectionLines.push({ line: streamLines.length, label: `you: ${truncatePlain(msg.text.replace(/\s+/g, " "), 36)}` });
 				streamLines.push(`${BLUE}${BOLD}you:${RESET}${ts}`);
 				for (const w of wrapText(msg.text, cols - 4)) streamLines.push(`  ${w}`);
 			} else {
+				sectionLines.push({ line: streamLines.length, label: `agent: ${truncatePlain(msg.text.replace(/\s+/g, " "), 36)}` });
 				streamLines.push(`${GREEN}${BOLD}agent:${RESET}${ts}`);
 				for (const rawLine of msg.text.split("\n")) {
 					if (rawLine.startsWith("→ ")) streamLines.push(`  ${CYAN}${rawLine}${RESET}`);
-					else for (const w of wrapText(rawLine, cols - 4)) streamLines.push(`  ${w}`);
+					else streamLines.push(...renderMarkdownLines(rawLine, cols - 3, { indent: "  " }));
 				}
 			}
 			streamLines.push("");
 		}
+		const matchLines = collectMatchLines(streamLines, detailNav?.searchQuery);
+		detailNav?.onLinesMeta?.({ matchLines, sectionLines });
 		const maxOffset = Math.max(0, streamLines.length - contentHeight);
 		const offset = Math.min(textScrollOffset, maxOffset);
 		setTextScroll?.(offset);
-		for (const l of streamLines.slice(offset, offset + contentHeight)) {
-			lines.push(` ${truncateAnsi(l, cols - 1)}`);
+		for (let i = 0; i < contentHeight && offset + i < streamLines.length; i++) {
+			const lineIdx = offset + i;
+			lines.push(
+				applySearchHighlight(streamLines[lineIdx]!, lineIdx, detailNav?.searchQuery, detailNav?.activeMatchLine, cols, " "),
+			);
 		}
 	} else if (tab === "comments") {
 		const snap = detail.commentsSnapshot;
 		const commentLines: string[] = [];
+		const sectionLines: DetailSectionMarker[] = [];
 		if (!snap) {
 			commentLines.push(`${DIM}Loading GitHub PR comments & review threads... (press '6' to refresh)${RESET}`);
 		} else {
 			const fetchedTs = new Date(snap.fetchedAt).toLocaleTimeString();
 			commentLines.push(
-				`${BOLD}GitHub PR Comments & Reviews${RESET}  ${DIM}(${snap.comments.length} item(s) · fetched ${fetchedTs} · press '6' to refresh, 'o' to open on GitHub)${RESET}`,
+				`${BOLD}GitHub PR Comments & Reviews${RESET}  ${DIM}(${snap.comments.length} item(s) · fetched ${fetchedTs} · '6': refresh · {/}: prev/next · '/': search · 'o': GitHub)${RESET}`,
 			);
 			if (snap.error) {
 				commentLines.push(`${RED}${snap.error}${RESET}`);
@@ -618,6 +690,10 @@ export function renderDetailPane(
 				commentLines.push(`${DIM}No comments or reviews on this PR yet.${RESET}`);
 			} else {
 				for (const entry of snap.comments) {
+					sectionLines.push({
+						line: commentLines.length,
+						label: `@${entry.author}${entry.path ? ` (${entry.path})` : ""}`,
+					});
 					const ts = entry.createdAt ? ` ${DIM}${new Date(entry.createdAt).toLocaleString()}${RESET}` : "";
 					if (entry.kind === "review") {
 						const stateColor =
@@ -638,18 +714,21 @@ export function renderDetailPane(
 					} else {
 						commentLines.push(`${BLUE}${BOLD}[COMMENT]${RESET} ${CYAN}@${entry.author}${RESET}${ts}`);
 					}
-					for (const wrapped of wrapText(entry.body, cols - 4)) {
-						commentLines.push(`  ${wrapped}`);
-					}
+					commentLines.push(...renderMarkdownLines(entry.body, cols - 3, { indent: "  " }));
 					commentLines.push("");
 				}
 			}
 		}
+		const matchLines = collectMatchLines(commentLines, detailNav?.searchQuery);
+		detailNav?.onLinesMeta?.({ matchLines, sectionLines });
 		const maxOffset = Math.max(0, commentLines.length - contentHeight);
 		const offset = Math.min(textScrollOffset, maxOffset);
 		setTextScroll?.(offset);
-		for (const cl of commentLines.slice(offset, offset + contentHeight)) {
-			lines.push(` ${truncateAnsi(cl, cols - 1)}`);
+		for (let i = 0; i < contentHeight && offset + i < commentLines.length; i++) {
+			const lineIdx = offset + i;
+			lines.push(
+				applySearchHighlight(commentLines[lineIdx]!, lineIdx, detailNav?.searchQuery, detailNav?.activeMatchLine, cols, " "),
+			);
 		}
 	}
 

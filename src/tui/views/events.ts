@@ -1,5 +1,6 @@
 import {
 	BOLD,
+	charDisplayWidth,
 	CYAN,
 	DIM,
 	GREEN,
@@ -11,6 +12,7 @@ import {
 	visibleLength,
 	YELLOW,
 } from "../ansi.ts";
+import { renderMarkdownLines } from "../markdown.ts";
 import type { DetailTab, EventLogEntry, ViewMode } from "../types.ts";
 
 export function renderEventsPane(
@@ -132,11 +134,12 @@ const RIGHT_HELP_SECTIONS: readonly HelpSection[] = [
 		entries: [
 			{ key: "Tab/S-Tab 1–6", desc: "Findings/Appr/Live/Changes/CI/Comments" },
 			{ key: "[ / ]", desc: "Previous / Next PR (stays in inspector)" },
+			{ key: "/  n / N", desc: "Search inside active tab (next / prev)" },
+			{ key: "{ / }", desc: "Jump prev / next file, check, or entry" },
 			{ key: "Enter / w", desc: "Answer or ask about finding (Tab 1)" },
-			{ key: "d / O", desc: "Finding status / Open file:line in editor" },
+			{ key: "d / O / D", desc: "Status / Open editor / Jump to diff" },
 			{ key: "y / Y", desc: "Copy finding/draft/URL / Full Markdown" },
-			{ key: "e / D / v", desc: "Edit draft / Changes / PR diff vs agent" },
-			{ key: "i / 6", desc: "CI logs (w fixes) / GitHub comments" },
+			{ key: "e / v / i / 6", desc: "Edit draft / Diff mode / CI / Comments" },
 		],
 	},
 	{
@@ -170,13 +173,6 @@ function padAnsiRight(text: string, width: number): string {
 	const clipped = truncateAnsi(text, width);
 	const rem = Math.max(0, width - visibleLength(clipped));
 	return `${clipped}${" ".repeat(rem)}`;
-}
-
-function charDisplayWidth(ch: string): number {
-	const cp = ch.codePointAt(0);
-	if (cp === undefined) return 0;
-	if (cp >= 0x1f300 && cp <= 0x1faff) return 2;
-	return 1;
 }
 
 function slicePlainColumns(plain: string, startCol: number, endCol: number, padToWidth: boolean): string {
@@ -329,6 +325,68 @@ export function renderHelpModal(options: HelpModalOptions): FloatingBox {
 	};
 }
 
+export interface TextModalOptions {
+	readonly title: string;
+	readonly subtitle?: string;
+	readonly markdown: string;
+	readonly cols: number;
+	readonly rows: number;
+	readonly scrollOffset?: number;
+	readonly setScrollOffset?: (next: number) => void;
+}
+
+export function renderTextModal(options: TextModalOptions): FloatingBox {
+	const { title, subtitle, markdown, cols, rows, setScrollOffset } = options;
+	const maxBoxWidth = cols >= 64 ? cols - 6 : Math.max(40, cols - 2);
+	const boxWidth = Math.min(110, maxBoxWidth);
+	const innerWidth = Math.max(32, boxWidth - 4);
+
+	const contentLines: string[] = [];
+	if (subtitle) {
+		contentLines.push(`${DIM}${truncateAnsi(subtitle, innerWidth)}${RESET}`);
+		contentLines.push(`${DIM}${"─".repeat(Math.min(innerWidth, 64))}${RESET}`);
+	}
+	contentLines.push(...renderMarkdownLines(markdown, innerWidth));
+
+	const maxBoxHeight = Math.max(8, Math.min(rows, contentLines.length + 4));
+	const viewport = Math.max(1, maxBoxHeight - 4);
+	const maxScroll = Math.max(0, contentLines.length - viewport);
+	const offset = Math.max(0, Math.min(options.scrollOffset ?? 0, maxScroll));
+	setScrollOffset?.(offset);
+	const visibleSlice = contentLines.slice(offset, offset + viewport);
+
+	const rawTopTitle = ` ${BOLD}${title}${RESET} `;
+	const topTitle = visibleLength(rawTopTitle) > boxWidth - 3 ? truncateAnsi(rawTopTitle, boxWidth - 3) : rawTopTitle;
+	const topFill = Math.max(0, boxWidth - 3 - visibleLength(topTitle));
+	const topBorder = `${CYAN}╭─${RESET}${topTitle}${CYAN}${"─".repeat(topFill)}╮${RESET}`;
+
+	const scrollHint =
+		maxScroll > 0
+			? `${YELLOW}↑/↓ scroll (${offset + 1}-${Math.min(contentLines.length, offset + viewport)}/${contentLines.length})${RESET} ${DIM}·${RESET} `
+			: "";
+	const rawBottomHint = ` ${scrollHint}${CYAN}y: copy${RESET} ${DIM}· Esc / Enter / q: close${RESET} `;
+	const bottomHint =
+		visibleLength(rawBottomHint) > boxWidth - 3 ? truncateAnsi(rawBottomHint, boxWidth - 3) : rawBottomHint;
+	const bottomFill = Math.max(0, boxWidth - 3 - visibleLength(bottomHint));
+	const bottomBorder = `${CYAN}╰─${RESET}${bottomHint}${CYAN}${"─".repeat(bottomFill)}╯${RESET}`;
+
+	const blankRow = `${CYAN}│${RESET} ${" ".repeat(innerWidth)} ${CYAN}│${RESET}`;
+	const lines: string[] = [topBorder, blankRow];
+	for (const line of visibleSlice) {
+		lines.push(`${CYAN}│${RESET} ${padAnsiRight(line, innerWidth)} ${CYAN}│${RESET}`);
+	}
+	while (lines.length < maxBoxHeight - 1) {
+		lines.push(blankRow);
+	}
+	lines.push(bottomBorder);
+
+	return {
+		lines,
+		width: boxWidth,
+		height: lines.length,
+	};
+}
+
 export function compositeFloatingBox(
 	backgroundLines: readonly string[],
 	box: FloatingBox,
@@ -390,15 +448,15 @@ export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boo
 	}
 	const extra =
 		tab === "findings"
-			? "Enter/w:answer  O:editor  y:copy  P:draft-gh  d:status  "
+			? "Enter/w:answer  D:diff  O:editor  y:copy  P:draft-gh  d:status  /:find  "
 			: tab === "draft" && hasApproval
-				? "e:edit($EDITOR)  y:copy  PgUp/PgDn:scroll  "
+				? "e:edit($EDITOR)  y:copy  /:find  PgUp/PgDn:scroll  "
 				: tab === "changes"
-					? "v:pr-diff/agent-edits  PgUp/PgDn:scroll  "
+					? "v:pr-diff/agent-edits  {/}:file  /:find  "
 					: tab === "ci"
-					? "i:refresh-ci  w:fix-ci  PgUp/PgDn:scroll  "
-					: tab === "comments"
-						? "6:refresh-comments  o:github  PgUp/PgDn:scroll  "
-						: "PgUp/PgDn:scroll  ";
+						? "i:refresh-ci  w:fix-ci  {/}:check  /:find  "
+						: tab === "comments"
+							? "6:refresh-comments  o:github  {/}:entry  /:find  "
+							: "{/}:msg  /:find  PgUp/PgDn:scroll  ";
 	return `${DIM}Esc:back  [/]:prev/next-PR  Tab/1-6:tabs  ${extra}U:rebase  G:merge  K:abort  X:reset  a:approve  ${hasApproval ? "x:reject  " : ""}s:steer  L:log  ?:help${RESET}`;
 }

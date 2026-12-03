@@ -41,6 +41,7 @@ export interface InputPromptState {
 		| "add-repo"
 		| "remove-repo"
 		| "search"
+		| "detail-search"
 		| "steer"
 		| "fork"
 		| "reject"
@@ -57,6 +58,30 @@ export interface InputPromptState {
 	readonly targetFindingId?: string;
 	readonly previousValue?: string;
 	value: string;
+	cursor?: number;
+}
+
+export interface DetailSectionMarker {
+	readonly line: number;
+	readonly label: string;
+}
+
+export interface DetailLinesMeta {
+	readonly matchLines: readonly number[];
+	readonly sectionLines: readonly DetailSectionMarker[];
+}
+
+export interface DetailNavState {
+	readonly searchQuery?: string;
+	readonly activeMatchLine?: number;
+	readonly onLinesMeta?: (meta: DetailLinesMeta) => void;
+}
+
+export interface TextModalState {
+	readonly title: string;
+	readonly subtitle?: string;
+	readonly rawText: string;
+	scrollOffset: number;
 }
 
 export interface DetailSnapshot {

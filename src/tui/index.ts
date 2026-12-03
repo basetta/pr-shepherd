@@ -49,7 +49,6 @@ import {
 	formatAge,
 	formatCost,
 	GREEN,
-	INVERSE,
 	RED,
 	RESET,
 	SPINNER_FRAMES,
@@ -60,10 +59,12 @@ import {
 	WHITE,
 	YELLOW,
 } from "./ansi.ts";
+import { applyPromptKey, renderInlinePromptLine } from "./prompt.ts";
 import {
 	nextThinkingLevel,
 	type AgentsFilterMode,
 	type ChangesSubMode,
+	type DetailLinesMeta,
 	type DetailSnapshot,
 	type DetailTab,
 	type EventLogEntry,
@@ -72,6 +73,7 @@ import {
 	type RunTuiOptions,
 	type SortMode,
 	type StatusFilterMode,
+	type TextModalState,
 	type ViewMode,
 } from "./types.ts";
 import { filterAgentRows, renderAgentsPane } from "./views/agents.ts";
@@ -81,6 +83,7 @@ import {
 	renderEventsPane,
 	renderHelpModal,
 	renderKeyLegend,
+	renderTextModal,
 } from "./views/events.ts";
 import { renderModelPickerPane } from "./views/models.ts";
 import {
@@ -94,6 +97,7 @@ import {
 } from "./views/table.ts";
 
 export {
+	charDisplayWidth,
 	colorizeAge,
 	colorizeCiLogLine,
 	colorizeDiffLine,
@@ -103,6 +107,7 @@ export {
 	formatMergeBadge,
 	formatSeverity,
 	formatTokens,
+	highlightSearchMatches,
 	padRight,
 	parseTimestampMs,
 	stripAnsi,
@@ -111,11 +116,16 @@ export {
 	visibleLength,
 	wrapText,
 } from "./ansi.ts";
+export { formatInlineMarkdown, renderMarkdownLines } from "./markdown.ts";
+export { applyPromptKey, renderInlinePromptLine } from "./prompt.ts";
 export {
 	nextThinkingLevel,
 	THINKING_LEVEL_CYCLE,
 	type AgentsFilterMode,
 	type ChangesSubMode,
+	type DetailLinesMeta,
+	type DetailNavState,
+	type DetailSectionMarker,
 	type DetailSnapshot,
 	type DetailTab,
 	type EventLogEntry,
@@ -124,6 +134,7 @@ export {
 	type RunTuiOptions,
 	type SortMode,
 	type StatusFilterMode,
+	type TextModalState,
 	type ViewMode,
 } from "./types.ts";
 export { filterAgentRows, renderAgentsPane } from "./views/agents.ts";
@@ -134,8 +145,10 @@ export {
 	renderHelpModal,
 	renderHelpPane,
 	renderKeyLegend,
+	renderTextModal,
 	type FloatingBox,
 	type HelpModalOptions,
+	type TextModalOptions,
 } from "./views/events.ts";
 export { renderModelPickerPane } from "./views/models.ts";
 export {
@@ -169,6 +182,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let selectedFindingIndex = 0;
 	let findingScrollOffset = 0;
 	let textScrollOffset = 0;
+	let detailSearchQuery = "";
+	let detailSearchMatchIdx = 0;
+	let lastDetailLinesMeta: DetailLinesMeta = { matchLines: [], sectionLines: [] };
+	let pendingDiffJumpFile: string | undefined;
+	let textModal: TextModalState | undefined;
 	let modelPickerIndex = 0;
 	let modelPickerReturnMode: "table" | "detail" | "agents" = "table";
 	let modelPickerScope: "all" | "pr" = "all";
@@ -794,23 +812,51 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			? ` ${YELLOW}${BOLD}[update v${availableUpdate.latestVersion}]${RESET}${BG_BLUE}${WHITE}${BOLD}`
 			: "";
 		const headerLeft = ` PR Shepherd  ${model.provider}/${model.modelId}  repos:${repoCount}  prs:${rows.length}`;
-		const headerBadges = `${workingBadge}${pollingBadge}${approvalBadge}${costBadge}${thinkingBadge}${commentsBadge}${bellBadge}${updateBadge}`;
 		const searchChip = searchQuery ? `/${searchQuery} ` : "";
 		const statusChip = statusFilter !== "all" ? `status:${statusFilter} ` : "";
 		const repoChip = repoFilter ? `repo:${repoFilter.includes("/") ? repoFilter.split("/")[1]! : repoFilter} ` : "";
 		const sortChip = sortMode !== "default" ? `sort:${sortMode} ` : "";
-		const headerRight =
+		const headerRightRaw =
 			mode === "agents"
 				? `agents:${agentsFilter} `
 				: mode === "events"
 					? `events:${localEventLog.length} `
 					: `${searchChip}${statusChip}${repoChip}${sortChip}filter:${filterMode} `;
-		const maxLeftWidth = Math.max(20, cols - visibleLength(headerBadges) - visibleLength(headerRight) - 1);
+		const headerRight =
+			visibleLength(headerRightRaw) > Math.floor(cols * 0.45)
+				? truncatePlain(headerRightRaw, Math.max(12, Math.floor(cols * 0.45)))
+				: headerRightRaw;
+
+		// Prioritize badges so narrow terminals keep the most important ones without overflowing
+		const prioritizedBadges = [
+			workingBadge,
+			pollingBadge,
+			approvalBadge,
+			updateBadge,
+			costBadge,
+			commentsBadge,
+			thinkingBadge,
+			bellBadge,
+		].filter(Boolean);
+		const minLeftReserve = Math.min(22, visibleLength(headerLeft));
+		const maxBadgeBudget = Math.max(0, cols - minLeftReserve - visibleLength(headerRight) - 1);
+		let headerBadges = "";
+		let usedBadgeCols = 0;
+		for (const badge of prioritizedBadges) {
+			const w = visibleLength(badge);
+			if (usedBadgeCols + w <= maxBadgeBudget) {
+				headerBadges += badge;
+				usedBadgeCols += w;
+			}
+		}
+		const maxLeftWidth = Math.max(12, cols - usedBadgeCols - visibleLength(headerRight) - 1);
 		const clippedLeft = truncateAnsi(headerLeft, maxLeftWidth);
-		const padLen = Math.max(1, cols - visibleLength(clippedLeft) - visibleLength(headerBadges) - visibleLength(headerRight));
-		lines.push(
+		const padLen = Math.max(1, cols - visibleLength(clippedLeft) - usedBadgeCols - visibleLength(headerRight));
+		const headerLine = truncateAnsi(
 			`${BG_BLUE}${WHITE}${BOLD}${clippedLeft}${headerBadges}${" ".repeat(padLen)}${headerRight}${RESET}`,
+			cols,
 		);
+		lines.push(headerLine);
 
 		// 2. Live working-agents banner (visible across Table and Detail views whenever 1+ agents are running)
 		const showActivityBanner =
@@ -925,6 +971,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				);
 			}
 		} else {
+			const activeMatchLine =
+				detailSearchQuery.trim() && lastDetailLinesMeta.matchLines.length > 0
+					? lastDetailLinesMeta.matchLines[
+							Math.max(0, Math.min(detailSearchMatchIdx, lastDetailLinesMeta.matchLines.length - 1))
+						]
+					: undefined;
 			lines.push(
 				...renderDetailPane(
 					currentRow,
@@ -946,6 +998,25 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						textScrollOffset = nextTextOffset;
 					},
 					changesSubMode,
+					{
+						searchQuery: detailSearchQuery,
+						activeMatchLine,
+						onLinesMeta: (meta) => {
+							lastDetailLinesMeta = meta;
+							if (pendingDiffJumpFile && detailTab === "changes" && meta.sectionLines.length > 0) {
+								const target = pendingDiffJumpFile.replace(/^\.?\//, "");
+								const matched = meta.sectionLines.find(
+									(s) => s.label === target || s.label.endsWith(`/${target}`) || target.endsWith(`/${s.label}`),
+								);
+								pendingDiffJumpFile = undefined;
+								if (matched) {
+									textScrollOffset = matched.line;
+									statusMessage = `${CYAN}Jumped to diff:${RESET} ${matched.label}`;
+									queueMicrotask(() => render());
+								}
+							}
+						},
+					},
 				),
 			);
 		}
@@ -961,11 +1032,16 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		if (promptState) {
 			const isConfirm = promptState.kind === "confirm-abort" || promptState.kind === "confirm-reset";
 			if (isConfirm) {
-				lines.push(`${RED}${BOLD}${promptState.label}${RESET} ${YELLOW}[y/N]${RESET}`);
+				lines.push(truncateAnsi(`${RED}${BOLD}${promptState.label}${RESET} ${YELLOW}[y/N]${RESET}`, cols));
 				lines.push(`${DIM}y: confirm   n / Enter / Esc: cancel${RESET}`);
 			} else {
-				lines.push(`${YELLOW}${BOLD}${promptState.label}:${RESET} ${promptState.value}${INVERSE} ${RESET}`);
-				lines.push(`${DIM}Enter: submit   Esc: cancel${RESET}`);
+				lines.push(renderInlinePromptLine(promptState.label, promptState.value, promptState.cursor, cols));
+				lines.push(
+					truncateAnsi(
+						`${DIM}Enter: submit   Esc: cancel   ←/→ Ctrl+A/E: move   Ctrl+W/K/U: delete${RESET}`,
+						cols,
+					),
+				);
 			}
 		} else {
 			const cleanStatus = statusMessage.replace(/[\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
@@ -974,7 +1050,24 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		}
 
 		let renderedLines = lines.slice(0, termRows);
-		if (showHelpOverlay) {
+		if (textModal) {
+			const activeModal = textModal;
+			const modalBox = renderTextModal({
+				title: activeModal.title,
+				subtitle: activeModal.subtitle,
+				markdown: activeModal.rawText,
+				cols,
+				rows: Math.max(8, termRows - 2),
+				scrollOffset: activeModal.scrollOffset,
+				setScrollOffset: (nextOffset) => {
+					activeModal.scrollOffset = nextOffset;
+				},
+			});
+			renderedLines = compositeFloatingBox(renderedLines, modalBox, cols, {
+				minTop: 1,
+				dimStartRow: 1,
+			});
+		} else if (showHelpOverlay) {
 			const helpBox = renderHelpModal({
 				cols,
 				rows: Math.max(8, termRows - 2),
@@ -990,10 +1083,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			});
 		}
 
-		// Write full frame in one synchronized buffer write to prevent flicker
-		const frame = `${ESC}[H${renderedLines
+		// Write full frame in one DEC 2026 synchronized write to prevent flicker
+		const frame = `${ESC}[?2026h${ESC}[H${renderedLines
 			.map((l) => `${l.replace(/[\r\n]+/g, " ")}${ESC}[K`)
-			.join("\n")}${ESC}[J`;
+			.join("\n")}${ESC}[J${ESC}[?2026l`;
 		output.write(frame);
 	};
 
@@ -1238,6 +1331,26 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			void refreshData();
 			return;
 		}
+		if (state.kind === "detail-search") {
+			detailSearchQuery = text;
+			detailSearchMatchIdx = 0;
+			if (!text) {
+				statusMessage = "Cleared in-tab search.";
+				render();
+				return;
+			}
+			// Render once to compute fresh matchLines, then jump to first match if found
+			render();
+			if (lastDetailLinesMeta.matchLines.length > 0) {
+				textScrollOffset = Math.max(0, lastDetailLinesMeta.matchLines[0]! - 2);
+				statusMessage = `${YELLOW}Match 1/${lastDetailLinesMeta.matchLines.length} for "${text}"${RESET} ${DIM}(n/N: next/prev · Esc: clear)${RESET}`;
+				render();
+			} else {
+				statusMessage = `${YELLOW}No matches for "${text}" in this tab.${RESET}`;
+				render();
+			}
+			return;
+		}
 		if (
 			!text &&
 			state.kind !== "reject" &&
@@ -1267,9 +1380,16 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				return `${GREEN}Sent (${res.mode}) to ${res.ref.key} — agent started working.${RESET}`;
 			});
 		} else if (state.kind === "fork" && state.targetPrKey) {
-			runAsyncAction(`Forking ${state.targetPrKey} for side investigation...`, async () => {
-				const res = await options.shepherd.forkPr(state.targetPrKey!, text, BACKGROUND_CONTEXT);
-				return `${GREEN}Fork answer:${RESET} ${res.answer.replace(/\s+/g, " ").slice(0, 140)}`;
+			const forkPrKey = state.targetPrKey;
+			runAsyncAction(`Forking ${forkPrKey} for side investigation...`, async () => {
+				const res = await options.shepherd.forkPr(forkPrKey, text, BACKGROUND_CONTEXT);
+				textModal = {
+					title: `Fork Answer · ${forkPrKey}`,
+					subtitle: `Q: ${text}`,
+					rawText: res.answer,
+					scrollOffset: 0,
+				};
+				return `${GREEN}Fork answer ready for ${forkPrKey}${RESET} ${DIM}(y to copy · Esc to close)${RESET}`;
 			});
 		} else if (state.kind === "reject" && state.targetPrKey) {
 			runAsyncAction(`Rejecting approval on ${state.targetPrKey}...`, async () => {
@@ -1421,49 +1541,86 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						}
 						return;
 					}
-					if (key.name === "escape") {
+					const outcome = applyPromptKey(promptState, str, key);
+					if (outcome === "cancel") {
 						if (promptState.kind === "search") {
 							searchQuery = promptState.previousValue ?? "";
 							selectedPrIndex = 0;
 							prScrollOffset = 0;
+						} else if (promptState.kind === "detail-search") {
+							detailSearchQuery = promptState.previousValue ?? "";
+							detailSearchMatchIdx = 0;
 						}
 						promptState = undefined;
 						statusMessage = "Cancelled.";
 						render();
 						return;
 					}
-					if (key.name === "return" || key.name === "enter") {
+					if (outcome === "submit") {
 						submitPrompt(promptState);
 						return;
 					}
-					if (key.ctrl && key.name === "u") {
-						promptState.value = "";
-						if (promptState.kind === "search") {
-							searchQuery = "";
-							selectedPrIndex = 0;
-							prScrollOffset = 0;
-						}
-						render();
-						return;
-					}
-					if (key.name === "backspace") {
-						promptState.value = promptState.value.slice(0, -1);
+					if (outcome === "updated") {
 						if (promptState.kind === "search") {
 							searchQuery = promptState.value;
 							selectedPrIndex = 0;
 							prScrollOffset = 0;
+						} else if (promptState.kind === "detail-search") {
+							detailSearchQuery = promptState.value;
+							detailSearchMatchIdx = 0;
+							render();
+							if (detailSearchQuery.trim() && lastDetailLinesMeta.matchLines.length > 0) {
+								textScrollOffset = Math.max(0, lastDetailLinesMeta.matchLines[0]! - 2);
+							}
 						}
+						render();
+					}
+					return;
+				}
+
+				if (textModal) {
+					if (key.name === "escape" || str === "q" || key.name === "return" || key.name === "enter") {
+						textModal = undefined;
 						render();
 						return;
 					}
-					if (str && !key.ctrl && !key.meta && str >= " ") {
-						promptState.value += str;
-						if (promptState.kind === "search") {
-							searchQuery = promptState.value;
-							selectedPrIndex = 0;
-							prScrollOffset = 0;
-						}
+					if (str === "y") {
+						const res = copyToClipboard(textModal.rawText);
+						statusMessage = res.ok
+							? `${GREEN}Copied modal content to clipboard (${textModal.rawText.length} chars).${RESET}`
+							: `${RED}${res.error ?? "Clipboard copy failed."}${RESET}`;
 						render();
+						return;
+					}
+					if (key.name === "up" || str === "k") {
+						textModal.scrollOffset = Math.max(0, textModal.scrollOffset - 1);
+						render();
+						return;
+					}
+					if (key.name === "down" || str === "j") {
+						textModal.scrollOffset += 1;
+						render();
+						return;
+					}
+					if (key.name === "pageup" || str === "u" || (key.ctrl && key.name === "u")) {
+						textModal.scrollOffset = Math.max(0, textModal.scrollOffset - 8);
+						render();
+						return;
+					}
+					if (key.name === "pagedown" || str === " " || (key.ctrl && key.name === "d")) {
+						textModal.scrollOffset += 8;
+						render();
+						return;
+					}
+					if (key.name === "home" || str === "g") {
+						textModal.scrollOffset = 0;
+						render();
+						return;
+					}
+					if (key.name === "end") {
+						textModal.scrollOffset = Number.MAX_SAFE_INTEGER;
+						render();
+						return;
 					}
 					return;
 				}
@@ -1679,7 +1836,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					);
 					return;
 				}
-				if (str === "N") {
+				if (str === "N" && !(mode === "detail" && detailSearchQuery.trim())) {
 					notifyEnabled = !notifyEnabled;
 					statusMessage = notifyEnabled
 						? `${GREEN}Desktop & bell notifications enabled (approvals, critical findings & CI changes).${RESET}`
@@ -2040,10 +2197,81 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						return;
 					}
 				} else if (mode === "detail") {
+					if (key.name === "escape" && detailSearchQuery.trim()) {
+						detailSearchQuery = "";
+						detailSearchMatchIdx = 0;
+						statusMessage = "Cleared in-tab search.";
+						render();
+						return;
+					}
 					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b" || str === "q") {
 						mode = "table";
 						activeDetailPrKey = undefined;
+						detailSearchQuery = "";
+						detailSearchMatchIdx = 0;
+						pendingDiffJumpFile = undefined;
 						void stopPrWatch();
+						render();
+						return;
+					}
+					if (str === "/") {
+						promptState = {
+							kind: "detail-search",
+							label: `Search in ${detailTab}`,
+							previousValue: detailSearchQuery,
+							value: detailSearchQuery,
+							cursor: detailSearchQuery.length,
+						};
+						render();
+						return;
+					}
+					if ((str === "n" || str === "N") && detailSearchQuery.trim()) {
+						const matches = lastDetailLinesMeta.matchLines;
+						if (matches.length === 0) {
+							statusMessage = `${YELLOW}No matches for "${detailSearchQuery.trim()}" in this tab.${RESET}`;
+							render();
+							return;
+						}
+						const delta = str === "n" ? 1 : -1;
+						detailSearchMatchIdx = (detailSearchMatchIdx + delta + matches.length) % matches.length;
+						const targetLine = matches[detailSearchMatchIdx]!;
+						textScrollOffset = Math.max(0, targetLine - 2);
+						statusMessage = `${YELLOW}Match ${detailSearchMatchIdx + 1}/${matches.length} for "${detailSearchQuery.trim()}"${RESET} ${DIM}(n/N: next/prev · Esc: clear)${RESET}`;
+						render();
+						return;
+					}
+					if (str === "{" || str === "}") {
+						const sections = lastDetailLinesMeta.sectionLines;
+						if (sections.length === 0) {
+							statusMessage = `${DIM}No navigable sections in this tab.${RESET}`;
+							render();
+							return;
+						}
+						let targetIdx: number;
+						if (str === "}") {
+							const next = sections.findIndex((s) => s.line > textScrollOffset);
+							targetIdx = Math.max(next, 0);
+						} else {
+							let prev = -1;
+							for (let i = sections.length - 1; i >= 0; i--) {
+								if (sections[i]!.line < textScrollOffset) {
+									prev = i;
+									break;
+								}
+							}
+							targetIdx = prev >= 0 ? prev : sections.length - 1;
+						}
+						const target = sections[targetIdx]!;
+						textScrollOffset = target.line;
+						const kindLabel =
+							detailTab === "changes"
+								? "File"
+								: detailTab === "ci"
+									? "Check"
+									: detailTab === "comments"
+										? "Comment"
+										: "Entry";
+						statusMessage = `${CYAN}${kindLabel} ${targetIdx + 1}/${sections.length}:${RESET} ${target.label}`;
 						render();
 						return;
 					}
@@ -2398,6 +2626,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					return;
 				}
 				if (str === "D") {
+					const jumpFile =
+						mode === "detail" && detailTab === "findings"
+							? detailFor(current)?.findings[selectedFindingIndex]?.file
+							: undefined;
 					const prIdx = filteredRows().findIndex((r) => r.ref.key === current.ref.key);
 					if (prIdx >= 0) {
 						selectedPrIndex = prIdx;
@@ -2409,6 +2641,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					mode = "detail";
 					activeDetailPrKey = current.ref.key;
 					detailTab = "changes";
+					if (jumpFile) {
+						changesSubMode = "pr-diff";
+						pendingDiffJumpFile = jumpFile;
+					}
 					textScrollOffset = 0;
 					void ensurePrWatch(current.ref.key);
 					render();

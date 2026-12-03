@@ -7,25 +7,31 @@ import type { LoadedPiConfig } from "../src/pi-models.ts";
 import type { AgentActivity, AgentRunRow, AgentsOverview, PendingApproval, PrShepherd, PrSummaryRow } from "../src/shepherd.ts";
 import type { PrFinding, PrState, TrackedPrRef } from "../src/state.ts";
 import {
+	applyPromptKey,
 	compositeFloatingBox,
 	filterAgentRows,
 	filterPrRows,
 	formatAge,
 	formatCost,
 	formatElapsed,
+	formatInlineMarkdown,
 	formatMergeBadge,
 	formatTokens,
 	getEffectivePrStatus,
+	highlightSearchMatches,
 	nextThinkingLevel,
 	padRight,
 	renderAgentsPane,
 	renderDetailPane,
 	renderEventsPane,
 	renderHelpModal,
+	renderInlinePromptLine,
+	renderMarkdownLines,
 	renderModelPickerPane,
 	renderPrFilterBar,
 	renderPrTable,
 	renderTablePreviewPane,
+	renderTextModal,
 	renderWorkingAgentsBanner,
 	runInteractiveTui,
 	sortPrRows,
@@ -34,7 +40,9 @@ import {
 	truncatePlain,
 	visibleLength,
 	wrapText,
+	type DetailLinesMeta,
 	type DetailSnapshot,
+	type InputPromptState,
 } from "../src/tui.ts";
 
 const DEFAULT_MODEL: ModelRef = { provider: "anthropic", modelId: "claude-sonnet-4-5" };
@@ -1690,6 +1698,252 @@ test("runInteractiveTui: K (abort) and X (reset worktree) require y/N confirmati
 	await wait(40);
 	assert.equal(abortCalls, 1);
 
+	fakeInput.write("\x03");
+	const action = await tuiPromise;
+	assert.equal(action, "quit");
+});
+
+test("Unicode display width, surrogate-safe truncation, search highlight, prompt editor, and Markdown renderer", () => {
+	// Surrogate-pair emoji width & safe truncation (never produces broken lone surrogates)
+	assert.equal(visibleLength("💬"), 2);
+	assert.equal(visibleLength("[💬 new]"), 8);
+	const clippedEmoji = truncateAnsi("\x1b[36m[💬 new] long title\x1b[0m", 4);
+	assert.ok(visibleLength(clippedEmoji) <= 4);
+	assert.ok(!/[\uD800-\uDFFF]/.test(stripAnsi(clippedEmoji).replace(/\uD83D\uDCAC/g, "")));
+
+	// Search highlighting preserves original plain text and injects inverse highlight
+	const hl = highlightSearchMatches("\x1b[32m+ const token = getToken();\x1b[0m", "token");
+	assert.equal(stripAnsi(hl), "+ const token = getToken();");
+	assert.ok(hl.includes("\x1b[7m"));
+
+	// Inline prompt cursor editing & horizontal scrolling
+	const prompt: InputPromptState = { kind: "steer", label: "Steer acme/web#42", value: "hello world" };
+	assert.equal(applyPromptKey(prompt, undefined, { name: "left" }), "updated");
+	assert.equal(applyPromptKey(prompt, undefined, { name: "w", ctrl: true }), "updated");
+	assert.equal(prompt.value, "hello d");
+	assert.equal(applyPromptKey(prompt, undefined, { name: "a", ctrl: true }), "updated");
+	assert.equal(applyPromptKey(prompt, "say ", {}), "updated");
+	assert.equal(prompt.value, "say hello d");
+	assert.equal(applyPromptKey(prompt, undefined, { name: "k", ctrl: true }), "updated");
+	assert.equal(prompt.value, "say ");
+
+	const longPromptLine = renderInlinePromptLine("Steer acme/web#42", "a".repeat(200), 195, 60);
+	assert.ok(visibleLength(longPromptLine) <= 60);
+	assert.match(stripAnsi(longPromptLine), /‹/);
+
+	// Markdown rendering (headings, code blocks, lists, inline bold/code/links)
+	const inlineStyled = formatInlineMarkdown("Check **bold**, `foo()`, and [docs](https://example.com)");
+	assert.ok(inlineStyled.includes("\x1b[1mbold\x1b[0m"));
+	assert.ok(inlineStyled.includes("\x1b[36mfoo()\x1b[0m"));
+	assert.match(stripAnsi(inlineStyled), /docs \(https:\/\/example\.com\)/);
+
+	const mdLines = renderMarkdownLines(
+		"# Heading\n\n- First **item** with `code`\n- Second item\n\n```ts\nconst x = 1;\n```\n\n> Quoted note",
+		60,
+	);
+	const mdPlain = mdLines.map(stripAnsi).join("\n");
+	assert.match(mdPlain, /Heading/);
+	assert.match(mdPlain, /• First item with code/);
+	assert.match(mdPlain, /┌─ ts ─/);
+	assert.match(mdPlain, /│ const x = 1;/);
+	assert.match(mdPlain, /│ Quoted note/);
+
+	// Floating text modal (used for Fork answers)
+	const modal = renderTextModal({
+		title: "Fork Answer · acme/web#42",
+		subtitle: "Q: Is this safe?",
+		markdown: "## Yes\n\n- Safe because `check()` runs first.",
+		cols: 90,
+		rows: 20,
+	});
+	const modalPlain = modal.lines.map(stripAnsi).join("\n");
+	assert.match(modalPlain, /Fork Answer · acme\/web#42/);
+	assert.match(modalPlain, /y: copy/);
+	assert.match(modalPlain, /Safe because check\(\) runs first/);
+});
+
+test("renderDetailPane supports in-tab search highlighting, section markers, and interactive fork modal + {/} file jump", async () => {
+	const pr1 = makePrRef({ number: 301, title: "Refactor auth", worktreePath: "/tmp/wt-301" });
+	const pr1State = makePrState(pr1, {
+		findings: [
+			{
+				id: "F1",
+				severity: "major",
+				title: "Missing guard",
+				file: "src/b.ts",
+				line: 12,
+				details: "Add a **null check** before calling `verify()`.",
+				status: "open",
+			},
+		],
+	});
+	const row1 = makePrRow(pr1, { state: pr1State });
+	const multiFileDiff = [
+		"diff --git a/src/a.ts b/src/a.ts",
+		"@@ -1,2 +1,3 @@",
+		"+export const alpha = 1;",
+		"diff --git a/src/b.ts b/src/b.ts",
+		"@@ -10,2 +10,3 @@",
+		"+export function verifyToken() { return true; }",
+	].join("\n");
+
+	let capturedMeta: DetailLinesMeta = { matchLines: [], sectionLines: [] };
+	const lines = renderDetailPane(
+		row1,
+		{
+			prKey: pr1.key,
+			findings: pr1State.findings,
+			recentMessages: [],
+			prDiff: {
+				mode: "full",
+				range: "main...abc",
+				commits: "abc1234 Refactor auth",
+				changedFiles: "src/a.ts | 1 +\nsrc/b.ts | 1 +",
+				diff: multiFileDiff,
+				truncated: false,
+			},
+		},
+		DEFAULT_MODEL,
+		new Map(),
+		"⠋",
+		Date.now(),
+		"changes",
+		0,
+		0,
+		0,
+		100,
+		22,
+		() => {},
+		undefined,
+		"pr-diff",
+		{
+			searchQuery: "verifyToken",
+			onLinesMeta: (meta) => {
+				capturedMeta = meta;
+			},
+		},
+	);
+	assert.equal(capturedMeta.sectionLines.length, 2);
+	assert.equal(capturedMeta.sectionLines[0]?.label, "src/a.ts");
+	assert.equal(capturedMeta.sectionLines[1]?.label, "src/b.ts");
+	assert.equal(capturedMeta.matchLines.length, 1);
+	assert.ok(lines.some((l) => l.includes("\x1b[7m") && stripAnsi(l).includes("verifyToken")));
+
+	// Verify interactive Detail view: D jumps to finding's file, / searches, } jumps files, f opens Fork modal
+	const fakeShepherd = {
+		harness: {
+			watchTaskGraph: async () => ({ value: { tasks: {} }, start: () => {}, stop: async () => {} }),
+			watchDoc: async () => ({ value: { repos: [], prs: {} }, start: () => {}, stop: async () => {} }),
+		},
+		getThinkingLevel: () => undefined,
+		getPostComments: () => true,
+		listRepos: async () => [{ ownerRepo: "acme/web", localPath: "/tmp/acme-web" }],
+		listPrs: async () => [row1],
+		listPendingApprovals: async () => [],
+		getAgentActivity: async (): Promise<AgentActivity> => ({
+			workingCount: 0,
+			awaitingApprovalCount: 0,
+			polling: false,
+			workingConversationIds: new Set<ConversationId>(),
+			workingAgents: [],
+			maxConcurrentReviews: 3,
+		}),
+		getAgentsOverview: async (): Promise<AgentsOverview> => ({
+			agents: [],
+			sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			workingCount: 0,
+			awaitingApprovalCount: 0,
+			stalledCount: 0,
+			maxConcurrentReviews: 3,
+			polling: false,
+		}),
+		watchPr: async () => ({ ref: pr1, watch: { value: { docs: {} }, start: () => {}, stop: async () => {} } }),
+		getPrDetails: async () => ({
+			ref: pr1,
+			state: pr1State,
+			recentMessages: [],
+			pendingApproval: undefined,
+		}),
+		getPrDiff: async () => ({
+			ref: pr1,
+			diff: {
+				mode: "full",
+				range: "main...abc",
+				commits: "abc1234 Refactor auth",
+				changedFiles: "src/a.ts | 1 +\nsrc/b.ts | 1 +",
+				diff: multiFileDiff,
+				truncated: false,
+			},
+		}),
+		getAgentChanges: async () => ({
+			ref: pr1,
+			changes: { hasChanges: false, source: "none", worktreePath: "/tmp/wt-301", localCommits: [], diffStat: "", diff: "" },
+		}),
+		forkPr: async (_id: string, q: string) => ({
+			ref: pr1,
+			answer: `### Fork Investigation\n\nAnswer to "${q}": **verified safe** with \`verifyToken()\`.`,
+		}),
+	} as unknown as PrShepherd;
+
+	const fakeInput = new PassThrough() as unknown as NodeJS.ReadStream;
+	Object.assign(fakeInput, { isTTY: true, setRawMode: () => fakeInput });
+	const chunks: string[] = [];
+	const fakeOutput = new PassThrough() as unknown as NodeJS.WriteStream;
+	Object.assign(fakeOutput, {
+		isTTY: true,
+		columns: 110,
+		rows: 30,
+		write: (chunk: string | Uint8Array) => {
+			chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+			return true;
+		},
+	});
+
+	const tuiPromise = runInteractiveTui({
+		shepherd: fakeShepherd,
+		models: { getProviders: () => [], getModels: () => [], getModel: () => undefined } as unknown as Models,
+		piConfig: { agentDir: "/tmp/pi", loadedProviders: [], authProviders: [], enabledModels: [] } as unknown as LoadedPiConfig,
+		currentModel: () => DEFAULT_MODEL,
+		onModelChanged: () => {},
+		input: fakeInput,
+		output: fakeOutput,
+	});
+
+	const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+	const lastFrame = () => stripAnsi(chunks[chunks.length - 1] ?? "");
+
+	await wait(40);
+	// Enter Detail view (1:Findings), press D -> jumps to 4:Changes scrolled to src/b.ts
+	fakeInput.write("\r");
+	await wait(40);
+	fakeInput.write("D");
+	await wait(60);
+	assert.match(lastFrame(), /Jumped to diff: src\/b\.ts/);
+
+	// Press / to search inside 4:Changes for verifyToken
+	fakeInput.write("/");
+	await wait(20);
+	fakeInput.write("verifyToken\r");
+	await wait(40);
+	assert.match(lastFrame(), /Match 1\/1 for "verifyToken"/);
+
+	// Press Esc once to clear in-tab search (stays in Detail view!)
+	fakeInput.write("\x1b");
+	await wait(60);
+	assert.match(lastFrame(), /Cleared in-tab search/);
+	assert.match(lastFrame(), /4:Changes/);
+
+	// Press f to run Fork investigation -> opens scrollable Fork modal
+	fakeInput.write("f");
+	await wait(20);
+	fakeInput.write("Is verifyToken safe?\r");
+	await wait(60);
+	assert.match(lastFrame(), /Fork Answer · acme\/web#301/);
+	assert.match(lastFrame(), /verified safe/);
+
+	// Close modal with Esc, then quit with Ctrl+C
+	fakeInput.write("\x1b");
+	await wait(60);
 	fakeInput.write("\x03");
 	const action = await tuiPromise;
 	assert.equal(action, "quit");

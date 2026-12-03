@@ -204,7 +204,8 @@ Press **`?`** anywhere for the floating Help modal.
 | `↑` / `↓` (`j` / `k`), `Enter`, `Esc` | Navigate, inspect PR (or reply to finding), go back / clear filters |
 | `Tab` / `Shift+Tab` / `1`–`6` | Switch inspector tabs (in PR table: `1`–`7` filter pills) |
 | `[` / `]` | Switch to previous / next PR without leaving the inspector |
-| `/` / `t` / `R` / `S` | Live token search / Cycle status filter / Cycle repo filter / Cycle sort |
+| `/` (`n` / `N`) / `{` / `}` | Search PR table or inside any inspector tab (`n`/`N` next/prev) · Jump prev/next file, CI check, or entry |
+| `t` / `R` / `S` | Cycle status filter / Cycle repo filter / Cycle sort |
 | `O` / `o` | Open finding `file:line` (or worktree) in editor / Open PR in browser |
 | `y` / `Y` | Copy finding Markdown, draft, or PR URL / Copy full PR review Markdown |
 | `P` | Draft an approval-gated GitHub review (for selected finding or whole PR) |
@@ -219,7 +220,7 @@ Press **`?`** anywhere for the floating Help modal.
 | Keys | Action |
 |---|---|
 | `PgUp` / `PgDn` (`Ctrl+U` / `Ctrl+D`, `Home` / `End`, `u` / `Space`) | Fast-scroll lists, finding replies, approval drafts, diffs, CI logs, comments, or logs |
-| `D` / `v` / `i` | Jump to `4:Changes` (`v` toggles PR Diff vs Agent Edits) / Jump to `5:CI` |
+| `D` / `v` / `i` | Jump to `4:Changes` (jumps directly to finding file from `1:Findings`; `v` toggles PR Diff vs Agent Edits) / Jump to `5:CI` |
 | `d` | Cycle finding status (`open` → `dismissed` → `resolved`) |
 | `K` / `X` | Abort active agent run or parked approval / Discard uncommitted worktree edits (both confirm `[y/N]`) |
 | `M` / `C` / `N` | Pick model for selected PR only / Toggle GitHub comments / Toggle notifications |
