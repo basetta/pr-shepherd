@@ -8,6 +8,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 import { formatApprovalMarkdown, formatFindingMarkdown, formatPrReviewMarkdown } from "../src/export.ts";
+import { checkForUpdate, compareSemver, detectInstallMethod } from "../src/update-check.ts";
 import { renderHomebrewFormula } from "../tools/render-homebrew-formula.ts";
 import type { GitHubAdapter } from "../src/git.ts";
 import { formatPreflightReport, parseGitRemoteUrl, runStartupPreflight, type PreflightCmdRunner } from "../src/preflight.ts";
@@ -453,4 +454,91 @@ test("renderHomebrewFormula produces a valid Homebrew formula for GitHub Release
 	assert.match(rb, /system "npm", "install", \*std_npm_args/);
 	assert.match(rb, /write_env_script libexec\/"bin\/pr-shepherd"/);
 	assert.match(rb, /pr-shepherd --version/);
+});
+
+test("checkForUpdate compares semver, detects Homebrew installs, caches results for 24h, and honors opt-out", async () => {
+	assert.ok(compareSemver("0.2.0", "0.1.0") > 0);
+	assert.ok(compareSemver("v0.1.10", "0.1.9") > 0);
+	assert.equal(compareSemver("0.1.0", "v0.1.0"), 0);
+	assert.ok(compareSemver("0.1.0", "0.1.0-beta.1") > 0);
+	assert.equal(detectInstallMethod("/opt/homebrew/Cellar/pr-shepherd/0.1.0/libexec/lib/node_modules/pr-shepherd/dist/cli.js"), "homebrew");
+	assert.equal(detectInstallMethod("/Users/dev/pr-shepherd/src/cli.ts"), "source");
+
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-update-check-"));
+	try {
+		const cachePath = path.join(tmpDir, "update-check.json");
+		let fetchCalls = 0;
+		const fakeFetch = (async () => {
+			fetchCalls += 1;
+			return {
+				ok: true,
+				json: async () => ({
+					tag_name: "v0.2.0",
+					html_url: "https://github.com/basetta/pr-shepherd/releases/tag/v0.2.0",
+				}),
+			};
+		}) as unknown as typeof fetch;
+
+		const nowMs = 1_700_000_000_000;
+		const first = await checkForUpdate({
+			currentVersion: "0.1.0",
+			cachePath,
+			scriptPath: "/opt/homebrew/Cellar/pr-shepherd/0.1.0/libexec/dist/update-check.js",
+			env: {},
+			now: () => nowMs,
+			fetchFn: fakeFetch,
+		});
+		assert.ok(first);
+		assert.equal(first.latestVersion, "0.2.0");
+		assert.equal(first.installMethod, "homebrew");
+		assert.equal(first.upgradeHint, "brew upgrade pr-shepherd");
+		assert.equal(first.fromCache, false);
+		assert.equal(fetchCalls, 1);
+
+		// Second call within TTL uses cache (0 extra HTTP calls)
+		const second = await checkForUpdate({
+			currentVersion: "0.1.0",
+			cachePath,
+			scriptPath: "/opt/homebrew/Cellar/pr-shepherd/0.1.0/libexec/dist/update-check.js",
+			env: {},
+			now: () => nowMs + 60_000,
+			fetchFn: fakeFetch,
+		});
+		assert.ok(second);
+		assert.equal(second.fromCache, true);
+		assert.equal(fetchCalls, 1);
+
+		// Already up to date -> returns undefined
+		const upToDate = await checkForUpdate({
+			currentVersion: "0.2.0",
+			cachePath,
+			env: {},
+			now: () => nowMs + 60_000,
+			fetchFn: fakeFetch,
+		});
+		assert.equal(upToDate, undefined);
+
+		// Opt-out via env var skips completely
+		const optedOut = await checkForUpdate({
+			currentVersion: "0.1.0",
+			cachePath: path.join(tmpDir, "unused.json"),
+			env: { PR_SHEPHERD_NO_UPDATE_CHECK: "1" },
+			fetchFn: fakeFetch,
+		});
+		assert.equal(optedOut, undefined);
+		assert.equal(fetchCalls, 1);
+
+		// Network error returns undefined cleanly without throwing
+		const offline = await checkForUpdate({
+			currentVersion: "0.1.0",
+			cachePath: path.join(tmpDir, "offline.json"),
+			env: {},
+			fetchFn: (async () => {
+				throw new Error("ENOTFOUND");
+			}) as unknown as typeof fetch,
+		});
+		assert.equal(offline, undefined);
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
 });

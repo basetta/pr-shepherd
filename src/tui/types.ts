@@ -4,6 +4,7 @@ import type { PrDiffResult, WorktreeChangesResult } from "../git.ts";
 import type { LoadedPiConfig } from "../pi-models.ts";
 import type { PendingApproval, PrShepherd, TranscriptMessage, UsageSummary } from "../shepherd.ts";
 import type { PrCiStatus, PrCommentsSnapshot, PrFinding } from "../state.ts";
+import type { UpdateCheckResult } from "../update-check.ts";
 
 export type ViewMode = "table" | "detail" | "models" | "agents" | "events";
 export type DetailTab = "findings" | "draft" | "transcript" | "changes" | "ci" | "comments";
@@ -83,6 +84,7 @@ export interface RunTuiOptions {
 	readonly subscribeEvents?: (listener: (message: string) => void) => () => void;
 	readonly getEventHistory?: () => readonly EventLogEntry[];
 	readonly initialNotify?: boolean;
+	readonly updateCheck?: Promise<UpdateCheckResult | undefined>;
 	readonly input?: NodeJS.ReadStream;
 	readonly output?: NodeJS.WriteStream;
 }

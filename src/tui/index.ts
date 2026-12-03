@@ -235,7 +235,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	};
 	let detail: DetailSnapshot | undefined;
 	let activeDetailPrKey: string | undefined;
-	let statusMessage = "Ready. Use ↑/↓ to browse PRs, Enter to inspect findings, m to choose model, ? for help.";
+	let availableUpdate: Awaited<NonNullable<RunTuiOptions["updateCheck"]>> | undefined;
+	const DEFAULT_READY_STATUS = "Ready. Use ↑/↓ to browse PRs, Enter to inspect findings, m to choose model, ? for help.";
+	let statusMessage = DEFAULT_READY_STATUS;
 	let showHelpOverlay = false;
 	let helpScrollOffset = 0;
 	let promptState: InputPromptState | undefined;
@@ -788,8 +790,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			? ` ${YELLOW}[no-comment]${RESET}${BG_BLUE}${WHITE}${BOLD}`
 			: "";
 		const bellBadge = notifyEnabled ? ` ${YELLOW}[bell]${RESET}${BG_BLUE}${WHITE}${BOLD}` : "";
+		const updateBadge = availableUpdate
+			? ` ${YELLOW}${BOLD}[update v${availableUpdate.latestVersion}]${RESET}${BG_BLUE}${WHITE}${BOLD}`
+			: "";
 		const headerLeft = ` PR Shepherd  ${model.provider}/${model.modelId}  repos:${repoCount}  prs:${rows.length}`;
-		const headerBadges = `${workingBadge}${pollingBadge}${approvalBadge}${costBadge}${thinkingBadge}${commentsBadge}${bellBadge}`;
+		const headerBadges = `${workingBadge}${pollingBadge}${approvalBadge}${costBadge}${thinkingBadge}${commentsBadge}${bellBadge}${updateBadge}`;
 		const searchChip = searchQuery ? `/${searchQuery} ` : "";
 		const statusChip = statusFilter !== "all" ? `status:${statusFilter} ` : "";
 		const repoChip = repoFilter ? `repo:${repoFilter.includes("/") ? repoFilter.split("/")[1]! : repoFilter} ` : "";
@@ -1028,6 +1033,22 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 	const onResize = () => render();
 	output.on("resize", onResize);
+
+	if (options.updateCheck) {
+		void options.updateCheck
+			.then((update) => {
+				if (closed || !update) return;
+				availableUpdate = update;
+				recordLocalEvent(
+					`Update available: v${update.currentVersion} -> v${update.latestVersion} (${update.upgradeHint})`,
+				);
+				if (statusMessage === DEFAULT_READY_STATUS) {
+					statusMessage = `${YELLOW}Update available: v${update.currentVersion} → v${update.latestVersion}${RESET} ${DIM}(run: ${update.upgradeHint})${RESET}`;
+				}
+				render();
+			})
+			.catch(() => {});
+	}
 
 	render();
 

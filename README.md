@@ -287,6 +287,7 @@ pr-shepherd export 42 review-42.md    # Export PR findings & Q&A as Markdown
 | `--skip-preflight` | — | `false` | Skip interactive startup preflight prompt |
 | `--repl` | — | `false` | Launch in line-based REPL instead of TUI |
 | — | `PR_SHEPHERD_EDITOR` | `$VISUAL` / `$EDITOR` / `cursor` / `code` / `vi` | Editor used for `O` (open finding `file:line`) |
+| — | `PR_SHEPHERD_NO_UPDATE_CHECK` | `0` | Set to `1` to disable the daily background update check on startup |
 | — | `PR_SHEPHERD_APPROVAL_TTL_MS` | `86400000` (24h) | Timeout for parked approvals |
 
 </details>

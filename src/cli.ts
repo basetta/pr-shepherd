@@ -18,6 +18,7 @@ import { formatPreflightReport, runStartupPreflight } from "./preflight.ts";
 import { extractAssistantText, PrShepherd } from "./shepherd.ts";
 import type { MergeMethod } from "./state.ts";
 import { runInteractiveTui, type EventLogEntry } from "./tui.ts";
+import { checkForUpdate, type UpdateCheckResult } from "./update-check.ts";
 
 const DIM = "\x1b[2m";
 const BOLD = "\x1b[1m";
@@ -408,6 +409,8 @@ async function main(): Promise<void> {
 	};
 
 	let startInTui = Boolean(!forceRepl && input.isTTY && output.isTTY);
+	// Non-blocking, 24h-cached check against GitHub Releases (never delays startup or throws).
+	const updateCheck = checkForUpdate({ currentVersion: readPackageVersion() });
 
 	while (true) {
 		if (startInTui) {
@@ -422,6 +425,7 @@ async function main(): Promise<void> {
 				subscribeEvents,
 				getEventHistory: () => eventHistory,
 				initialNotify: config.notify,
+				updateCheck,
 			});
 			if (action === "quit") {
 				await shutdown();
@@ -444,6 +448,7 @@ async function main(): Promise<void> {
 				},
 				subscribeEvents,
 				getEventHistory: () => eventHistory,
+				updateCheck,
 			});
 			if (action === "tui" && input.isTTY && output.isTTY) {
 				startInTui = true;
@@ -468,6 +473,7 @@ async function runRepl(options: {
 	readonly onModelChanged: (model: ModelRef) => void;
 	readonly subscribeEvents: (listener: (msg: string) => void) => () => void;
 	readonly getEventHistory: () => readonly EventLogEntry[];
+	readonly updateCheck?: Promise<UpdateCheckResult | undefined>;
 }): Promise<"quit" | "tui"> {
 	const { shepherd, models, piConfig } = options;
 	let rl: readline.Interface | undefined;
@@ -521,6 +527,18 @@ async function runRepl(options: {
 		console.log(`  Repos:   ${repos.map((r) => `${r.ownerRepo} (${r.localPath})`).join(", ")}`);
 	}
 	console.log(`${DIM}Type 'help' for commands, or 'ui' for the interactive PR table.${RESET}\n`);
+
+	let replClosed = false;
+	if (options.updateCheck) {
+		void options.updateCheck
+			.then((u) => {
+				if (!u || replClosed || !rl) return;
+				const notice = `${YELLOW}Update available:${RESET} v${u.currentVersion} → v${u.latestVersion} ${DIM}(run: ${u.upgradeHint})${RESET}`;
+				output.write(`\r\x1b[K${notice}\n`);
+				rl.prompt(true);
+			})
+			.catch(() => {});
+	}
 
 	rl = readline.createInterface({ input, output, prompt: `${BOLD}shepherd>${RESET} ` });
 	let result: "quit" | "tui" = "quit";
@@ -1376,6 +1394,7 @@ async function runRepl(options: {
 			rl.prompt();
 		}
 	} finally {
+		replClosed = true;
 		process.off("SIGINT", onSigint);
 		unsub();
 		rl.close();
