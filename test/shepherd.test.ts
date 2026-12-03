@@ -769,6 +769,7 @@ test("PR Shepherd: stale approval auto-dismisses on new commit, steer wakes park
 					approvalTtlMs: 24 * 60 * 60 * 1000,
 					includeDrafts: false,
 					postComments: true,
+					filters: { skipApproved: false },
 					model: { provider: "faux", modelId: "reviewer-1" },
 					initialRepos: [repoPath],
 				},
@@ -851,7 +852,7 @@ test("PR Shepherd: inline comments, edited approval overrides, repo AGENTS.md, r
 				ciOverall: "pass",
 				mergeable: "MERGEABLE",
 				mergeStateStatus: "BEHIND",
-				reviewDecision: "APPROVED",
+				reviewDecision: "REVIEW_REQUIRED",
 			},
 			{
 				number: 502,

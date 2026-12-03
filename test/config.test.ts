@@ -298,6 +298,22 @@ test("config.toml parses [filters] and shouldAutoReviewPr evaluates author/label
 				.autoReview,
 			true,
 		);
+		// Approved on GitHub by another reviewer skips auto-review by default, unless skipApproved: false
+		const peerApproved = shouldAutoReviewPr({
+			author: "alice",
+			approvedBy: ["bob"],
+		});
+		assert.equal(peerApproved.autoReview, false);
+		assert.match(peerApproved.reason ?? "", /approved on GitHub by @bob/);
+		assert.equal(
+			shouldAutoReviewPr({ author: "alice", reviewDecision: "APPROVED" }).autoReview,
+			false,
+		);
+		assert.equal(
+			shouldAutoReviewPr({ author: "alice", approvedBy: ["bob"], reviewDecision: "APPROVED" }, { skipApproved: false })
+				.autoReview,
+			true,
+		);
 
 		// Starter config writes [filters] cleanly and round-trips through loadConfigFile
 		const starterPath = path.join(tmpDir, "starter.toml");

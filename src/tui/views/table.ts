@@ -1,4 +1,5 @@
 import type { ConversationId } from "@earendil-works/pi-durable";
+import { isPrApprovedOnGitHub } from "../../extension/filters.ts";
 import {
 	extractLiveDetail,
 	formatLiveActivity,
@@ -44,16 +45,28 @@ export function isBotPr(row: PrSummaryRow): boolean {
 	return /renovate|dependabot/i.test(row.ref.author) || /^(renovate|dependabot)\//i.test(row.ref.headRef);
 }
 
+function getRowApprovers(row: PrSummaryRow): readonly string[] {
+	return row.ref.approvedBy ?? row.state?.approvedBy ?? [];
+}
+
+function isRowApprovedOnGitHub(row: PrSummaryRow): boolean {
+	return isPrApprovedOnGitHub({
+		reviewDecision: row.ref.reviewDecision ?? row.state?.reviewDecision,
+		approvedBy: getRowApprovers(row),
+	});
+}
+
 export function getEffectivePrStatus(row: PrSummaryRow): Exclude<StatusFilterMode, "all"> {
 	if (row.busy) return "working";
 	if (row.awaitingApproval) return "approval";
-	const isApproved = Boolean(
+	const isLocallyApproved = Boolean(
 		row.state?.postedReviews.some((r) => r.sha === row.ref.headSha && r.event === "APPROVE"),
 	);
-	if (isApproved) return "approved";
+	if (isLocallyApproved) return "approved";
 	const raw = row.state?.status ?? "queued";
 	if (raw === "reviewing") return "reviewing";
 	if (raw === "reviewed") return "reviewed";
+	if (isRowApprovedOnGitHub(row)) return "approved";
 	return "queued";
 }
 
@@ -96,7 +109,7 @@ function matchesSearchToken(row: PrSummaryRow, rawTerm: string): boolean {
 			else if (val === "bot") matched = isBotPr(row);
 			else if (val === "human") matched = !isBotPr(row);
 			else if (val === "unread") matched = Boolean(row.ref.hasUnreadComments || row.state?.hasUnreadComments);
-			else if (val === "approved") matched = status === "approved" || row.ref.reviewDecision === "APPROVED";
+			else if (val === "approved") matched = status === "approved" || isRowApprovedOnGitHub(row);
 			else if (val === "stalled") matched = isStalledReviewing(row);
 			else if (val === "open" || val === "findings") {
 				matched = (row.state?.findings.some((f) => f.status === "open") ?? false);
@@ -104,11 +117,11 @@ function matchesSearchToken(row: PrSummaryRow, rawTerm: string): boolean {
 				matched = false;
 			}
 		} else {
-			const hay = `${row.ref.number} #${row.ref.number} ${row.ref.key} ${row.ref.title} ${row.ref.author} ${row.ref.headRef} ${(row.ref.labels ?? []).join(" ")} ${status} ${ci} ${row.ref.mergeStateStatus ?? ""} ${row.ref.reviewDecision ?? ""}`.toLowerCase();
+			const hay = `${row.ref.number} #${row.ref.number} ${row.ref.key} ${row.ref.title} ${row.ref.author} ${row.ref.headRef} ${(row.ref.labels ?? []).join(" ")} ${getRowApprovers(row).join(" ")} ${status} ${ci} ${row.ref.mergeStateStatus ?? ""} ${row.ref.reviewDecision ?? ""}`.toLowerCase();
 			matched = hay.includes(term);
 		}
 	} else {
-		const hay = `${row.ref.number} #${row.ref.number} ${row.ref.key} ${row.ref.title} ${row.ref.author} ${row.ref.headRef} ${(row.ref.labels ?? []).join(" ")} ${status} ${ci} ${row.ref.mergeStateStatus ?? ""} ${row.ref.reviewDecision ?? ""}`.toLowerCase();
+		const hay = `${row.ref.number} #${row.ref.number} ${row.ref.key} ${row.ref.title} ${row.ref.author} ${row.ref.headRef} ${(row.ref.labels ?? []).join(" ")} ${getRowApprovers(row).join(" ")} ${status} ${ci} ${row.ref.mergeStateStatus ?? ""} ${row.ref.reviewDecision ?? ""}`.toLowerCase();
 		matched = hay.includes(term);
 	}
 	return negated ? !matched : matched;
@@ -145,7 +158,7 @@ export function filterPrRows(
 	} else if (filterMode === "ready") {
 		list = rows.filter((r) => {
 			const approved =
-				r.ref.reviewDecision === "APPROVED" ||
+				isRowApprovedOnGitHub(r) ||
 				Boolean(r.state?.postedReviews.some((p) => p.sha === r.ref.headSha && p.event === "APPROVE"));
 			const ciOk = r.ref.ciOverall === "pass";
 			const notBlocked = r.ref.mergeable !== "CONFLICTING" && r.ref.mergeStateStatus !== "BLOCKED";
@@ -256,9 +269,9 @@ export function renderPrFilterBar(options: {
 function statusSortRank(row: PrSummaryRow): number {
 	if (row.busy) return 0;
 	if (row.awaitingApproval) return 1;
-	const isApproved = Boolean(
-		row.state?.postedReviews.some((r) => r.sha === row.ref.headSha && r.event === "APPROVE"),
-	);
+	const isApproved =
+		Boolean(row.state?.postedReviews.some((r) => r.sha === row.ref.headSha && r.event === "APPROVE")) ||
+		isRowApprovedOnGitHub(row);
 	if (isApproved) return 5;
 	const st = row.state?.status ?? "queued";
 	if (st === "reviewing") return 2;
@@ -361,9 +374,9 @@ export function renderPrSidebar(
 	for (let i = 0; i < slice.length; i++) {
 		const row = slice[i]!;
 		const isSelected = nextOffset + i === selectedIndex;
-		const isApproved = Boolean(
-			row.state?.postedReviews.some((r) => r.sha === row.ref.headSha && r.event === "APPROVE"),
-		);
+		const isApproved =
+			Boolean(row.state?.postedReviews.some((r) => r.sha === row.ref.headSha && r.event === "APPROVE")) ||
+			isRowApprovedOnGitHub(row);
 		const stDot = row.busy
 			? `${CYAN}${spin}${RESET}`
 			: row.awaitingApproval
@@ -479,28 +492,33 @@ export function renderPrTable(
 		const repoShort = row.ref.ownerRepo.includes("/") ? row.ref.ownerRepo.split("/")[1]! : row.ref.ownerRepo;
 		const repoStr = showRepo ? `${FG_MUTED}${padRight(truncatePlain(repoShort, colRepo), colRepo)}${RESET}` : "";
 
-		const isApproved = Boolean(
+		const isLocallyApproved = Boolean(
 			row.state?.postedReviews.some((r) => r.sha === row.ref.headSha && r.event === "APPROVE"),
 		);
+		const approvers = getRowApprovers(row);
+		const isGhApproved = isRowApprovedOnGitHub(row);
 		const rawLifecycle = row.state?.status ?? "queued";
+		const isPeerApprovedQueued = !isLocallyApproved && isGhApproved && rawLifecycle === "queued";
 		const statusRaw = row.busy
 			? `${spin} WORKING`
 			: row.awaitingApproval
 				? row.approvalKind === "push"
 					? "◆ PUSH APPR"
 					: "◆ APPROVAL"
-				: isApproved
+				: isLocallyApproved
 					? "✓ APPROVED"
-					: rawLifecycle === "reviewed"
-						? "✓ REVIEWED"
-						: rawLifecycle === "reviewing"
-							? "● REVIEWING"
-							: `○ ${rawLifecycle.toUpperCase()}`;
+					: isPeerApprovedQueued
+						? "✓ GH APPR"
+						: rawLifecycle === "reviewed"
+							? "✓ REVIEWED"
+							: rawLifecycle === "reviewing"
+								? "● REVIEWING"
+								: `○ ${rawLifecycle.toUpperCase()}`;
 		const statusColored = row.busy
 			? `${CYAN}${BOLD}${padRight(statusRaw, colStatus)}${RESET}`
 			: row.awaitingApproval
 				? `${YELLOW}${BOLD}${padRight(statusRaw, colStatus)}${RESET}`
-				: isApproved
+				: isLocallyApproved || isPeerApprovedQueued
 					? `${BRIGHT_GREEN}${BOLD}${padRight(statusRaw, colStatus)}${RESET}`
 					: rawLifecycle === "reviewing"
 						? `${MAGENTA}${padRight(statusRaw, colStatus)}${RESET}`
@@ -547,13 +565,30 @@ export function renderPrTable(
 		const hasUnread = Boolean(row.ref.hasUnreadComments || row.state?.hasUnreadComments);
 		const draftPrefix = row.ref.isDraft ? "[DRAFT] " : "";
 		const unreadPrefix = hasUnread ? "[💬 new] " : "";
-		const titleDisplay = `${draftPrefix}${unreadPrefix}${row.ref.title}`;
-		const titleClipped = padRight(truncatePlain(titleDisplay, colTitle), colTitle);
-		const titleStr = hasUnread
-			? `${CYAN}${isSelected ? BOLD : ""}${titleClipped}${RESET}`
+		const peerApprovalTagPlain = isGhApproved
+			? approvers.length > 0
+				? `[✓ @${approvers[0]}${approvers.length > 1 ? ` +${approvers.length - 1}` : ""}] `
+				: !isLocallyApproved && !isPeerApprovedQueued
+					? "[✓ GH] "
+					: ""
+			: "";
+		const styledPrefixes: string[] = [];
+		if (peerApprovalTagPlain) {
+			styledPrefixes.push(`${BRIGHT_GREEN}${BOLD}${peerApprovalTagPlain.trimEnd()}${RESET}`);
+		}
+		if (draftPrefix) {
+			styledPrefixes.push(`${YELLOW}[DRAFT]${RESET}`);
+		}
+		if (unreadPrefix) {
+			styledPrefixes.push(`${CYAN}${BOLD}[💬 new]${RESET}`);
+		}
+		const titleColor = hasUnread
+			? `${CYAN}${isSelected ? BOLD : ""}`
 			: row.ref.isDraft
-				? `${FG_MUTED}${titleClipped}${RESET}`
-				: `${isSelected ? `${FG_TEXT}${BOLD}` : FG_TEXT}${titleClipped}${RESET}`;
+				? FG_MUTED
+				: `${isSelected ? `${FG_TEXT}${BOLD}` : FG_TEXT}`;
+		const titleStyled = `${styledPrefixes.length > 0 ? `${styledPrefixes.join(" ")} ` : ""}${titleColor}${row.ref.title}${RESET}`;
+		const titleStr = padAnsiRight(truncateAnsi(titleStyled, colTitle), colTitle);
 
 		const rowParts = [
 			prStr,
@@ -637,6 +672,15 @@ export function renderTablePreviewPane(
 	const mergeState = row.ref.mergeStateStatus ?? row.state?.mergeStateStatus;
 	const reviewDec = row.ref.reviewDecision ?? row.state?.reviewDecision;
 	const mergeable = row.ref.mergeable ?? row.state?.mergeable;
+	const approvers = getRowApprovers(row);
+	const isGhApproved = isRowApprovedOnGitHub(row);
+	const isQueuedPeerApproved = isGhApproved && (row.state?.status ?? "queued") === "queued";
+	if (isGhApproved) {
+		const whoStr = approvers.length > 0 ? ` by ${approvers.map((u) => `@${u}`).join(", ")}` : "";
+		const skipNote = isQueuedPeerApproved ? `  ${FG_MUTED}(auto-review skipped · r: review)${RESET}` : "";
+		const apprText = padAnsiRight(` ${BRIGHT_GREEN}${BOLD}✓ APPROVED ON GITHUB${RESET}${GREEN}${whoStr}${RESET}${skipNote}`, cols);
+		lines.push(`${BG_BANNER}${apprText.replace(/\x1b\[0m/g, `${RESET}${BG_BANNER}`)}${RESET}`);
+	}
 	if (mergeable === "CONFLICTING" || mergeState === "DIRTY") {
 		const conflictText = padAnsiRight(
 			` ${RED}${BOLD}✗ MERGE CONFLICTS${RESET} ${RED}with ${row.ref.baseRef}${RESET}  ${FG_MUTED}(U: rebase)${RESET}`,
@@ -657,7 +701,7 @@ export function renderTablePreviewPane(
 				cols,
 			),
 		);
-	} else if (reviewDec === "APPROVED" && ciOverall === "pass" && mergeState !== "BLOCKED") {
+	} else if (isGhApproved && ciOverall === "pass" && mergeState !== "BLOCKED") {
 		lines.push(
 			truncateAnsi(
 				`${BRIGHT_GREEN}${BOLD}✓ READY TO MERGE:${RESET} ${GREEN}approved & CI green${RESET} ${FG_MUTED}(G: merge)${RESET}`,

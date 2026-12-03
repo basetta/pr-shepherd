@@ -122,6 +122,7 @@ export function renderDetailPane(
 		row.ref.mergeable ?? row.state?.mergeable,
 		row.ref.mergeStateStatus ?? row.state?.mergeStateStatus,
 		row.ref.reviewDecision ?? row.state?.reviewDecision,
+		row.ref.approvedBy ?? row.state?.approvedBy,
 	);
 	const reviewedMark = (detail.lastReviewedSha ?? row.state?.lastReviewedSha) === row.ref.headSha ? "✓" : "·";
 	const draftBadge = row.ref.isDraft ? ` ${YELLOW}[DRAFT]${RESET}` : "";

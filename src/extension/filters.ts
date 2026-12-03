@@ -1,9 +1,29 @@
 import type { PrFilterConfig } from "../config.ts";
 
+export function isPrApprovedOnGitHub(pr: {
+	readonly reviewDecision?: string;
+	readonly approvedBy?: readonly string[];
+}): boolean {
+	return pr.reviewDecision === "APPROVED" || (pr.approvedBy !== undefined && pr.approvedBy.length > 0);
+}
+
 export function shouldAutoReviewPr(
-	pr: { readonly author: string; readonly labels?: readonly string[] },
+	pr: {
+		readonly author: string;
+		readonly labels?: readonly string[];
+		readonly reviewDecision?: string;
+		readonly approvedBy?: readonly string[];
+	},
 	filters?: PrFilterConfig,
 ): { readonly autoReview: boolean; readonly reason?: string } {
+	if (filters?.skipApproved !== false && isPrApprovedOnGitHub(pr)) {
+		const approvers = (pr.approvedBy ?? []).filter(Boolean);
+		const reason =
+			approvers.length > 0
+				? `approved on GitHub by ${approvers.map((a) => `@${a}`).join(", ")}`
+				: "approved on GitHub";
+		return { autoReview: false, reason };
+	}
 	if (!filters) return { autoReview: true };
 	if (filters.autoReview === false) return { autoReview: false, reason: "auto_review disabled" };
 

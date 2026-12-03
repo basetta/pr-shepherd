@@ -170,6 +170,8 @@ async function runOneShotCommand(
 				openFindings: p.state?.findings.filter((f) => f.status === "open").length ?? 0,
 				totalFindings: p.state?.findings.length ?? 0,
 				awaitingApproval: p.awaitingApproval,
+				reviewDecision: p.ref.reviewDecision ?? p.state?.reviewDecision ?? null,
+				approvedBy: p.ref.approvedBy ?? p.state?.approvedBy ?? [],
 				hasUnreadComments: Boolean(p.ref.hasUnreadComments || p.state?.hasUnreadComments),
 				url: p.ref.url,
 			})),
@@ -182,8 +184,15 @@ async function runOneShotCommand(
 			`PR Shepherd Status — ${payload.repoCount} repo(s), ${payload.prCount} PR(s), ${payload.approvalCount} pending approval(s)`,
 		);
 		for (const p of payload.prs) {
+			const approverBadge =
+				p.approvedBy.length > 0
+					? [`approved:${p.approvedBy.map((u) => `@${u}`).join(",")}`]
+					: p.reviewDecision === "APPROVED"
+						? ["approved:GH"]
+						: [];
 			const badges = [
 				p.status,
+				...approverBadge,
 				`ci:${p.ciOverall}`,
 				`findings:${p.openFindings}/${p.totalFindings}`,
 				...(p.awaitingApproval ? ["APPROVAL"] : []),

@@ -148,7 +148,8 @@ repos = [
 ]
 
 [filters]
-auto_review = true   # set false to track PRs as queued and review on demand (r)
+auto_review = true     # set false to track PRs as queued and review on demand (r)
+skip_approved = true   # skip auto-reviewing PRs already approved on GitHub (set false to review anyway)
 ignore_authors = ["dependabot[bot]", "renovate[bot]"]
 # include_authors = []
 # include_labels = []

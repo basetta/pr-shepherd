@@ -2118,3 +2118,54 @@ test("runInteractiveTui: wide terminal renders split-pane layout and 'z' toggles
 	const action = await tuiPromise;
 	assert.equal(action, "quit");
 });
+
+test("peer GitHub approval sign renders in PR table, preview pane, merge badge, and status filters", () => {
+	const peerQueuedRef = makePrRef({
+		number: 511,
+		title: "Peer approved feature",
+		author: "alice",
+		reviewDecision: "APPROVED",
+		approvedBy: ["bob", "carol"],
+		ciOverall: "pass",
+	});
+	const peerQueuedRow = makePrRow(peerQueuedRef, {
+		state: makePrState(peerQueuedRef, { status: "queued", approvedBy: ["bob", "carol"] }),
+	});
+	const peerReviewedRef = makePrRef({
+		number: 512,
+		title: "Reviewed and also peer approved",
+		author: "alice",
+		approvedBy: ["dave"],
+		ciOverall: "pass",
+	});
+	const peerReviewedRow = makePrRow(peerReviewedRef, {
+		state: makePrState(peerReviewedRef, { status: "reviewed", approvedBy: ["dave"] }),
+	});
+
+	assert.equal(getEffectivePrStatus(peerQueuedRow), "approved");
+	assert.equal(getEffectivePrStatus(peerReviewedRow), "reviewed");
+	assert.deepEqual(
+		filterPrRows([peerQueuedRow, peerReviewedRow], "all", "is:approved").map((r) => r.ref.number),
+		[511, 512],
+	);
+	assert.deepEqual(
+		filterPrRows([peerQueuedRow, peerReviewedRow], "ready", "").map((r) => r.ref.number),
+		[511, 512],
+	);
+
+	const tablePlain = renderPrTable([peerQueuedRow, peerReviewedRow], 0, 0, "⠋", 120, 6, () => {})
+		.map(stripAnsi)
+		.join("\n");
+	assert.match(tablePlain, /✓ GH APPR/);
+	assert.match(tablePlain, /\[✓ @bob \+1\]/);
+	assert.match(tablePlain, /✓ REVIEWED/);
+	assert.match(tablePlain, /\[✓ @dave\]/);
+
+	const previewPlain = renderTablePreviewPane(peerQueuedRow, undefined, undefined, new Map(), "⠋", Date.now(), 100, 10)
+		.map(stripAnsi)
+		.join("\n");
+	assert.match(previewPlain, /✓ APPROVED ON GITHUB by @bob, @carol/);
+	assert.match(previewPlain, /auto-review skipped · r: review/);
+
+	assert.match(stripAnsi(formatMergeBadge("MERGEABLE", "CLEAN", "APPROVED", ["bob", "carol"])), /GH:APPR \(@bob \+1\)/);
+});

@@ -26,6 +26,8 @@ export interface SelectableModel {
 
 export interface PrFilterConfig {
 	readonly autoReview?: boolean;
+	/** Skip auto-reviewing PRs already approved on GitHub by another reviewer (default: true). */
+	readonly skipApproved?: boolean;
 	readonly ignoreAuthors?: readonly string[];
 	readonly includeAuthors?: readonly string[];
 	readonly includeLabels?: readonly string[];
@@ -484,6 +486,14 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		review?.auto_review,
 		review?.autoReview,
 	);
+	const skipApproved = pickBool(
+		filtersTable?.skip_approved,
+		filtersTable?.skipApproved,
+		raw.skip_approved,
+		raw.skipApproved,
+		review?.skip_approved,
+		review?.skipApproved,
+	);
 	const ignoreAuthors = pickStringArray(
 		filtersTable?.ignore_authors,
 		filtersTable?.ignoreAuthors,
@@ -510,12 +520,14 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 	);
 	const filters: PrFilterConfig | undefined =
 		autoReview !== undefined ||
+		skipApproved !== undefined ||
 		ignoreAuthors !== undefined ||
 		includeAuthors !== undefined ||
 		includeLabels !== undefined ||
 		ignoreLabels !== undefined
 			? {
 					...(autoReview !== undefined ? { autoReview } : {}),
+					...(skipApproved !== undefined ? { skipApproved } : {}),
 					...(ignoreAuthors !== undefined ? { ignoreAuthors } : {}),
 					...(includeAuthors !== undefined ? { includeAuthors } : {}),
 					...(includeLabels !== undefined ? { includeLabels } : {}),
@@ -624,6 +636,12 @@ function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideC
 			entry.auto_review,
 			entry.autoReview,
 		);
+		const skipApproved = pickBool(
+			filtersTable?.skip_approved,
+			filtersTable?.skipApproved,
+			entry.skip_approved,
+			entry.skipApproved,
+		);
 		const ignoreAuthors = pickStringArray(
 			filtersTable?.ignore_authors,
 			filtersTable?.ignoreAuthors,
@@ -650,12 +668,14 @@ function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideC
 		);
 		const filters: PrFilterConfig | undefined =
 			autoReview !== undefined ||
+			skipApproved !== undefined ||
 			ignoreAuthors !== undefined ||
 			includeAuthors !== undefined ||
 			includeLabels !== undefined ||
 			ignoreLabels !== undefined
 				? {
 						...(autoReview !== undefined ? { autoReview } : {}),
+						...(skipApproved !== undefined ? { skipApproved } : {}),
 						...(ignoreAuthors !== undefined ? { ignoreAuthors } : {}),
 						...(includeAuthors !== undefined ? { includeAuthors } : {}),
 						...(includeLabels !== undefined ? { includeLabels } : {}),
@@ -784,6 +804,9 @@ export function writeStarterConfig(
 		filters?.autoReview !== undefined
 			? `auto_review = ${filters.autoReview}`
 			: "# auto_review = true   # set false to track PRs as queued and review on demand (r / review <pr>)",
+		filters?.skipApproved !== undefined
+			? `skip_approved = ${filters.skipApproved}`
+			: "# skip_approved = true # skip auto-reviewing PRs already approved on GitHub (set false to review anyway)",
 		filters?.ignoreAuthors
 			? `ignore_authors = ${formatStrArray(filters.ignoreAuthors)}`
 			: '# ignore_authors = ["dependabot[bot]", "renovate[bot]"]',
@@ -1100,6 +1123,7 @@ export function parseCliConfig(
 
 	const filters: PrFilterConfig | undefined =
 		autoReviewFilter !== undefined ||
+		file.filters?.skipApproved !== undefined ||
 		file.filters?.ignoreAuthors !== undefined ||
 		file.filters?.includeAuthors !== undefined ||
 		file.filters?.includeLabels !== undefined ||

@@ -10,6 +10,7 @@ import type { LiveState, UsageState } from "@earendil-works/pi-durable";
 import { checkBlockedBashCommand, isDirectGitPushCommand } from "../src/extension.ts";
 import {
 	createCliGitHubAdapter,
+	extractApproversFromReviews,
 	extractFailureLogSnippet,
 	isGitRemoteAuthError,
 	isNoisyDiffFile,
@@ -700,4 +701,28 @@ test("getPrDiff omits noisy lockfiles by default, includes commit log, and allow
 	} finally {
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
+});
+
+test("extractApproversFromReviews tracks latest decisive approval per reviewer and ignores follow-up comments", () => {
+	const approvers = extractApproversFromReviews(
+		[
+			// Out of order timestamps + follow-up COMMENTED after APPROVED
+			{ author: { login: "bob" }, state: "COMMENTED", submittedAt: "2026-12-01T12:00:00Z" },
+			{ author: { login: "bob" }, state: "APPROVED", submittedAt: "2026-12-01T10:00:00Z" },
+			// Carol approved, then requested changes -> no longer approving
+			{ author: { login: "carol" }, state: "APPROVED", submittedAt: "2026-12-01T09:00:00Z" },
+			{ author: { login: "carol" }, state: "CHANGES_REQUESTED", submittedAt: "2026-12-01T11:00:00Z" },
+			// Dave was dismissed -> no longer approving
+			{ author: { login: "dave" }, state: "APPROVED", submittedAt: "2026-12-01T09:30:00Z" },
+			{ author: { login: "dave" }, state: "DISMISSED", submittedAt: "2026-12-01T11:30:00Z" },
+			// Eve requested changes first, then approved -> approving
+			{ author: { login: "eve" }, state: "CHANGES_REQUESTED", submittedAt: "2026-12-01T08:00:00Z" },
+			{ author: { login: "eve" }, state: "APPROVED", submittedAt: "2026-12-01T13:00:00Z" },
+			// PR author self-review is ignored
+			{ author: { login: "alice" }, state: "APPROVED", submittedAt: "2026-12-01T14:00:00Z" },
+		],
+		"Alice",
+	);
+	assert.deepEqual(approvers, ["bob", "eve"]);
+	assert.deepEqual(extractApproversFromReviews([]), []);
 });

@@ -121,6 +121,7 @@ export function formatMergeBadge(
 	mergeable: string | undefined,
 	mergeStateStatus: string | undefined,
 	reviewDecision: string | undefined,
+	approvedBy?: readonly string[],
 ): string {
 	const parts: string[] = [];
 	if (mergeable === "CONFLICTING" || mergeStateStatus === "DIRTY") {
@@ -132,7 +133,11 @@ export function formatMergeBadge(
 	} else if (mergeStateStatus === "CLEAN") {
 		parts.push(`${GREEN}CLEAN${RESET}`);
 	}
-	if (reviewDecision === "APPROVED") {
+	const approvers = (approvedBy ?? []).filter(Boolean);
+	if (approvers.length > 0) {
+		const who = `@${approvers[0]}${approvers.length > 1 ? ` +${approvers.length - 1}` : ""}`;
+		parts.push(`${BRIGHT_GREEN}GH:APPR (${who})${RESET}`);
+	} else if (reviewDecision === "APPROVED") {
 		parts.push(`${BRIGHT_GREEN}GH:APPR${RESET}`);
 	} else if (reviewDecision === "CHANGES_REQUESTED") {
 		parts.push(`${RED}GH:CHG${RESET}`);

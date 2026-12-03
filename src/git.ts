@@ -46,8 +46,58 @@ export interface GitHubPrSummary {
 	readonly mergeable?: string;
 	readonly mergeStateStatus?: string;
 	readonly reviewDecision?: string;
+	readonly approvedBy?: readonly string[];
 	readonly labels?: readonly string[];
 	readonly commentCount?: number;
+}
+
+export interface RawGitHubReviewEntry {
+	readonly author?: { readonly login?: string } | null;
+	readonly state?: string;
+	readonly submittedAt?: string;
+}
+
+/**
+ * Extract unique reviewer logins whose latest decisive GitHub review state is `APPROVED`.
+ * Follow-up `COMMENTED` or `PENDING` reviews do not clear an earlier approval;
+ * a later `CHANGES_REQUESTED` or `DISMISSED` from the same reviewer does.
+ */
+export function extractApproversFromReviews(
+	reviews: readonly RawGitHubReviewEntry[] | undefined,
+	prAuthor?: string,
+): string[] {
+	if (!Array.isArray(reviews) || reviews.length === 0) return [];
+	const normalizedPrAuthor = prAuthor?.trim().toLowerCase();
+	const indexed = reviews.map((r, index) => ({
+		review: r,
+		index,
+		ts: r?.submittedAt ? Date.parse(r.submittedAt) : Number.NaN,
+	}));
+	indexed.sort((a, b) => {
+		const aValid = Number.isFinite(a.ts);
+		const bValid = Number.isFinite(b.ts);
+		if (aValid && bValid && a.ts !== b.ts) return a.ts - b.ts;
+		return a.index - b.index;
+	});
+
+	const latestByReviewer = new Map<string, { login: string; state: string }>();
+	for (const { review } of indexed) {
+		const login = typeof review?.author?.login === "string" ? review.author.login.trim() : "";
+		const state = typeof review?.state === "string" ? review.state.toUpperCase() : "";
+		if (!login || !state) continue;
+		const key = login.toLowerCase();
+		if (normalizedPrAuthor && key === normalizedPrAuthor) continue;
+		if (state === "APPROVED" || state === "CHANGES_REQUESTED" || state === "DISMISSED") {
+			latestByReviewer.delete(key);
+			latestByReviewer.set(key, { login, state });
+		}
+	}
+
+	const approvers: string[] = [];
+	for (const entry of latestByReviewer.values()) {
+		if (entry.state === "APPROVED") approvers.push(entry.login);
+	}
+	return approvers;
 }
 
 export interface RebasePrResult {
@@ -416,7 +466,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 				reviewDecision?: string;
 				labels?: Array<{ name?: string } | string>;
 				comments?: unknown[];
-				reviews?: unknown[];
+				reviews?: RawGitHubReviewEntry[];
 			}>;
 			return raw.map((pr) => {
 				const rollup = summarizeStatusCheckRollup(pr.statusCheckRollup);
@@ -430,6 +480,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					? (Array.isArray(pr.comments) ? pr.comments.length : 0) +
 						(Array.isArray(pr.reviews) ? pr.reviews.length : 0)
 					: undefined;
+				const approvedBy = extractApproversFromReviews(pr.reviews, pr.author?.login);
 				return {
 					number: pr.number,
 					title: pr.title,
@@ -447,6 +498,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					...(pr.mergeable ? { mergeable: pr.mergeable } : {}),
 					...(pr.mergeStateStatus ? { mergeStateStatus: pr.mergeStateStatus } : {}),
 					...(pr.reviewDecision ? { reviewDecision: pr.reviewDecision } : {}),
+					...(approvedBy.length > 0 ? { approvedBy } : {}),
 					...(labels && labels.length > 0 ? { labels } : {}),
 					...(commentCount !== undefined ? { commentCount } : {}),
 				};

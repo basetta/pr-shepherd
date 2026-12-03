@@ -98,6 +98,7 @@ export type TrackedPrRef = {
 	mergeable?: string;
 	mergeStateStatus?: string;
 	reviewDecision?: string;
+	approvedBy?: string[];
 	labels?: string[];
 	commentCount?: number;
 	lastSeenCommentCount?: number;
@@ -167,6 +168,7 @@ export type PrState = {
 	mergeable?: string;
 	mergeStateStatus?: string;
 	reviewDecision?: string;
+	approvedBy?: string[];
 	commentCount?: number;
 	hasUnreadComments?: boolean;
 	commentsSnapshot?: PrCommentsSnapshot;

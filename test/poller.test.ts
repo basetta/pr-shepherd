@@ -976,3 +976,142 @@ test("PR Shepherd poller: short-circuits remaining PRs in repo when git remote a
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("PR Shepherd poller: skips auto-reviewing PRs already approved by another person, persists approvedBy, and allows manual reviewPr", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-peer-approved-"));
+	try {
+		const { repoPath, initialSha, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		let ensureWorktreeCalls = 0;
+		let openPrs: GitHubPrSummary[] = [
+			{
+				number: 601,
+				title: "Already peer-approved PR",
+				author: "alice",
+				url: "https://github.com/acme/demo/pull/601",
+				baseRefName: "main",
+				headRefName: "feat/peer-approved",
+				headRefOid: prSha,
+				isDraft: false,
+				updatedAt: "2026-12-03T10:00:00Z",
+				reviewDecision: "APPROVED",
+				approvedBy: ["bob"],
+			},
+			{
+				number: 602,
+				title: "Unapproved PR",
+				author: "alice",
+				url: "https://github.com/acme/demo/pull/602",
+				baseRefName: "main",
+				headRefName: "feat/unapproved",
+				headRefOid: prSha,
+				isDraft: false,
+				updatedAt: "2026-12-03T10:01:00Z",
+			},
+		];
+
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return openPrs;
+			},
+			async ensureWorktree() {
+				ensureWorktreeCalls += 1;
+				return repoPath;
+			},
+			async getPrDiff() {
+				return { mode: "full", range: `${initialSha}..${prSha}`, changedFiles: "a.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "OK";
+			},
+			async postReview() {
+				return "posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "m1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([
+			fauxAssistantMessage(
+				[fauxToolCall("record_findings", { summary: "Reviewed #602", findings: [] }, { id: "rec-602" })],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Done #602."),
+			fauxAssistantMessage(
+				[fauxToolCall("record_findings", { summary: "Manually reviewed #601", findings: [] }, { id: "rec-601" })],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Done #601."),
+		]);
+
+		const events: string[] = [];
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "m1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+				onEvent: (msg) => events.push(msg),
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => {
+				const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+				return rows.length === 2 && rows.some((r) => r.ref.number === 602 && r.state?.status === "reviewed");
+			});
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+			const pr601 = rows.find((r) => r.ref.number === 601)!;
+			const pr602 = rows.find((r) => r.ref.number === 602)!;
+
+			// #601 was NOT auto-reviewed (stayed queued, no worktree created) and recorded @bob as approver
+			assert.equal(pr601.state?.status, "queued");
+			assert.deepEqual(pr601.ref.approvedBy, ["bob"]);
+			assert.deepEqual(pr601.state?.approvedBy, ["bob"]);
+			assert.equal(ensureWorktreeCalls, 1); // Only #602 created a worktree
+			assert.ok(events.some((e) => e.includes("acme/demo#601") && e.includes("approved on GitHub by @bob")));
+
+			// #602 later gets approved by @carol on GitHub -> metadata syncs & logs event without re-reviewing
+			assert.equal(pr602.ref.approvedBy, undefined);
+			openPrs = openPrs.map((p) => (p.number === 602 ? { ...p, reviewDecision: "APPROVED", approvedBy: ["carol"] } : p));
+			await shepherd.triggerPoll("peer-approved-sync", BACKGROUND_CONTEXT);
+			await waitUntil(async () => {
+				const updated = (await shepherd.listPrs(BACKGROUND_CONTEXT)).find((r) => r.ref.number === 602);
+				return updated?.ref.approvedBy?.[0] === "carol";
+			});
+			assert.ok(events.some((e) => e.includes("acme/demo#602 approved on GitHub by @carol")));
+			assert.equal(ensureWorktreeCalls, 1);
+
+			// User can still explicitly start a manual review on #601 via reviewPr()
+			await shepherd.reviewPr("601", BACKGROUND_CONTEXT);
+			await waitUntil(async () => {
+				const d = await shepherd.getPrDetails("601", BACKGROUND_CONTEXT);
+				return d.state?.status === "reviewed";
+			});
+			assert.equal(ensureWorktreeCalls, 2);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

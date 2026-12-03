@@ -5,6 +5,7 @@ export {
 	checkBlockedBashCommand,
 	createPrShepherdExtension,
 	isDirectGitPushCommand,
+	isPrApprovedOnGitHub,
 	shouldAutoReviewPr,
 	type PollerCheckpoint,
 	type PollerInput,
