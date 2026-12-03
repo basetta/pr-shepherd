@@ -157,9 +157,10 @@ const RIGHT_HELP_SECTIONS: readonly HelpSection[] = [
 			{ key: "[ / ]", desc: "Previous / Next PR (stays in inspector)" },
 			{ key: "/  n / N", desc: "Search inside active tab (next / prev)" },
 			{ key: "{ / }", desc: "Jump prev / next file, check, or entry" },
-			{ key: "Enter / w", desc: "Answer or ask about finding (Tab 1)", accent: "green" },
-			{ key: "d / O / D", desc: "Status / Open editor / Jump to diff" },
-			{ key: "y / Y", desc: "Copy finding/draft/URL / Full Markdown" },
+			{ key: "Enter / w", desc: "Answer finding (Tab 1) or address comment (Tab 6)", accent: "green" },
+			{ key: "R / d", desc: "Reply on GH (Tab 6) / Status or resolve thread" },
+			{ key: "O / D", desc: "Open file:line in editor / Jump to file diff" },
+			{ key: "y / Y", desc: "Copy finding/comment/draft/URL / Full Markdown" },
 			{ key: "e / v / i / 6", desc: "Edit draft / Diff mode / CI / Comments" },
 		],
 	},
@@ -661,10 +662,11 @@ export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boo
 								]
 							: tab === "comments"
 								? [
+										{ key: "w", label: "address", accent: GREEN },
+										{ key: "R", label: "reply", accent: CYAN },
+										{ key: "d", label: "resolve" },
+										{ key: "D", label: "diff" },
 										{ key: "6", label: "refresh" },
-										{ key: "o", label: "GitHub" },
-										{ key: "{/}", label: "entry" },
-										{ key: "/", label: "find" },
 									]
 								: [
 										{ key: "{/}", label: "msg" },

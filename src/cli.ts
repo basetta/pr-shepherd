@@ -1038,7 +1038,8 @@ async function runRepl(options: {
 									: c.kind === "review_comment"
 										? `[INLINE ${c.path ?? ""}${c.line ? `:${c.line}` : ""}]`
 										: "[COMMENT]";
-							console.log(`  ${CYAN}${tag}${RESET} @${c.author}${ts}`);
+							const resolvedBadge = c.isResolved ? ` ${GREEN}[RESOLVED]${RESET}` : c.isOutdated ? ` ${DIM}[OUTDATED]${RESET}` : "";
+							console.log(`  ${CYAN}${tag}${RESET}${resolvedBadge} @${c.author}${ts}`);
 							for (const bodyLine of c.body.split("\n")) {
 								console.log(`    ${bodyLine}`);
 							}

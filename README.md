@@ -195,7 +195,7 @@ The TUI uses a dark-slate theme with rounded panels, keycap legends, and an auto
 3. **`3:Live`** — Streaming agent thinking, active tool calls, and conversation transcript (`{`/`}` jump messages)
 4. **`4:Changes`** — Full colorized PR diff (`base..head`, omitting lockfiles) and local agent edits (`v` toggles between **PR Diff** and **Agent Edits**, `{`/`}` jump files)
 5. **`5:CI`** — Check statuses and failing GitHub Actions logs (`i` refresh, `w` ask agent to fix CI, `{`/`}` jump checks)
-6. **`6:Comments`** — GitHub issue comments, reviews, and inline threads (`6` refresh, `{`/`}` jump entries)
+6. **`6:Comments`** — Selectable GitHub issue comments, reviews, and inline threads with resolved/outdated status (`↑`/`↓` select, `w` address with agent, `R` reply on GitHub, `d` resolve/unresolve thread, `D` jump to diff, `O` open in editor, `6` refresh)
 
 Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked side-question and read the full Markdown answer in a scrollable modal (`y` to copy).
 

@@ -689,22 +689,52 @@ export function renderDetailPane(
 			commentLines.push(`${DIM}Loading GitHub PR comments & review threads... (press '6' to refresh)${RESET}`);
 		} else {
 			const fetchedTs = new Date(snap.fetchedAt).toLocaleTimeString();
+			const unresolvedThreads = new Set(
+				snap.comments.filter((c) => c.threadId && !c.isResolved).map((c) => c.threadId),
+			).size;
+			const resolvedThreads = new Set(
+				snap.comments.filter((c) => c.threadId && c.isResolved).map((c) => c.threadId),
+			).size;
+			const threadSummary =
+				unresolvedThreads > 0 || resolvedThreads > 0
+					? ` · ${unresolvedThreads} open / ${resolvedThreads} resolved thread(s)`
+					: "";
 			commentLines.push(
-				`${BOLD}GitHub PR Comments & Reviews${RESET}  ${DIM}(${snap.comments.length} item(s) · fetched ${fetchedTs} · '6': refresh · {/}: prev/next · '/': search · 'o': GitHub)${RESET}`,
+				`${BOLD}GitHub PR Comments & Reviews${RESET}  ${DIM}(${snap.comments.length} item(s)${threadSummary} · fetched ${fetchedTs})${RESET}`,
+			);
+			commentLines.push(
+				`${DIM}  ↑/↓:select  w:address w/ agent  R:reply on GH  d:resolve/unresolve  D:diff  O:editor  6:refresh${RESET}`,
 			);
 			if (snap.error) {
 				commentLines.push(`${RED}${snap.error}${RESET}`);
 			}
-			commentLines.push(`${DIM}${"─".repeat(Math.min(72, cols - 2))}${RESET}`);
+			commentLines.push(`${FG_BORDER}${"─".repeat(Math.min(80, cols - 2))}${RESET}`);
 			if (snap.comments.length === 0) {
 				commentLines.push(`${DIM}No comments or reviews on this PR yet.${RESET}`);
 			} else {
-				for (const entry of snap.comments) {
+				const selectedIdx = Math.max(
+					0,
+					Math.min(detailNav?.selectedCommentIndex ?? 0, snap.comments.length - 1),
+				);
+				for (let idx = 0; idx < snap.comments.length; idx++) {
+					const entry = snap.comments[idx]!;
+					const isSelected = idx === selectedIdx;
 					sectionLines.push({
 						line: commentLines.length,
 						label: `@${entry.author}${entry.path ? ` (${entry.path})` : ""}`,
 					});
 					const ts = entry.createdAt ? ` ${DIM}${new Date(entry.createdAt).toLocaleString()}${RESET}` : "";
+					const statusTags: string[] = [];
+					if (entry.isResolved) {
+						statusTags.push(`${BRIGHT_GREEN}[✓ RESOLVED]${RESET}`);
+					} else if (entry.threadId) {
+						statusTags.push(`${YELLOW}[OPEN]${RESET}`);
+					}
+					if (entry.isOutdated) {
+						statusTags.push(`${DIM}[OUTDATED]${RESET}`);
+					}
+					const statusSuffix = statusTags.length > 0 ? ` ${statusTags.join(" ")}` : "";
+					let headerLine: string;
 					if (entry.kind === "review") {
 						const stateColor =
 							entry.state === "APPROVED"
@@ -712,19 +742,23 @@ export function renderDetailPane(
 								: entry.state === "CHANGES_REQUESTED"
 									? RED
 									: YELLOW;
-						commentLines.push(
-							`${stateColor}${BOLD}[${entry.state ?? "REVIEW"}]${RESET} ${CYAN}@${entry.author}${RESET}${ts}`,
-						);
+						headerLine = `${stateColor}${BOLD}[${entry.state ?? "REVIEW"}]${RESET} ${CYAN}@${entry.author}${RESET}${statusSuffix}${ts}`;
 					} else if (entry.kind === "review_comment") {
 						const loc = entry.path ? `${entry.path}${entry.line ? `:${entry.line}` : ""}` : "inline";
 						const replyTag = entry.inReplyToId ? ` ${DIM}(reply)${RESET}` : "";
-						commentLines.push(
-							`${MAGENTA}${BOLD}[INLINE]${RESET} ${CYAN}@${entry.author}${RESET} ${YELLOW}${loc}${RESET}${replyTag}${ts}`,
-						);
+						headerLine = `${MAGENTA}${BOLD}[INLINE]${RESET} ${CYAN}@${entry.author}${RESET} ${YELLOW}${loc}${RESET}${replyTag}${statusSuffix}${ts}`;
 					} else {
-						commentLines.push(`${BLUE}${BOLD}[COMMENT]${RESET} ${CYAN}@${entry.author}${RESET}${ts}`);
+						headerLine = `${BLUE}${BOLD}[COMMENT]${RESET} ${CYAN}@${entry.author}${RESET}${statusSuffix}${ts}`;
 					}
-					commentLines.push(...renderMarkdownLines(entry.body, cols - 3, { indent: "  " }));
+					commentLines.push(
+						isSelected ? applySelectedRowBg(headerLine, Math.max(20, cols - 2)) : `  ${headerLine}`,
+					);
+					commentLines.push(
+						...renderMarkdownLines(entry.body, cols - 4, {
+							indent: isSelected ? "  │ " : "    ",
+							dimBase: Boolean(entry.isResolved),
+						}),
+					);
 					commentLines.push("");
 				}
 			}

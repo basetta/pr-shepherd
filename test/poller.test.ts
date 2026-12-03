@@ -1234,3 +1234,154 @@ test("poller detects viewerLogin, enforces skipOwnPrs, and syncs requestedReview
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("actionable review threads: addressPrComment, replyToPrComment, and toggleReviewThreadResolved", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-threads-"));
+	try {
+		const { repoPath, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.db");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		const repliesPosted: Array<{ commentId?: number; body: string }> = [];
+		const resolvedCalls: Array<{ threadId: string; resolved: boolean }> = [];
+		let commentsState: import("../src/state.ts").PrCommentsSnapshot = {
+			fetchedAt: Date.now(),
+			comments: [
+				{
+					id: "9101",
+					kind: "review_comment",
+					author: "reviewer",
+					body: "This can throw when input is empty.",
+					createdAt: "2026-12-02T10:00:00Z",
+					path: "src/parser.ts",
+					line: 25,
+					databaseId: 9101,
+					threadId: "PRRT_abc123",
+					isResolved: false,
+				},
+				{
+					id: "IC_1",
+					kind: "issue_comment",
+					author: "pm",
+					body: "Ship after QA check.",
+					createdAt: "2026-12-02T10:05:00Z",
+				},
+			],
+		};
+
+		const adapter: GitHubAdapter = {
+			resolveOwnerRepo: async () => "acme/demo",
+			listOpenPrs: async () => [
+				{
+					number: 750,
+					title: "Parser refactor",
+					author: "alice",
+					baseRefName: "main",
+					headRefName: "feat/parser",
+					headRefOid: prSha,
+					url: "https://github.com/acme/demo/pull/750",
+					isDraft: false,
+					updatedAt: new Date().toISOString(),
+				},
+			],
+			ensureWorktree: async () => repoPath,
+			getPrDiff: async () => ({ mode: "full", range: "main...HEAD", changedFiles: "src/parser.ts", diff: "+1", truncated: false }),
+			getPrChecksAndComments: async () => "checks ok",
+			getPrComments: async () => commentsState,
+			replyToPrComment: async ({ commentId, body }) => {
+				repliesPosted.push({ commentId, body });
+				commentsState = {
+					fetchedAt: Date.now(),
+					comments: [
+						...commentsState.comments,
+						{
+							id: "9102",
+							kind: commentId !== undefined ? "review_comment" : "issue_comment",
+							author: "me",
+							body,
+							createdAt: "2026-12-02T10:10:00Z",
+							...(commentId !== undefined
+								? { inReplyToId: String(commentId), path: "src/parser.ts", line: 25, threadId: "PRRT_abc123", isResolved: false }
+								: {}),
+						},
+					],
+				};
+				return "replied";
+			},
+			setReviewThreadResolved: async ({ threadId, resolved }) => {
+				resolvedCalls.push({ threadId, resolved });
+				return { threadId, isResolved: resolved };
+			},
+			postReview: async () => "ok",
+			pushPrChanges: async ({ baseHeadSha }) => ({ pushedSha: baseHeadSha, committed: false, output: "noop" }),
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "m1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([
+			fauxAssistantMessage("Initial review done."),
+			fauxAssistantMessage("Addressed the empty input guard in src/parser.ts."),
+		]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 60 * 60 * 1000,
+					includeDrafts: false,
+					model: { provider: "faux", modelId: "m1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => {
+				const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+				return rows.length === 1 && !rows[0]!.busy;
+			});
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			// Load comments first
+			await shepherd.getPrComments("750", { refresh: true }, BACKGROUND_CONTEXT);
+
+			// 1. Reply to inline thread uses numeric commentId 9101 and refreshes snapshot
+			const replyRes = await shepherd.replyToPrComment("750", "9101", "Fixed with a null guard!", BACKGROUND_CONTEXT);
+			assert.equal(repliesPosted.length, 1);
+			assert.equal(repliesPosted[0]!.commentId, 9101);
+			assert.equal(replyRes.comments.comments.length, 3);
+
+			// 2. Toggle thread resolved updates both adapter and persisted snapshot for all comments in PRRT_abc123
+			const resolvedRes = await shepherd.toggleReviewThreadResolved("750", "9101", undefined, BACKGROUND_CONTEXT);
+			assert.deepEqual(resolvedCalls, [{ threadId: "PRRT_abc123", resolved: true }]);
+			assert.equal(resolvedRes.isResolved, true);
+			assert.equal(resolvedRes.comments.comments.find((c) => c.id === "9101")?.isResolved, true);
+			assert.equal(resolvedRes.comments.comments.find((c) => c.id === "9102")?.isResolved, true);
+
+			// Reject resolving a non-thread issue comment
+			await assert.rejects(
+				() => shepherd.toggleReviewThreadResolved("750", "IC_1", true, BACKGROUND_CONTEXT),
+				/Only inline GitHub review threads/,
+			);
+
+			// 3. Address comment steers the PR agent with comment context
+			const addrRes = await shepherd.addressPrComment("750", "9101", "Add unit test too", BACKGROUND_CONTEXT);
+			assert.equal(addrRes.ref.number, 750);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+			const details = await shepherd.getPrDetails("750", BACKGROUND_CONTEXT);
+			assert.ok(
+				details.recentMessages.some((m) => m.role === "user" && m.text.includes("This can throw when input is empty.") && m.text.includes("Add unit test too")),
+			);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

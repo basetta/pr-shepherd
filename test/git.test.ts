@@ -13,6 +13,7 @@ import {
 	extractApproversFromReviews,
 	extractFailureLogSnippet,
 	extractRequestedReviewers,
+	extractReviewThreadMap,
 	isGitRemoteAuthError,
 	isNoisyDiffFile,
 	parseActionsRunAndJob,
@@ -745,4 +746,72 @@ test("extractRequestedReviewers extracts unique user logins and ignores team req
 	]);
 	assert.deepEqual(reviewers, ["alice", "Bob"]);
 	assert.deepEqual(extractRequestedReviewers(undefined), []);
+});
+
+test("extractReviewThreadMap and parsePrCommentsSnapshot attach threadId, isResolved, isOutdated, and databaseId", () => {
+	const graphqlStdout = JSON.stringify({
+		data: {
+			repository: {
+				pullRequest: {
+					reviewThreads: {
+						nodes: [
+							{
+								id: "PRRT_thread_1",
+								isResolved: false,
+								isOutdated: true,
+								comments: { nodes: [{ databaseId: 9001 }, { databaseId: 9002 }] },
+							},
+							{
+								id: "PRRT_thread_2",
+								isResolved: true,
+								isOutdated: false,
+								comments: { nodes: [{ databaseId: 9003 }] },
+							},
+						],
+					},
+				},
+			},
+		},
+	});
+	const threadMap = extractReviewThreadMap(graphqlStdout);
+	assert.equal(threadMap.get(9001)?.threadId, "PRRT_thread_1");
+	assert.equal(threadMap.get(9001)?.isResolved, false);
+	assert.equal(threadMap.get(9001)?.isOutdated, true);
+	assert.equal(threadMap.get(9003)?.isResolved, true);
+	assert.equal(extractReviewThreadMap("not-json").size, 0);
+
+	const snapshot = parsePrCommentsSnapshot(
+		{ comments: [{ id: "IC_1", author: { login: "alice" }, body: "Looks good", createdAt: "2026-12-01T10:00:00Z" }] },
+		[
+			{
+				id: 9001,
+				user: { login: "bob" },
+				body: "Please handle null here",
+				path: "src/app.ts",
+				line: 42,
+				created_at: "2026-12-01T10:05:00Z",
+			},
+			{
+				id: 9003,
+				user: { login: "carol" },
+				body: "Nit: rename var",
+				path: "src/util.ts",
+				line: 10,
+				created_at: "2026-12-01T10:10:00Z",
+			},
+		],
+		123456,
+		threadMap,
+	);
+	assert.equal(snapshot.comments.length, 3);
+	const issue = snapshot.comments[0]!;
+	assert.equal("threadId" in issue, false);
+	const inline1 = snapshot.comments[1]!;
+	assert.equal(inline1.databaseId, 9001);
+	assert.equal(inline1.threadId, "PRRT_thread_1");
+	assert.equal(inline1.isResolved, false);
+	assert.equal(inline1.isOutdated, true);
+	const inline2 = snapshot.comments[2]!;
+	assert.equal(inline2.threadId, "PRRT_thread_2");
+	assert.equal(inline2.isResolved, true);
 });

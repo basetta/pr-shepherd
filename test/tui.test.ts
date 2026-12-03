@@ -1588,8 +1588,10 @@ test("runInteractiveTui: [ / ] switches PRs inside Detail view and Shift+Tab rev
 	// Press Shift+Tab (\x1b[Z) from 1:Findings -> wraps backward to 6:Comments!
 	fakeInput.write("\x1b[Z");
 	await wait(30);
+	assert.match(lastFrame(), /w\s+address/);
+	assert.match(lastFrame(), /R\s+reply/);
+	assert.match(lastFrame(), /d\s+resolve/);
 	assert.match(lastFrame(), /6\s+refresh/);
-	assert.match(lastFrame(), /o\s+GitHub/);
 
 	fakeInput.write("\x03");
 	const action = await tuiPromise;
@@ -2305,4 +2307,187 @@ test("GitHub identity awareness: Mine/Req filters, @me & is:requested tokens, an
 		.map(stripAnsi)
 		.join("\n");
 	assert.match(selfApprPreview, /✓ APPROVED ON GITHUB by you \(@me-dev\)/);
+});
+
+test("6:Comments tab renders selectable threads with resolved/outdated badges and interactive resolve/diff actions", async () => {
+	const ref = makePrRef({ number: 850, title: "Thread actions PR", author: "alice" });
+	const snapshot: import("../src/state.ts").PrCommentsSnapshot = {
+		fetchedAt: Date.now(),
+		comments: [
+			{
+				id: "c1",
+				kind: "review_comment",
+				author: "bob",
+				body: "Guard against undefined",
+				createdAt: "2026-12-02T10:00:00Z",
+				path: "src/app.ts",
+				line: 14,
+				databaseId: 1001,
+				threadId: "PRRT_1",
+				isResolved: false,
+				isOutdated: true,
+			},
+			{
+				id: "c2",
+				kind: "review_comment",
+				author: "carol",
+				body: "Already fixed",
+				createdAt: "2026-12-02T10:05:00Z",
+				path: "src/util.ts",
+				line: 8,
+				databaseId: 1002,
+				threadId: "PRRT_2",
+				isResolved: true,
+			},
+		],
+	};
+	const state = makePrState(ref, { status: "reviewed", commentsSnapshot: snapshot });
+	const row = makePrRow(ref, { state });
+	const detail: DetailSnapshot = {
+		prKey: ref.key,
+		model: DEFAULT_MODEL,
+		findings: [],
+		recentMessages: [],
+		commentsSnapshot: snapshot,
+	};
+
+	const rendered = renderDetailPane(
+		row,
+		detail,
+		DEFAULT_MODEL,
+		new Map(),
+		"⠋",
+		Date.now(),
+		"comments",
+		0,
+		0,
+		0,
+		110,
+		22,
+		() => {},
+		() => {},
+		"pr-diff",
+		{ selectedCommentIndex: 0 },
+	)
+		.map(stripAnsi)
+		.join("\n");
+
+	assert.match(rendered, /1 open \/ 1 resolved thread\(s\)/);
+	assert.match(rendered, /w:address w\/ agent/);
+	assert.match(rendered, /R:reply on GH/);
+	assert.match(rendered, /d:resolve\/unresolve/);
+	assert.match(rendered, /\[OPEN\] \[OUTDATED\]/);
+	assert.match(rendered, /\[✓ RESOLVED\]/);
+
+	// Interactive test: open PR -> tab 6 -> press d to resolve c1 -> press D to jump to src/app.ts diff
+	const resolvedCalls: string[] = [];
+	const fakeInput = new PassThrough() as PassThrough & { isTTY?: boolean; setRawMode?: (m: boolean) => void };
+	fakeInput.isTTY = true;
+	fakeInput.setRawMode = () => {};
+	const frames: string[] = [];
+	const fakeOutput = new PassThrough() as PassThrough & { isTTY?: boolean; columns?: number; rows?: number };
+	fakeOutput.isTTY = true;
+	fakeOutput.columns = 120;
+	fakeOutput.rows = 32;
+	fakeOutput.on("data", (chunk) => {
+		frames.push(chunk.toString("utf8"));
+	});
+	const inertWatch = () => ({ value: { docs: {}, tasks: {} }, start() {}, async stop() {} });
+	const fakeShepherd = {
+		harness: { watchDoc: async () => inertWatch(), watchTaskGraph: async () => inertWatch() },
+		getDefaultModel: () => DEFAULT_MODEL,
+		getThinkingLevel: () => undefined,
+		setThinkingLevel: async () => {},
+		getPostComments: () => false,
+		listPrs: async () => [row],
+		listRepos: async () => [{ ownerRepo: "acme/web", localPath: "/tmp/web", addedAt: Date.now() }],
+		listPendingApprovals: async () => [],
+		getAgentActivity: async () => ({
+			workingCount: 0,
+			awaitingApprovalCount: 0,
+			maxConcurrentReviews: 3,
+			polling: false,
+			workingConversationIds: new Set<ConversationId>(),
+			workingAgents: [],
+		}),
+		getAgentsOverview: async () => ({
+			agents: [],
+			sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			workingCount: 0,
+			awaitingApprovalCount: 0,
+			stalledCount: 0,
+			maxConcurrentReviews: 3,
+			polling: false,
+		}),
+		watchPr: async () => inertWatch(),
+		getPrDetails: async () => ({
+			ref,
+			state,
+			model: DEFAULT_MODEL,
+			usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			live: undefined,
+			recentMessages: [],
+			pendingApproval: undefined,
+			commentsSnapshot: snapshot,
+		}),
+		getPrComments: async () => ({ ref, comments: snapshot }),
+		getPrDiff: async () => ({
+			ref,
+			diff: {
+				mode: "full" as const,
+				range: "main...HEAD",
+				changedFiles: "src/app.ts",
+				diff: "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n+fixed\n",
+				truncated: false,
+			},
+		}),
+		getWorktreeChanges: async () => ({
+			ref,
+			changes: {
+				hasChanges: false,
+				stagedFiles: [],
+				unstagedFiles: [],
+				untrackedFiles: [],
+				stat: "",
+				diff: "",
+				truncated: false,
+			},
+		}),
+		toggleReviewThreadResolved: async (_prKey: string, commentId: string) => {
+			resolvedCalls.push(commentId);
+			const nextSnap = {
+				...snapshot,
+				comments: snapshot.comments.map((c) => (c.id === commentId ? { ...c, isResolved: true } : c)),
+			};
+			return { ref, threadId: "PRRT_1", isResolved: true, comments: nextSnap };
+		},
+		markCommentsSeen: async () => ref,
+	} as unknown as PrShepherd;
+
+	const tuiPromise = runInteractiveTui({
+		shepherd: fakeShepherd,
+		models: { getModels: () => [], getModel: () => undefined, getAvailable: async () => [] } as unknown as Models,
+		piConfig: { agentDir: "/tmp", loadedProviders: [], authProviders: [], enabledModels: [] } as LoadedPiConfig,
+		currentModel: () => DEFAULT_MODEL,
+		onModelChanged: () => {},
+		input: fakeInput as unknown as NodeJS.ReadStream,
+		output: fakeOutput as unknown as NodeJS.WriteStream,
+	});
+
+	await new Promise((r) => setTimeout(r, 60));
+	fakeInput.write("\r"); // Open Detail
+	await new Promise((r) => setTimeout(r, 60));
+	fakeInput.write("6"); // Switch to 6:Comments
+	await new Promise((r) => setTimeout(r, 60));
+	fakeInput.write("d"); // Resolve selected thread c1
+	await new Promise((r) => setTimeout(r, 60));
+	assert.deepEqual(resolvedCalls, ["c1"]);
+
+	fakeInput.write("D"); // Jump to diff for src/app.ts
+	await new Promise((r) => setTimeout(r, 60));
+	const lastFrames = frames.slice(-4).map(stripAnsi).join("\n");
+	assert.match(lastFrames, /4:Changes/);
+
+	fakeInput.write("\x03"); // Quit
+	await tuiPromise;
 });

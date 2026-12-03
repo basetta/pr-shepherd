@@ -252,6 +252,18 @@ export interface GitHubAdapter {
 		ownerRepo: string,
 		prNumber: number,
 	): Promise<PrCommentsSnapshot>;
+	replyToPrComment?(options: {
+		readonly localRepoPath: string;
+		readonly ownerRepo: string;
+		readonly prNumber: number;
+		readonly commentId?: number;
+		readonly body: string;
+	}): Promise<string>;
+	setReviewThreadResolved?(options: {
+		readonly localRepoPath: string;
+		readonly threadId: string;
+		readonly resolved: boolean;
+	}): Promise<{ readonly threadId: string; readonly isResolved: boolean }>;
 	postReview(options: {
 		readonly localRepoPath: string;
 		readonly ownerRepo?: string;
@@ -833,7 +845,13 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 			prNumber: number,
 		): Promise<PrCommentsSnapshot> {
 			const fetchedAt = Date.now();
-			const [viewRes, inlineRes] = await Promise.all([
+			const slashIdx = ownerRepo.indexOf("/");
+			const owner = slashIdx > 0 ? ownerRepo.slice(0, slashIdx) : "";
+			const repoName = slashIdx > 0 ? ownerRepo.slice(slashIdx + 1) : "";
+			const threadsQuery =
+				"query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100){nodes{id isResolved isOutdated comments(first:50){nodes{databaseId}}}}}}}";
+
+			const [viewRes, inlineRes, threadsRes] = await Promise.all([
 				runCmd("gh", ["pr", "view", String(prNumber), "--json", "comments,reviews"], localRepoPath),
 				ownerRepo
 					? runCmd(
@@ -843,6 +861,25 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 							{ allowExitCodes: [0, 1] },
 						).catch(() => ({ stdout: "[]", stderr: "", exitCode: 1 }))
 					: Promise.resolve({ stdout: "[]", stderr: "", exitCode: 0 }),
+				owner && repoName
+					? runCmd(
+							"gh",
+							[
+								"api",
+								"graphql",
+								"-f",
+								`query=${threadsQuery}`,
+								"-F",
+								`owner=${owner}`,
+								"-F",
+								`name=${repoName}`,
+								"-F",
+								`number=${prNumber}`,
+							],
+							localRepoPath,
+							{ allowExitCodes: [0, 1] },
+						).catch(() => ({ stdout: "", stderr: "", exitCode: 1 }))
+					: Promise.resolve({ stdout: "", stderr: "", exitCode: 0 }),
 			]);
 
 			const view = JSON.parse(viewRes.stdout || "{}") as RawPrViewComments;
@@ -854,7 +891,65 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					inlineRaw = [];
 				}
 			}
-			return parsePrCommentsSnapshot(view, inlineRaw, fetchedAt);
+			const threadMap =
+				threadsRes.exitCode === 0 && threadsRes.stdout.trim()
+					? extractReviewThreadMap(threadsRes.stdout)
+					: undefined;
+			return parsePrCommentsSnapshot(view, inlineRaw, fetchedAt, threadMap);
+		},
+
+		async replyToPrComment({ localRepoPath, ownerRepo, prNumber, commentId, body }): Promise<string> {
+			const cleanBody = body.trim();
+			if (!cleanBody) {
+				throw new Error("Reply body cannot be empty.");
+			}
+			if (typeof commentId === "number" && Number.isFinite(commentId) && ownerRepo) {
+				const res = await runCmd(
+					"gh",
+					[
+						"api",
+						"-X",
+						"POST",
+						`repos/${ownerRepo}/pulls/${prNumber}/comments/${commentId}/replies`,
+						"-f",
+						`body=${cleanBody}`,
+					],
+					localRepoPath,
+				);
+				return res.stdout.trim() || `Replied to inline comment #${commentId} on PR #${prNumber}`;
+			}
+			const res = await runCmd("gh", ["pr", "comment", String(prNumber), "--body", cleanBody], localRepoPath);
+			return res.stdout.trim() || `Posted comment on PR #${prNumber}`;
+		},
+
+		async setReviewThreadResolved({
+			localRepoPath,
+			threadId,
+			resolved,
+		}): Promise<{ readonly threadId: string; readonly isResolved: boolean }> {
+			const cleanId = threadId.trim();
+			if (!cleanId) {
+				throw new Error("Missing GitHub review thread ID.");
+			}
+			const mutationName = resolved ? "resolveReviewThread" : "unresolveReviewThread";
+			const query = `mutation($threadId:ID!){${mutationName}(input:{threadId:$threadId}){thread{id isResolved}}}`;
+			const res = await runCmd(
+				"gh",
+				["api", "graphql", "-f", `query=${query}`, "-F", `threadId=${cleanId}`],
+				localRepoPath,
+			);
+			try {
+				const parsed = JSON.parse(res.stdout || "{}") as {
+					data?: Record<string, { thread?: { id?: string; isResolved?: boolean } }>;
+				};
+				const thread = parsed.data?.[mutationName]?.thread;
+				return {
+					threadId: thread?.id ?? cleanId,
+					isResolved: typeof thread?.isResolved === "boolean" ? thread.isResolved : resolved,
+				};
+			} catch {
+				return { threadId: cleanId, isResolved: resolved };
+			}
 		},
 
 		async getPrChecksAndComments(localRepoPath: string, prNumber: number, ownerRepo?: string): Promise<string> {
@@ -1735,10 +1830,59 @@ function parsePaginatedJsonArray<T>(stdout: string): T[] {
 	return Array.isArray(parsed) ? (parsed as T[]) : [];
 }
 
+export interface ReviewThreadMeta {
+	readonly threadId: string;
+	readonly isResolved: boolean;
+	readonly isOutdated: boolean;
+}
+
+export function extractReviewThreadMap(graphqlStdout: string): Map<number, ReviewThreadMeta> {
+	const map = new Map<number, ReviewThreadMeta>();
+	if (!graphqlStdout.trim()) return map;
+	try {
+		const parsed = JSON.parse(graphqlStdout) as {
+			data?: {
+				repository?: {
+					pullRequest?: {
+						reviewThreads?: {
+							nodes?: Array<{
+								id?: string;
+								isResolved?: boolean;
+								isOutdated?: boolean;
+								comments?: {
+									nodes?: Array<{ databaseId?: number | null }>;
+								};
+							}>;
+						};
+					};
+				};
+			};
+		};
+		const nodes = parsed.data?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
+		for (const node of nodes) {
+			if (!node?.id) continue;
+			const meta: ReviewThreadMeta = {
+				threadId: node.id,
+				isResolved: Boolean(node.isResolved),
+				isOutdated: Boolean(node.isOutdated),
+			};
+			for (const c of node.comments?.nodes ?? []) {
+				if (typeof c?.databaseId === "number" && Number.isFinite(c.databaseId)) {
+					map.set(c.databaseId, meta);
+				}
+			}
+		}
+	} catch {
+		// Soft-fail on malformed GraphQL output
+	}
+	return map;
+}
+
 export function parsePrCommentsSnapshot(
 	view: RawPrViewComments,
 	inlineComments: readonly RawInlineReviewComment[],
 	fetchedAt = Date.now(),
+	threadMap?: ReadonlyMap<number, ReviewThreadMeta>,
 ): PrCommentsSnapshot {
 	const entries: PrCommentEntry[] = [];
 
@@ -1778,6 +1922,13 @@ export function parsePrCommentsSnapshot(
 		const body = (ic.body ?? "").trim();
 		if (!body) continue;
 		const line = typeof ic.line === "number" ? ic.line : typeof ic.original_line === "number" ? ic.original_line : undefined;
+		const numericId =
+			typeof ic.id === "number"
+				? ic.id
+				: typeof ic.id === "string" && /^\d+$/.test(ic.id)
+					? Number(ic.id)
+					: undefined;
+		const threadMeta = numericId !== undefined ? threadMap?.get(numericId) : undefined;
 		entries.push({
 			id: ic.id !== undefined ? String(ic.id) : `inline-${i}`,
 			kind: "review_comment",
@@ -1787,6 +1938,14 @@ export function parsePrCommentsSnapshot(
 			...(ic.path !== undefined ? { path: ic.path } : {}),
 			...(line !== undefined ? { line } : {}),
 			...(ic.in_reply_to_id != null ? { inReplyToId: String(ic.in_reply_to_id) } : {}),
+			...(numericId !== undefined ? { databaseId: numericId } : {}),
+			...(threadMeta
+				? {
+						threadId: threadMeta.threadId,
+						isResolved: threadMeta.isResolved,
+						isOutdated: threadMeta.isOutdated,
+					}
+				: {}),
 			...(ic.html_url !== undefined ? { url: ic.html_url } : {}),
 		});
 	}

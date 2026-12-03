@@ -46,6 +46,8 @@ export interface InputPromptState {
 		| "fork"
 		| "reject"
 		| "answer-finding"
+		| "address-comment"
+		| "reply-comment"
 		| "approve-pr"
 		| "close-pr"
 		| "merge-pr"
@@ -56,6 +58,7 @@ export interface InputPromptState {
 	readonly targetPrKey?: string;
 	readonly targetTaskId?: string;
 	readonly targetFindingId?: string;
+	readonly targetCommentId?: string;
 	readonly previousValue?: string;
 	value: string;
 	cursor?: number;
@@ -74,6 +77,7 @@ export interface DetailLinesMeta {
 export interface DetailNavState {
 	readonly searchQuery?: string;
 	readonly activeMatchLine?: number;
+	readonly selectedCommentIndex?: number;
 	readonly onLinesMeta?: (meta: DetailLinesMeta) => void;
 }
 

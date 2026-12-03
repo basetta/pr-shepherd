@@ -204,6 +204,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let zoomPane = false;
 	let selectedFindingIndex = 0;
 	let findingScrollOffset = 0;
+	let selectedCommentIndex = 0;
 	let textScrollOffset = 0;
 	let detailSearchQuery = "";
 	let detailSearchMatchIdx = 0;
@@ -1180,6 +1181,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				{
 					searchQuery: detailSearchQuery,
 					activeMatchLine,
+					selectedCommentIndex,
 					onLinesMeta: (meta) => {
 						lastDetailLinesMeta = meta;
 						if (pendingDiffJumpFile && detailTab === "changes" && meta.sectionLines.length > 0) {
@@ -1571,6 +1573,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		if (
 			!text &&
 			state.kind !== "reject" &&
+			state.kind !== "address-comment" &&
 			state.kind !== "approve-pr" &&
 			state.kind !== "close-pr" &&
 			state.kind !== "merge-pr" &&
@@ -1706,6 +1709,29 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						? "unparked approval gate — agent working"
 						: `agent working (${res.delivery})`;
 				return `${GREEN}Answered ${res.findingId} on ${res.ref.key} — ${how}.${RESET}`;
+			});
+		} else if (state.kind === "address-comment" && state.targetPrKey && state.targetCommentId) {
+			runAsyncAction(`Steering agent to address comment on ${state.targetPrKey}...`, async () => {
+				const res = await options.shepherd.addressPrComment(
+					state.targetPrKey!,
+					state.targetCommentId!,
+					text || undefined,
+					BACKGROUND_CONTEXT,
+				);
+				return `${CYAN}Agent addressing GitHub comment on ${res.ref.key} (${res.mode}).${RESET}`;
+			});
+		} else if (state.kind === "reply-comment" && state.targetPrKey && state.targetCommentId) {
+			runAsyncAction(`Posting reply on GitHub (${state.targetPrKey})...`, async () => {
+				const res = await options.shepherd.replyToPrComment(
+					state.targetPrKey!,
+					state.targetCommentId!,
+					text,
+					BACKGROUND_CONTEXT,
+				);
+				if (detail && detail.prKey === res.ref.key) {
+					detail = { ...detail, commentsSnapshot: res.comments };
+				}
+				return `${GREEN}Posted reply on ${res.ref.key} (${res.comments.comments.length} comment(s)).${RESET}`;
 			});
 		}
 	};
@@ -2471,6 +2497,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 									: "findings";
 						selectedFindingIndex = 0;
 						findingScrollOffset = 0;
+						selectedCommentIndex = 0;
 						textScrollOffset = 0;
 						if (current.ref.hasUnreadComments || current.state?.hasUnreadComments) {
 							void options.shepherd.markCommentsSeen(current.ref.key, BACKGROUND_CONTEXT).catch(() => {});
@@ -2707,6 +2734,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							const prevIdx = selectedFindingIndex;
 							selectedFindingIndex = Math.max(0, selectedFindingIndex - 1);
 							if (selectedFindingIndex !== prevIdx) textScrollOffset = 0;
+						} else if (detailTab === "comments" && (curDetail?.commentsSnapshot?.comments.length ?? 0) > 0) {
+							const total = curDetail!.commentsSnapshot!.comments.length;
+							selectedCommentIndex = Math.max(0, Math.min(selectedCommentIndex, total - 1) - 1);
+							const targetLine = lastDetailLinesMeta.sectionLines[selectedCommentIndex]?.line;
+							if (targetLine !== undefined) textScrollOffset = Math.max(0, targetLine - 2);
 						} else {
 							textScrollOffset = Math.max(0, textScrollOffset - 1);
 						}
@@ -2720,6 +2752,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							const maxIdx = Math.max(0, (curDetail?.findings.length ?? 1) - 1);
 							selectedFindingIndex = Math.min(maxIdx, selectedFindingIndex + 1);
 							if (selectedFindingIndex !== prevIdx) textScrollOffset = 0;
+						} else if (detailTab === "comments" && (curDetail?.commentsSnapshot?.comments.length ?? 0) > 0) {
+							const maxIdx = Math.max(0, curDetail!.commentsSnapshot!.comments.length - 1);
+							selectedCommentIndex = Math.min(maxIdx, selectedCommentIndex + 1);
+							const targetLine = lastDetailLinesMeta.sectionLines[selectedCommentIndex]?.line;
+							if (targetLine !== undefined) textScrollOffset = Math.max(0, targetLine - 2);
 						} else {
 							textScrollOffset += 1;
 						}
@@ -2739,12 +2776,18 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					if (key.name === "home") {
 						if (detailTab === "findings" && textScrollOffset === 0) {
 							selectedFindingIndex = 0;
+						} else if (detailTab === "comments") {
+							selectedCommentIndex = 0;
 						}
 						textScrollOffset = 0;
 						render();
 						return;
 					}
 					if (key.name === "end") {
+						if (detailTab === "comments") {
+							const count = detailFor(current)?.commentsSnapshot?.comments.length ?? 0;
+							if (count > 0) selectedCommentIndex = count - 1;
+						}
 						textScrollOffset = Number.MAX_SAFE_INTEGER;
 						render();
 						return;
@@ -2765,6 +2808,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						activeDetailPrKey = nextRow.ref.key;
 						selectedFindingIndex = 0;
 						findingScrollOffset = 0;
+						selectedCommentIndex = 0;
 						textScrollOffset = 0;
 						if (nextRow.ref.hasUnreadComments || nextRow.state?.hasUnreadComments) {
 							void options.shepherd.markCommentsSeen(nextRow.ref.key, BACKGROUND_CONTEXT).catch(() => {});
@@ -2782,6 +2826,92 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						return;
 					}
 					const curDetailForAction = detailFor(current);
+					const commentList = curDetailForAction?.commentsSnapshot?.comments ?? [];
+					const clampedCommentIdx = Math.max(0, Math.min(selectedCommentIndex, Math.max(0, commentList.length - 1)));
+					const selectedComment = detailTab === "comments" ? commentList[clampedCommentIdx] : undefined;
+					if (detailTab === "comments" && current && selectedComment) {
+						if (str === "w" || key.name === "return" || key.name === "enter") {
+							const loc = selectedComment.path
+								? `${selectedComment.path}${selectedComment.line ? `:${selectedComment.line}` : ""}`
+								: `@${selectedComment.author}`;
+							promptState = {
+								kind: "address-comment",
+								label: `Address @${selectedComment.author} (${truncatePlain(loc, 36)}) [Enter for default]`,
+								targetPrKey: current.ref.key,
+								targetCommentId: selectedComment.id,
+								value: "",
+							};
+							render();
+							return;
+						}
+						if (str === "R") {
+							const targetLabel =
+								selectedComment.kind === "review_comment"
+									? `Reply to @${selectedComment.author} inline thread`
+									: `Reply on PR #${current.ref.number}`;
+							promptState = {
+								kind: "reply-comment",
+								label: targetLabel,
+								targetPrKey: current.ref.key,
+								targetCommentId: selectedComment.id,
+								value: "",
+							};
+							render();
+							return;
+						}
+						if (str === "d") {
+							if (!selectedComment.threadId) {
+								statusMessage = `${YELLOW}Only inline GitHub review threads can be resolved/unresolved.${RESET}`;
+								render();
+								return;
+							}
+							const verb = selectedComment.isResolved ? "Unresolving" : "Resolving";
+							runAsyncAction(`${verb} review thread on ${current.ref.key}...`, async () => {
+								const res = await options.shepherd.toggleReviewThreadResolved(
+									current.ref.key,
+									selectedComment.id,
+									undefined,
+									BACKGROUND_CONTEXT,
+								);
+								if (detail && detail.prKey === res.ref.key) {
+									detail = { ...detail, commentsSnapshot: res.comments };
+								}
+								return `${GREEN}${res.isResolved ? "Resolved" : "Unresolved"} review thread on ${res.ref.key}.${RESET}`;
+							});
+							return;
+						}
+						if (str === "y") {
+							const header = selectedComment.path
+								? `@${selectedComment.author} (${selectedComment.path}${selectedComment.line ? `:${selectedComment.line}` : ""})`
+								: `@${selectedComment.author}`;
+							const textToCopy = `${header}\n\n${selectedComment.body}${selectedComment.url ? `\n\n${selectedComment.url}` : ""}`;
+							const res = copyToClipboard(textToCopy);
+							statusMessage = res.ok
+								? `${GREEN}Copied comment from @${selectedComment.author} to clipboard.${RESET}`
+								: `${RED}${res.error ?? "Clipboard copy failed."}${RESET}`;
+							render();
+							return;
+						}
+						if (str === "O" && selectedComment.path) {
+							const worktreePath = current.state?.worktreePath || current.ref.worktreePath;
+							if (!worktreePath || !fs.existsSync(worktreePath)) {
+								statusMessage = `${YELLOW}Worktree not prepared yet for ${current.ref.key} — start a review first (r).${RESET}`;
+								render();
+								return;
+							}
+							const absPath = resolveWorktreeFilePath(worktreePath, selectedComment.path);
+							if (!absPath || !fs.existsSync(absPath)) {
+								statusMessage = `${RED}File not found in worktree: ${selectedComment.path}${RESET}`;
+								render();
+								return;
+							}
+							const locLabel = selectedComment.line
+								? `${selectedComment.path}:${selectedComment.line}`
+								: selectedComment.path;
+							openPathInEditor(absPath, locLabel, selectedComment.line);
+							return;
+						}
+					}
 					if (
 						(key.name === "return" || key.name === "enter" || str === "w") &&
 						detailTab === "findings" &&
@@ -2926,10 +3056,21 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					return;
 				}
 				if (str === "D") {
+					const dDetail = detailFor(current);
 					const jumpFile =
 						mode === "detail" && detailTab === "findings"
-							? detailFor(current)?.findings[selectedFindingIndex]?.file
-							: undefined;
+							? dDetail?.findings[selectedFindingIndex]?.file
+							: mode === "detail" && detailTab === "comments"
+								? dDetail?.commentsSnapshot?.comments[
+										Math.max(
+											0,
+											Math.min(
+												selectedCommentIndex,
+												Math.max(0, (dDetail?.commentsSnapshot?.comments.length ?? 1) - 1),
+											),
+										)
+									]?.path
+								: undefined;
 					const prIdx = filteredRows().findIndex((r) => r.ref.key === current.ref.key);
 					if (prIdx >= 0) {
 						selectedPrIndex = prIdx;

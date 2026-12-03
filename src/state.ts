@@ -60,6 +60,10 @@ export type PrCommentEntry = {
 	path?: string;
 	line?: number;
 	inReplyToId?: string;
+	databaseId?: number;
+	threadId?: string;
+	isResolved?: boolean;
+	isOutdated?: boolean;
 	url?: string;
 };
 

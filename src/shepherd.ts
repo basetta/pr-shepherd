@@ -2059,6 +2059,126 @@ export class PrShepherd {
 		return { ref, comments: snapshot };
 	}
 
+	async addressPrComment(
+		identifier: string,
+		commentId: string,
+		instruction?: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{
+		readonly ref: TrackedPrRef;
+		readonly mode: "woke_approval" | "steer" | "followUp";
+	}> {
+		const { ref, comments } = await this.getPrComments(identifier, { refresh: false }, context);
+		const comment = comments.comments.find((c) => c.id === commentId);
+		if (!comment) {
+			throw new Error(`Comment ${commentId} not found on ${ref.key}. Refresh comments and try again.`);
+		}
+		const loc = comment.path
+			? `${comment.path}${comment.line ? `:${comment.line}` : ""}`
+			: comment.kind === "review"
+				? `review (${comment.state ?? "REVIEW"})`
+				: "PR conversation";
+		const resolvedNote = comment.isResolved ? " [currently resolved on GitHub]" : "";
+		const extra = instruction?.trim();
+		const prompt = [
+			`Please address this GitHub ${comment.kind === "review_comment" ? "inline review comment" : "comment"} on PR #${ref.number} (${ref.ownerRepo}):`,
+			`- Author: @${comment.author}`,
+			`- Location: ${loc}${resolvedNote}`,
+			`- Comment:`,
+			comment.body,
+			"",
+			extra
+				? `User instruction: ${extra}`
+				: "Investigate the comment in the PR worktree. If a code or test change is warranted, implement the fix cleanly, run relevant checks/tests, and use `push_pr_changes` (approval-gated) to propose pushing. Also draft a concise reply explaining what was changed (or why no change is needed).",
+		].join("\n");
+		return this.steerPr(ref.key, prompt, context);
+	}
+
+	async replyToPrComment(
+		identifier: string,
+		commentId: string,
+		body: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{
+		readonly ref: TrackedPrRef;
+		readonly output: string;
+		readonly comments: PrCommentsSnapshot;
+	}> {
+		const cleanBody = body.trim();
+		if (!cleanBody) {
+			throw new Error("Reply body cannot be empty.");
+		}
+		if (!this.adapter.replyToPrComment) {
+			throw new Error("GitHub adapter does not support replying to PR comments.");
+		}
+		const { ref, comments } = await this.getPrComments(identifier, { refresh: false }, context);
+		const target = comments.comments.find((c) => c.id === commentId);
+		if (!target) {
+			throw new Error(`Comment ${commentId} not found on ${ref.key}.`);
+		}
+		let numericReplyTarget: number | undefined;
+		if (target.kind === "review_comment") {
+			if (target.inReplyToId && /^\d+$/.test(target.inReplyToId)) {
+				numericReplyTarget = Number(target.inReplyToId);
+			} else if (typeof target.databaseId === "number") {
+				numericReplyTarget = target.databaseId;
+			} else if (/^\d+$/.test(target.id)) {
+				numericReplyTarget = Number(target.id);
+			}
+		}
+		const output = await this.adapter.replyToPrComment({
+			localRepoPath: ref.localRepoPath,
+			ownerRepo: ref.ownerRepo,
+			prNumber: ref.number,
+			...(numericReplyTarget !== undefined ? { commentId: numericReplyTarget } : {}),
+			body: cleanBody,
+		});
+		const refreshed = await this.getPrComments(ref.key, { refresh: true }, context);
+		return { ref, output, comments: refreshed.comments };
+	}
+
+	async toggleReviewThreadResolved(
+		identifier: string,
+		commentId: string,
+		resolved?: boolean,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{
+		readonly ref: TrackedPrRef;
+		readonly threadId: string;
+		readonly isResolved: boolean;
+		readonly comments: PrCommentsSnapshot;
+	}> {
+		if (!this.adapter.setReviewThreadResolved) {
+			throw new Error("GitHub adapter does not support resolving review threads.");
+		}
+		const { ref, comments } = await this.getPrComments(identifier, { refresh: false }, context);
+		const target = comments.comments.find((c) => c.id === commentId);
+		if (!target) {
+			throw new Error(`Comment ${commentId} not found on ${ref.key}.`);
+		}
+		if (!target.threadId) {
+			throw new Error("Only inline GitHub review threads can be resolved or unresolved.");
+		}
+		const nextResolved = resolved ?? !target.isResolved;
+		const result = await this.adapter.setReviewThreadResolved({
+			localRepoPath: ref.localRepoPath,
+			threadId: target.threadId,
+			resolved: nextResolved,
+		});
+		const updatedComments: PrCommentsSnapshot = {
+			...comments,
+			comments: comments.comments.map((c) =>
+				c.threadId === result.threadId ? { ...c, isResolved: result.isResolved } : c,
+			),
+		};
+		await this.#root.commit(async (tx) => {
+			const prDoc = await tx.doc(PrStateDoc, ref.conversationId);
+			prDoc.commentsSnapshot = updatedComments;
+			return undefined;
+		}, context);
+		return { ref, threadId: result.threadId, isResolved: result.isResolved, comments: updatedComments };
+	}
+
 	async getPrDetails(
 		identifier: string,
 		context: Context = BACKGROUND_CONTEXT,
