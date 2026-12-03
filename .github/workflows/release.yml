@@ -2,26 +2,45 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
+      bump:
+        description: "Version bump for a new release (ignored if tag is provided)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
       tag:
-        description: "Existing release tag (e.g. v0.1.0)"
-        required: true
+        description: "Optional: re-publish an existing tag (e.g. v0.1.0)"
+        required: false
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   release:
+    if: ${{ github.event_name != 'push' || github.ref_type == 'tag' || !startsWith(github.event.head_commit.message, 'chore(release):') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up Node.js 24
         uses: actions/setup-node@v4
@@ -29,28 +48,83 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: Resolve version and validate tag
-        id: meta
+      - name: Plan release
+        id: plan
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
-          TAG_VERSION="${TAG#v}"
           PKG_VERSION="$(node -p "require('./package.json').version")"
-          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
-            echo "Tag version ($TAG_VERSION) does not match package.json version ($PKG_VERSION)." >&2
-            exit 1
+
+          if [ -n "${{ inputs.tag }}" ] || [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ inputs.tag || github.ref_name }}"
+            TAG_VERSION="${TAG#v}"
+            if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+              echo "Tag version ($TAG_VERSION) does not match package.json version ($PKG_VERSION)." >&2
+              exit 1
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "needs_bump=false" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          LAST_TAG="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+          FORCE_BUMP="${{ inputs.bump || 'auto' }}"
+          ARGS=(--current "$PKG_VERSION" --force-bump "$FORCE_BUMP")
+          if [ -n "$LAST_TAG" ]; then
+            ARGS+=(--from-tag "$LAST_TAG")
+          fi
+
+          PLAN_JSON="$(node tools/compute-next-version.ts "${ARGS[@]}")"
+          echo "Release plan (since ${LAST_TAG:-<start>}): $PLAN_JSON"
+
+          NEXT_VERSION="$(node -e "const p = JSON.parse(process.argv[1]); console.log(p.nextVersion || '');" "$PLAN_JSON")"
+          if [ -z "$NEXT_VERSION" ]; then
+            echo "No releasable Conventional Commits found since ${LAST_TAG:-<start>}; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "needs_bump=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          TAG="v${NEXT_VERSION}"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "needs_bump=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "needs_bump=true" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
+          echo "version=$NEXT_VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
+        if: steps.plan.outputs.should_release == 'true'
         run: npm ci
 
       - name: Verify lint, typecheck, and tests
+        if: steps.plan.outputs.should_release == 'true'
         run: npm run check
 
+      - name: Bump version, commit, and tag on main
+        if: steps.plan.outputs.should_release == 'true' && steps.plan.outputs.needs_bump == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.plan.outputs.version }}"
+          TAG="${{ steps.plan.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          npm version "$VERSION" --no-git-tag-version
+          git add package.json package-lock.json
+          git commit -m "chore(release): ${TAG} [skip ci]"
+          git tag -a "$TAG" -m "$TAG"
+          git push origin HEAD:main "refs/tags/${TAG}"
+
       - name: Build and pack release tarball
+        if: steps.plan.outputs.should_release == 'true'
         id: pack
         shell: bash
         run: |
@@ -64,33 +138,36 @@ jobs:
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
 
       - name: Smoke-test packed tarball via global install
+        if: steps.plan.outputs.should_release == 'true'
         shell: bash
         run: |
           set -euo pipefail
           TMP_PREFIX="$(mktemp -d)"
           npm install --global --prefix "$TMP_PREFIX" --ignore-scripts "./${{ steps.pack.outputs.tarball }}"
-          "$TMP_PREFIX/bin/pr-shepherd" --version | grep -F "${{ steps.meta.outputs.version }}"
+          "$TMP_PREFIX/bin/pr-shepherd" --version | grep -F "${{ steps.plan.outputs.version }}"
           "$TMP_PREFIX/bin/pr-shepherd" --help >/dev/null
 
       - name: Render Homebrew formula
+        if: steps.plan.outputs.should_release == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          TARBALL_URL="https://github.com/${{ github.repository }}/releases/download/${{ steps.meta.outputs.tag }}/${{ steps.pack.outputs.tarball }}"
+          TARBALL_URL="https://github.com/${{ github.repository }}/releases/download/${{ steps.plan.outputs.tag }}/${{ steps.pack.outputs.tarball }}"
           node tools/render-homebrew-formula.ts \
-            --version "${{ steps.meta.outputs.version }}" \
+            --version "${{ steps.plan.outputs.version }}" \
             --url "$TARBALL_URL" \
             --sha256 "${{ steps.pack.outputs.sha256 }}" \
             > pr-shepherd.rb
           cat pr-shepherd.rb
 
       - name: Create or update GitHub Release
+        if: steps.plan.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
+          TAG="${{ steps.plan.outputs.tag }}"
           TARBALL="${{ steps.pack.outputs.tarball }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$TARBALL" SHA256SUMS.txt pr-shepherd.rb --clobber
@@ -101,6 +178,7 @@ jobs:
           fi
 
       - name: Update Homebrew tap (basetta/homebrew-tap)
+        if: steps.plan.outputs.should_release == 'true'
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'basetta/homebrew-tap' }}
@@ -123,6 +201,6 @@ jobs:
             echo "Formula/pr-shepherd.rb is already up to date."
           else
             git add Formula/pr-shepherd.rb
-            git commit -m "pr-shepherd ${{ steps.meta.outputs.version }}"
+            git commit -m "pr-shepherd ${{ steps.plan.outputs.version }}"
             git push origin HEAD
           fi

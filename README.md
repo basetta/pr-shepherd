@@ -337,15 +337,16 @@ npm run screenshots   # Regenerate docs/screenshots/*.png via headless Chrome/Ch
 
 ### Releasing to Homebrew
 
-Releases are automated via `.github/workflows/release.yml`:
+Releases are automated on every push to `main` via `.github/workflows/release.yml` using Conventional Commits:
 
-1. **One-time setup**: create `basetta/homebrew-tap` and save a fine-grained PAT (`Contents: Read and write` on `basetta/homebrew-tap`) as `HOMEBREW_TAP_TOKEN` in `basetta/pr-shepherd`.
-2. **Cut a release**:
-   ```bash
-   npm version patch   # or minor / major
-   git push origin main --follow-tags
-   ```
-   GitHub Actions runs `npm run check`, packs & smoke-tests `pr-shepherd-X.Y.Z.tgz`, publishes the GitHub Release, and updates `Formula/pr-shepherd.rb` in `basetta/homebrew-tap`.
+- **One-time setup**: create `basetta/homebrew-tap` and save a fine-grained PAT (`Contents: Read and write` on `basetta/homebrew-tap`) as `HOMEBREW_TAP_TOKEN` in `basetta/pr-shepherd`.
+- **Automatic versioning** (`tools/compute-next-version.ts`):
+  - `BREAKING CHANGE:` or `type!:` → **major** bump
+  - `feat:` → **minor** bump
+  - `fix:` / `perf:` / `revert:` → **patch** bump
+  - `docs:` / `chore:` / `test:` / `ci:` / `refactor:` → skips release
+- When releasable commits land on `main`, GitHub Actions runs `npm run check`, bumps `package.json` + `package-lock.json`, tags `vX.Y.Z`, packs & smoke-tests `pr-shepherd-X.Y.Z.tgz`, publishes the GitHub Release, and updates `Formula/pr-shepherd.rb` in `basetta/homebrew-tap`.
+- Manual `v*` tag pushes and **Actions → Release → Run workflow** (`auto` / `patch` / `minor` / `major` or re-publish an existing tag) are also supported.
 
 <details>
 <summary>Project structure</summary>

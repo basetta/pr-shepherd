@@ -9,6 +9,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 import { formatApprovalMarkdown, formatFindingMarkdown, formatPrReviewMarkdown } from "../src/export.ts";
 import { checkForUpdate, compareSemver, detectInstallMethod } from "../src/update-check.ts";
+import { bumpSemver, classifyCommit, computeNextVersion, parseGitLogOutput } from "../tools/compute-next-version.ts";
 import { renderHomebrewFormula } from "../tools/render-homebrew-formula.ts";
 import type { GitHubAdapter } from "../src/git.ts";
 import { formatPreflightReport, parseGitRemoteUrl, runStartupPreflight, type PreflightCmdRunner } from "../src/preflight.ts";
@@ -454,6 +455,49 @@ test("renderHomebrewFormula produces a valid Homebrew formula for GitHub Release
 	assert.match(rb, /system "npm", "install", \*std_npm_args/);
 	assert.match(rb, /write_env_script libexec\/"bin\/pr-shepherd"/);
 	assert.match(rb, /pr-shepherd --version/);
+});
+
+test("computeNextVersion maps Conventional Commits to semver bumps and skips non-releasable commits", () => {
+	assert.equal(classifyCommit({ subject: "docs(readme): clarify flags" }), "none");
+	assert.equal(classifyCommit({ subject: "chore(release): v0.2.0 [skip ci]" }), "none");
+	assert.equal(classifyCommit({ subject: "feat(tui): skip me [skip release]" }), "none");
+	assert.equal(classifyCommit({ subject: "fix(git): handle undefined" }), "patch");
+	assert.equal(classifyCommit({ subject: "perf(tui): parallelize polling" }), "patch");
+	assert.equal(classifyCommit({ subject: "feat(tui): add diff toggle" }), "minor");
+	assert.equal(classifyCommit({ subject: "feat(cli)!: drop legacy flag" }), "major");
+	assert.equal(
+		classifyCommit({ subject: "refactor(config): change schema", body: "Details\n\nBREAKING CHANGE: config renamed" }),
+		"major",
+	);
+
+	assert.equal(bumpSemver("0.1.0", "patch"), "0.1.1");
+	assert.equal(bumpSemver("0.1.5", "minor"), "0.2.0");
+	assert.equal(bumpSemver("0.2.3", "major"), "1.0.0");
+
+	const skipped = computeNextVersion("0.1.0", [
+		{ subject: "docs(readme): update table" },
+		{ subject: "chore(ci): tidy workflow" },
+	]);
+	assert.equal(skipped.bump, "none");
+	assert.equal(skipped.nextVersion, undefined);
+
+	const minor = computeNextVersion("0.1.0", [
+		{ subject: "docs(readme): update table" },
+		{ subject: "fix(git): strip undefined" },
+		{ subject: "feat(cli): check updates on startup" },
+	]);
+	assert.equal(minor.bump, "minor");
+	assert.equal(minor.nextVersion, "0.2.0");
+
+	const forced = computeNextVersion("0.1.0", [{ subject: "docs: tiny tweak" }], "patch");
+	assert.equal(forced.bump, "patch");
+	assert.equal(forced.nextVersion, "0.1.1");
+
+	const parsed = parseGitLogOutput("feat(a): one\x1fbody one\x1efix(b): two\x1f\x1e");
+	assert.deepEqual(parsed, [
+		{ subject: "feat(a): one", body: "body one" },
+		{ subject: "fix(b): two", body: "" },
+	]);
 });
 
 test("checkForUpdate compares semver, detects Homebrew installs, caches results for 24h, and honors opt-out", async () => {
