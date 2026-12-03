@@ -8,13 +8,21 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-03
+
 ### Added
 
-- **identity,tui:** Add GitHub viewer awareness (@me, Mine/Req filters, skip_own_prs) ([`bb821cc`](https://github.com/basetta/pr-shepherd/commit/bb821cccc745fa29d3af8088372bb8a23960fcb9))
+- **tui:** Add inline push diff preview, side-by-side diff toggle, and worktree shell (!) ([`3a80e21`](https://github.com/basetta/pr-shepherd/commit/3a80e21d7ce97ec7b8b46313626843eb409a05d2))
+- **comments,tui:** Make GitHub review threads selectable and actionable in 6:Comments ([`f453f02`](https://github.com/basetta/pr-shepherd/commit/f453f02d4902e9232bf660cb338c527d04ac5494))
+- **identity,tui:** Add GitHub viewer awareness (@me, Mine/Req filters, skip_own_prs) ([`8e7b117`](https://github.com/basetta/pr-shepherd/commit/8e7b1171784170f931b5e008e8b96d156a74f3bc))
 
 ### Fixed
 
-- **git,guards:** Block git commit --amend and refuse silent force-push on rewritten history ([`7c72189`](https://github.com/basetta/pr-shepherd/commit/7c72189f3ca44d2c19cdbd6b74fdf022b9b10ec6))
+- **ci:** Quote release workflow if expression containing colon-space ([`f1d3f34`](https://github.com/basetta/pr-shepherd/commit/f1d3f34432dd0d89bdb6af1ad2f7409fd4cce444))
+
+### Maintenance
+
+- **release:** Add CHANGELOG.md and automatic changelog generation on release ([`b725eda`](https://github.com/basetta/pr-shepherd/commit/b725edad03c006afa13076c868e8c1242d3bad4e))
 
 ## [0.5.0] - 2026-12-03
 
@@ -128,7 +136,8 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 - Split monolithic test/shepherd.test.ts into domain-focused test files ([`07611d3`](https://github.com/basetta/pr-shepherd/commit/07611d3ea1bed693054b671aa37cafbcf5c16d30))
 - Initial Commit ([`90281de`](https://github.com/basetta/pr-shepherd/commit/90281de4b8f73bf498beb717f8d830bd77d0996d))
 
-[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/basetta/pr-shepherd/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/basetta/pr-shepherd/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/basetta/pr-shepherd/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/basetta/pr-shepherd/compare/v0.2.1...v0.3.0
