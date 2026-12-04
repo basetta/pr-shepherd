@@ -51,12 +51,15 @@ jobs:
       - name: Plan release
         id: plan
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
         run: |
           set -euo pipefail
           PKG_VERSION="$(node -p "require('./package.json').version")"
 
-          if [ -n "${{ inputs.tag }}" ] || [ "${{ github.ref_type }}" = "tag" ]; then
-            TAG="${{ inputs.tag || github.ref_name }}"
+          if [ -n "$INPUT_TAG" ] || [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
             TAG_VERSION="${TAG#v}"
             if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
               echo "Tag version ($TAG_VERSION) does not match package.json version ($PKG_VERSION)." >&2
@@ -70,7 +73,7 @@ jobs:
           fi
 
           LAST_TAG="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
-          FORCE_BUMP="${{ inputs.bump || 'auto' }}"
+          FORCE_BUMP="$INPUT_BUMP"
           ARGS=(--current "$PKG_VERSION" --force-bump "$FORCE_BUMP")
           if [ -n "$LAST_TAG" ]; then
             ARGS+=(--from-tag "$LAST_TAG")
@@ -109,15 +112,16 @@ jobs:
         if: steps.plan.outputs.should_release == 'true'
         run: npm run check
 
-      - name: Bump version, update CHANGELOG, commit, and tag on main
+      - name: Bump version, update CHANGELOG, commit, and tag
         if: steps.plan.outputs.should_release == 'true' && steps.plan.outputs.needs_bump == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          LAST_TAG: ${{ steps.plan.outputs.last_tag }}
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${{ steps.plan.outputs.version }}"
-          TAG="${{ steps.plan.outputs.tag }}"
-          LAST_TAG="${{ steps.plan.outputs.last_tag }}"
-          REPO_URL="https://github.com/${{ github.repository }}"
+          REPO_URL="https://github.com/${GITHUB_REPOSITORY}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           npm version "$VERSION" --no-git-tag-version
@@ -129,7 +133,6 @@ jobs:
           git add package.json package-lock.json CHANGELOG.md
           git commit -m "chore(release): ${TAG} [skip ci]"
           git tag -a "$TAG" -m "$TAG"
-          git push origin HEAD:main "refs/tags/${TAG}"
 
       - name: Build and pack release tarball
         if: steps.plan.outputs.should_release == 'true'
@@ -147,24 +150,43 @@ jobs:
 
       - name: Smoke-test packed tarball via global install
         if: steps.plan.outputs.should_release == 'true'
+        env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+          VERSION: ${{ steps.plan.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
           TMP_PREFIX="$(mktemp -d)"
-          npm install --global --prefix "$TMP_PREFIX" --ignore-scripts "./${{ steps.pack.outputs.tarball }}"
-          "$TMP_PREFIX/bin/pr-shepherd" --version | grep -F "${{ steps.plan.outputs.version }}"
+          npm install --global --prefix "$TMP_PREFIX" --ignore-scripts "./$TARBALL"
+          "$TMP_PREFIX/bin/pr-shepherd" --version | grep -F "$VERSION"
           "$TMP_PREFIX/bin/pr-shepherd" --help >/dev/null
 
-      - name: Render Homebrew formula
-        if: steps.plan.outputs.should_release == 'true'
+      # Publish only after the packed tarball passes the smoke test, so a failed
+      # build cannot leave main with a version commit and tag and no release.
+      - name: Push release commit and tag
+        if: steps.plan.outputs.should_release == 'true' && steps.plan.outputs.needs_bump == 'true'
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
-          TARBALL_URL="https://github.com/${{ github.repository }}/releases/download/${{ steps.plan.outputs.tag }}/${{ steps.pack.outputs.tarball }}"
+          git push --atomic origin HEAD:main "refs/tags/${TAG}"
+
+      - name: Render Homebrew formula
+        if: steps.plan.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+          SHA256: ${{ steps.pack.outputs.sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARBALL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${TARBALL}"
           node tools/render-homebrew-formula.ts \
-            --version "${{ steps.plan.outputs.version }}" \
+            --version "$VERSION" \
             --url "$TARBALL_URL" \
-            --sha256 "${{ steps.pack.outputs.sha256 }}" \
+            --sha256 "$SHA256" \
             > pr-shepherd.rb
           cat pr-shepherd.rb
 
@@ -172,11 +194,11 @@ jobs:
         if: steps.plan.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ steps.plan.outputs.tag }}"
-          TARBALL="${{ steps.pack.outputs.tarball }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$TARBALL" SHA256SUMS.txt pr-shepherd.rb --clobber
           elif [ -s release-notes.md ]; then
@@ -194,6 +216,7 @@ jobs:
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'basetta/homebrew-tap' }}
+          VERSION: ${{ steps.plan.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -213,6 +236,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "Formula/pr-shepherd.rb is already up to date."
           else
-            git commit -m "pr-shepherd ${{ steps.plan.outputs.version }}"
+            git commit -m "pr-shepherd ${VERSION}"
             git push origin HEAD
           fi
