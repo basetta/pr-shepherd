@@ -18,6 +18,7 @@ import type {
 import { collectAvailableModels, type SelectableModel } from "../config.ts";
 import { formatBudgetInline, isBudgetExceededError, parseBudgetInput } from "../extension.ts";
 import { formatApprovalMarkdown, formatFindingMarkdown } from "../export.ts";
+import { openExternalUrl } from "../git.ts";
 import {
 	buildEditorInvocation,
 	copyToClipboard,
@@ -250,6 +251,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let prDetailReturnMode: "table" | "repo-detail" = "table";
 	let repoRunDetail: RepoRunDetailSnapshot | undefined;
 	let repoRunDetailSeq = 0;
+	let repoDetailSearchQuery = "";
+	let repoDetailSearchMatchIdx = 0;
+	let lastRepoDetailLinesMeta: DetailLinesMeta = { matchLines: [], sectionLines: [] };
+	let pendingRepoDiffJumpFile: string | undefined;
 	const repoSkillsCache = new Map<string, readonly DiscoveredSkill[]>();
 	let skillPickerRepo: string | undefined;
 	let skillPickerSkills: readonly DiscoveredSkill[] = [];
@@ -332,6 +337,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let activePrWatch: ConversationWatch | undefined;
 	let watchedPrKey: string | undefined;
 	let watchSeq = 0;
+	let activeRepoRunWatch: ConversationWatch | undefined;
+	let watchedRepoRunId: string | undefined;
+	let repoWatchSeq = 0;
 	let refreshTimer: NodeJS.Timeout | undefined;
 	let detailTimer: NodeJS.Timeout | undefined;
 	let refreshInFlight = false;
@@ -516,6 +524,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		repoDetailFindingIndex = 0;
 		repoDetailSkillIndex = 0;
 		repoDetailScrollOffset = 0;
+		repoDetailSearchQuery = "";
+		repoDetailSearchMatchIdx = 0;
+		pendingRepoDiffJumpFile = undefined;
 		const runs = runsForRepo(ownerRepo);
 		if (opts?.runId) {
 			const idx = runs.findIndex((r) => r.ref.id === opts.runId);
@@ -524,8 +535,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			repoDetailRunIndex = 0;
 		}
 		mode = "repo-detail";
+		const targetRunId = opts?.runId ?? runs[repoDetailRunIndex]?.ref.id;
 		void loadSkillsForRepo(ownerRepo);
-		void refreshRepoRunDetail(opts?.runId ?? runs[repoDetailRunIndex]?.ref.id);
+		void refreshRepoRunDetail(targetRunId);
+		void ensureRepoRunWatch(targetRunId);
 		render();
 	};
 
@@ -709,6 +722,58 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			if (base) {
 				detail = { ...base, live };
 				render();
+			}
+		}
+	};
+
+	const stopRepoRunWatch = async () => {
+		++repoWatchSeq;
+		const prev = activeRepoRunWatch;
+		activeRepoRunWatch = undefined;
+		watchedRepoRunId = undefined;
+		if (prev) {
+			await prev.stop().catch(() => {});
+		}
+	};
+
+	const applyRepoRunLiveView = (runId: string, view: ConversationView) => {
+		const live = view.docs["pi.live"] as LiveState | undefined;
+		if (repoRunDetail && repoRunDetail.runId === runId) {
+			repoRunDetail = { ...repoRunDetail, live };
+			render();
+		}
+	};
+
+	const ensureRepoRunWatch = async (runId: string | undefined) => {
+		if (!runId || closed || typeof options.shepherd.watchRepoRun !== "function") {
+			await stopRepoRunWatch();
+			return;
+		}
+		if (runId === watchedRepoRunId) return;
+		const seq = ++repoWatchSeq;
+		const prev = activeRepoRunWatch;
+		activeRepoRunWatch = undefined;
+		watchedRepoRunId = runId;
+		if (prev) {
+			await prev.stop().catch(() => {});
+		}
+		if (closed || seq !== repoWatchSeq) return;
+		try {
+			const { watch } = await options.shepherd.watchRepoRun(runId, BACKGROUND_CONTEXT);
+			if (closed || seq !== repoWatchSeq || watchedRepoRunId !== runId) {
+				await watch.stop().catch(() => {});
+				return;
+			}
+			activeRepoRunWatch = watch;
+			applyRepoRunLiveView(runId, watch.value);
+			watch.start(async (call) => {
+				if (closed || seq !== repoWatchSeq || call.kind !== "value") return;
+				applyRepoRunLiveView(runId, call.value);
+				scheduleDataRefresh(400);
+			});
+		} catch {
+			if (seq === repoWatchSeq) {
+				watchedRepoRunId = undefined;
 			}
 		}
 	};
@@ -991,6 +1056,13 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					}
 				}
 			}
+			for (const runRow of repoRuns) {
+				for (const f of runRow.state?.findings ?? []) {
+					if (f.severity === "critical" && f.status === "open") {
+						nextCriticalKeys.add(`run:${runRow.ref.id}:${f.id}`);
+					}
+				}
+			}
 			if (initializedApprovals) {
 				for (const approval of approvals) {
 					if (!seenApprovalTaskIds.has(String(approval.taskId))) {
@@ -1004,13 +1076,32 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						break;
 					}
 				}
+				let notifiedCritical = false;
 				for (const row of nextRows) {
 					const newCrit = (row.state?.findings ?? []).find(
 						(f) => f.severity === "critical" && f.status === "open" && !seenCriticalFindingKeys.has(`${row.ref.key}:${f.id}`),
 					);
 					if (newCrit) {
 						notifyIfEnabled("PR Shepherd — Critical Finding", `${row.ref.key}: ${newCrit.title}`);
+						notifiedCritical = true;
 						break;
+					}
+				}
+				if (!notifiedCritical) {
+					for (const runRow of repoRuns) {
+						const newCrit = (runRow.state?.findings ?? []).find(
+							(f) =>
+								f.severity === "critical" &&
+								f.status === "open" &&
+								!seenCriticalFindingKeys.has(`run:${runRow.ref.id}:${f.id}`),
+						);
+						if (newCrit) {
+							notifyIfEnabled(
+								"PR Shepherd — Repo Critical Finding",
+								`${runRow.ref.ownerRepo} (${runRow.ref.id}): ${newCrit.title}`,
+							);
+							break;
+						}
 					}
 				}
 			}
@@ -1305,6 +1396,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				const activeRun = rRuns[Math.max(0, Math.min(repoDetailRunIndex, Math.max(0, rRuns.length - 1)))];
 				const detailForRun =
 					activeRun && repoRunDetail?.runId === activeRun.ref.id ? repoRunDetail : undefined;
+				const activeRepoMatchLine =
+					repoDetailSearchQuery.trim() && lastRepoDetailLinesMeta.matchLines.length > 0
+						? lastRepoDetailLinesMeta.matchLines[
+								Math.max(0, Math.min(repoDetailSearchMatchIdx, lastRepoDetailLinesMeta.matchLines.length - 1))
+							]
+						: undefined;
 				const content = renderRepoDetailPane({
 					repo: activeRepo,
 					tab: repoDetailTab,
@@ -1325,6 +1422,22 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					height: innerH,
 					setScrollOffset: (nextOffset) => {
 						repoDetailScrollOffset = nextOffset;
+					},
+					searchQuery: repoDetailSearchQuery,
+					activeMatchLine: activeRepoMatchLine,
+					onLinesMeta: (meta) => {
+						lastRepoDetailLinesMeta = meta;
+						if (pendingRepoDiffJumpFile && repoDetailTab === "changes" && meta.sectionLines.length > 0) {
+							const needle = pendingRepoDiffJumpFile.replace(/^\.?\//, "").toLowerCase();
+							const found = meta.sectionLines.find(
+								(s) => s.label.toLowerCase() === needle || s.label.toLowerCase().endsWith(`/${needle}`),
+							);
+							if (found) {
+								repoDetailScrollOffset = Math.max(0, found.line);
+								statusMessage = `${CYAN}Jumped to ${found.label} in 5:Changes.${RESET}`;
+							}
+							pendingRepoDiffJumpFile = undefined;
+						}
 					},
 				});
 				lines.push(
@@ -2156,6 +2269,25 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			return;
 		}
 		if (state.kind === "detail-search") {
+			if (mode === "repo-detail") {
+				repoDetailSearchQuery = text;
+				repoDetailSearchMatchIdx = 0;
+				if (!text) {
+					statusMessage = "Cleared in-tab search.";
+					render();
+					return;
+				}
+				render();
+				if (lastRepoDetailLinesMeta.matchLines.length > 0) {
+					repoDetailScrollOffset = Math.max(0, lastRepoDetailLinesMeta.matchLines[0]! - 2);
+					statusMessage = `${YELLOW}Match 1/${lastRepoDetailLinesMeta.matchLines.length} for "${text}"${RESET} ${DIM}(n/N: next/prev · Esc: clear)${RESET}`;
+					render();
+				} else {
+					statusMessage = `${YELLOW}No matches for "${text}" in this tab.${RESET}`;
+					render();
+				}
+				return;
+			}
 			detailSearchQuery = text;
 			detailSearchMatchIdx = 0;
 			if (!text) {
@@ -2584,8 +2716,13 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							selectedPrIndex = 0;
 							prScrollOffset = 0;
 						} else if (promptState.kind === "detail-search") {
-							detailSearchQuery = promptState.previousValue ?? "";
-							detailSearchMatchIdx = 0;
+							if (mode === "repo-detail") {
+								repoDetailSearchQuery = promptState.previousValue ?? "";
+								repoDetailSearchMatchIdx = 0;
+							} else {
+								detailSearchQuery = promptState.previousValue ?? "";
+								detailSearchMatchIdx = 0;
+							}
 						}
 						promptState = undefined;
 						statusMessage = "Cancelled.";
@@ -2602,11 +2739,20 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							selectedPrIndex = 0;
 							prScrollOffset = 0;
 						} else if (promptState.kind === "detail-search") {
-							detailSearchQuery = promptState.value;
-							detailSearchMatchIdx = 0;
-							render();
-							if (detailSearchQuery.trim() && lastDetailLinesMeta.matchLines.length > 0) {
-								textScrollOffset = Math.max(0, lastDetailLinesMeta.matchLines[0]! - 2);
+							if (mode === "repo-detail") {
+								repoDetailSearchQuery = promptState.value;
+								repoDetailSearchMatchIdx = 0;
+								render();
+								if (repoDetailSearchQuery.trim() && lastRepoDetailLinesMeta.matchLines.length > 0) {
+									repoDetailScrollOffset = Math.max(0, lastRepoDetailLinesMeta.matchLines[0]! - 2);
+								}
+							} else {
+								detailSearchQuery = promptState.value;
+								detailSearchMatchIdx = 0;
+								render();
+								if (detailSearchQuery.trim() && lastDetailLinesMeta.matchLines.length > 0) {
+									textScrollOffset = Math.max(0, lastDetailLinesMeta.matchLines[0]! - 2);
+								}
 							}
 						}
 						render();
@@ -3021,6 +3167,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						render();
 						return;
 					}
+					if (str === "w") {
+						openReposHub();
+						return;
+					}
 					return;
 				}
 				if (str === "T") {
@@ -3060,7 +3210,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					);
 					return;
 				}
-				if (str === "N" && !(mode === "detail" && detailSearchQuery.trim())) {
+				if (
+					str === "N" &&
+					!(mode === "detail" && detailSearchQuery.trim()) &&
+					!(mode === "repo-detail" && repoDetailSearchQuery.trim())
+				) {
 					notifyEnabled = !notifyEnabled;
 					statusMessage = notifyEnabled
 						? `${GREEN}Desktop & bell notifications enabled (approvals, critical findings & CI changes).${RESET}`
@@ -3110,7 +3264,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					render();
 					return;
 				}
-				if (str === "w" && (mode === "table" || mode === "repos")) {
+				if (str === "w" && (mode === "table" || mode === "repos" || mode === "agents")) {
 					if (mode === "repos") {
 						mode = "table";
 						render();
@@ -3354,8 +3508,62 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					const activeRun = selectedRepoRun();
 					const activeDetail = activeRun && repoRunDetail?.runId === activeRun.ref.id ? repoRunDetail : undefined;
 
+					if (key.name === "escape" && repoDetailSearchQuery.trim()) {
+						repoDetailSearchQuery = "";
+						repoDetailSearchMatchIdx = 0;
+						statusMessage = "Cleared in-tab search.";
+						render();
+						return;
+					}
 					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b" || str === "q") {
+						repoDetailSearchQuery = "";
+						repoDetailSearchMatchIdx = 0;
+						pendingRepoDiffJumpFile = undefined;
+						void stopRepoRunWatch();
 						mode = repoDetailReturnMode;
+						render();
+						return;
+					}
+					if (str === "/" && repoDetailTab !== "prs" && repoDetailTab !== "skills") {
+						promptState = {
+							kind: "detail-search",
+							label: `Search in ${repoDetailTab}`,
+							previousValue: repoDetailSearchQuery,
+							value: repoDetailSearchQuery,
+							cursor: repoDetailSearchQuery.length,
+						};
+						render();
+						return;
+					}
+					if ((str === "n" || str === "N") && repoDetailSearchQuery.trim()) {
+						const matches = lastRepoDetailLinesMeta.matchLines;
+						if (matches.length === 0) {
+							statusMessage = `${YELLOW}No matches for "${repoDetailSearchQuery.trim()}" in this tab.${RESET}`;
+							render();
+							return;
+						}
+						const delta = str === "n" ? 1 : -1;
+						repoDetailSearchMatchIdx = (repoDetailSearchMatchIdx + delta + matches.length) % matches.length;
+						const targetLine = matches[repoDetailSearchMatchIdx]!;
+						repoDetailScrollOffset = Math.max(0, targetLine - 2);
+						statusMessage = `${YELLOW}Match ${repoDetailSearchMatchIdx + 1}/${matches.length} for "${repoDetailSearchQuery.trim()}"${RESET} ${DIM}(n/N: next/prev · Esc: clear)${RESET}`;
+						render();
+						return;
+					}
+					if (str === "{" || str === "}") {
+						const sections = lastRepoDetailLinesMeta.sectionLines;
+						if (sections.length === 0) {
+							statusMessage = `${DIM}No sections to jump in ${repoDetailTab}.${RESET}`;
+							render();
+							return;
+						}
+						const target =
+							str === "}"
+								? (sections.find((s) => s.line > repoDetailScrollOffset) ?? sections[0]!)
+								: ([...sections].reverse().find((s) => s.line < repoDetailScrollOffset) ??
+									sections[sections.length - 1]!);
+						repoDetailScrollOffset = Math.max(0, target.line);
+						statusMessage = `${CYAN}Jumped to ${target.label}${RESET} ${DIM}({ / }: prev/next)${RESET}`;
 						render();
 						return;
 					}
@@ -3395,6 +3603,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						statusMessage = nextRun ? `${CYAN}Switched to repo run ${nextRun.ref.id}.${RESET}` : statusMessage;
 						render();
 						void refreshRepoRunDetail(nextRun?.ref.id);
+						void ensureRepoRunWatch(nextRun?.ref.id);
 						return;
 					}
 					if (repoDetailTab === "prs") {
@@ -3445,6 +3654,13 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						if (key.name === "down" || str === "j") {
 							repoDetailSkillIndex = Math.min(Math.max(0, rSkills.length - 1), repoDetailSkillIndex + 1);
 							render();
+							return;
+						}
+						if (str === "r" && activeRepo) {
+							runAsyncAction(`Reloading skills for ${activeRepo.ownerRepo}...`, async () => {
+								const loaded = await loadSkillsForRepo(activeRepo.ownerRepo);
+								return `${GREEN}Discovered ${loaded.length} skill(s) for ${activeRepo.ownerRepo}.${RESET}`;
+							});
 							return;
 						}
 						if ((key.name === "return" || key.name === "enter") && activeRepo) {
@@ -3561,6 +3777,95 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						};
 						render();
 						return;
+					}
+					if (repoDetailTab === "runs" && activeRun && str === "d") {
+						const findings = activeDetail?.state?.findings ?? [];
+						const target = findings[Math.max(0, Math.min(repoDetailFindingIndex, findings.length - 1))];
+						if (target && typeof options.shepherd.updateRepoFindingStatus === "function") {
+							const nextStatus: FindingStatus =
+								target.status === "open" ? "dismissed" : target.status === "dismissed" ? "resolved" : "open";
+							runAsyncAction(`Marking ${target.id} as ${nextStatus}...`, async () => {
+								await options.shepherd.updateRepoFindingStatus(
+									activeRun.ref.id,
+									target.id,
+									nextStatus,
+									BACKGROUND_CONTEXT,
+								);
+								return `${GREEN}Updated finding ${target.id} -> ${nextStatus}.${RESET}`;
+							});
+						}
+						return;
+					}
+					if (repoDetailTab === "runs" && activeRun && str === "D") {
+						const findings = activeDetail?.state?.findings ?? [];
+						const target = findings[Math.max(0, Math.min(repoDetailFindingIndex, findings.length - 1))];
+						pendingRepoDiffJumpFile = target?.file;
+						repoDetailTab = "changes";
+						repoDetailScrollOffset = 0;
+						render();
+						void refreshRepoRunDetail(activeRun.ref.id);
+						return;
+					}
+					if (str === "O" && activeRepo) {
+						const worktreePath = activeRun?.ref.worktreePath;
+						const hasWorktree = Boolean(worktreePath && fs.existsSync(worktreePath));
+						if (repoDetailTab === "runs" && activeRun) {
+							const findings = activeDetail?.state?.findings ?? [];
+							const target = findings[Math.max(0, Math.min(repoDetailFindingIndex, findings.length - 1))];
+							if (target?.file) {
+								const baseDir = hasWorktree ? worktreePath! : activeRepo.localPath;
+								const absPath = resolveWorktreeFilePath(baseDir, target.file);
+								if (!absPath || !fs.existsSync(absPath)) {
+									statusMessage = `${RED}File not found: ${target.file}${RESET}`;
+									render();
+									return;
+								}
+								const locLabel = target.line ? `${target.file}:${target.line}` : target.file;
+								openPathInEditor(absPath, locLabel, target.line);
+								return;
+							}
+						}
+						const dirToOpen = hasWorktree ? worktreePath! : activeRepo.localPath;
+						if (!dirToOpen || !fs.existsSync(dirToOpen)) {
+							statusMessage = `${YELLOW}Repository path not found on disk.${RESET}`;
+							render();
+							return;
+						}
+						const inv = buildEditorInvocation(dirToOpen);
+						if (inv.mode === "gui") {
+							openPathInEditor(dirToOpen, activeRun ? `${activeRepo.ownerRepo}#${activeRun.ref.id}` : activeRepo.ownerRepo);
+						} else {
+							statusMessage = `${YELLOW}Select a file-anchored finding in 2:Runs & Report with O, or set PR_SHEPHERD_EDITOR=cursor.${RESET}`;
+							render();
+						}
+						return;
+					}
+					if (str === "o" && activeRepo) {
+						const targetUrl =
+							activeDetail?.state?.createdPr?.url ||
+							activeRun?.ref.createdPrUrl ||
+							`https://github.com/${activeRepo.ownerRepo}`;
+						runAsyncAction(`Opening ${targetUrl} in browser...`, async () => {
+							await openExternalUrl(targetUrl);
+							return `${GREEN}Opened ${targetUrl}${RESET}`;
+						});
+						return;
+					}
+					if (str === "y" && repoDetailTab === "runs" && activeRun) {
+						const findings = activeDetail?.state?.findings ?? [];
+						const target = findings[Math.max(0, Math.min(repoDetailFindingIndex, findings.length - 1))];
+						if (target) {
+							const md = formatFindingMarkdown(target, {
+								prKey: `${activeRun.ref.ownerRepo} (${activeRun.ref.id})`,
+								prUrl: activeDetail?.state?.createdPr?.url || activeRun.ref.createdPrUrl,
+							});
+							const clip = copyToClipboard(md);
+							statusMessage = clip.ok
+								? `${GREEN}Copied finding ${target.id} Markdown to clipboard.${RESET}`
+								: `${RED}${clip.error ?? "Clipboard copy failed."}${RESET}`;
+							render();
+							return;
+						}
 					}
 					if ((str === "y" || str === "Y") && activeRun) {
 						runAsyncAction(`Exporting Markdown for ${activeRun.ref.id}...`, async () => {
@@ -4744,6 +5049,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		output.off("resize", onResize);
 		unsubEvents?.();
 		await stopPrWatch();
+		await stopRepoRunWatch();
 		await registryWatch?.stop().catch(() => {});
 		await taskWatch?.stop().catch(() => {});
 		if (input.isTTY && typeof input.setRawMode === "function") {

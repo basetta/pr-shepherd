@@ -3360,6 +3360,8 @@ test("runInteractiveTui: w opens Repos Hub, n opens Skill Picker -> budget overr
 	];
 
 	const startCalls: Array<{ repo: string; prompt: string; skills: readonly string[]; ignoreBudget: boolean }> = [];
+	const watchedRuns: string[] = [];
+	const statusUpdates: Array<{ runId: string; findingId: string; status: string }> = [];
 	const runs: RepoRunSummaryRow[] = [];
 
 	const fakeShepherd = {
@@ -3450,7 +3452,17 @@ test("runInteractiveTui: w opens Repos Hub, n opens Skill Picker -> budget overr
 					updatedAt: Date.now(),
 					status: "running",
 					summary: "Running security audit",
-					findings: [],
+					findings: [
+						{
+							id: "f-1",
+							severity: "critical",
+							file: "src/auth.ts",
+							line: 12,
+							title: "Hardcoded secret",
+							details: "Rotate token",
+							status: "open",
+						},
+					],
 				},
 				usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
 				busy: false,
@@ -3459,6 +3471,17 @@ test("runInteractiveTui: w opens Repos Hub, n opens Skill Picker -> budget overr
 			runs.unshift(created);
 			return { ref: created.ref, state: created.state! };
 		},
+		watchRepoRun: async (runId: string) => {
+			watchedRuns.push(runId);
+			return { ref: runs[0]!.ref, watch: inertWatch() };
+		},
+		updateRepoFindingStatus: async (runId: string, findingId: string, status: string) => {
+			statusUpdates.push({ runId, findingId, status });
+			const r = runs.find((x) => x.ref.id === runId)!;
+			const f = r.state!.findings.find((x) => x.id === findingId)!;
+			f.status = status as "open" | "resolved" | "dismissed";
+			return r.state!;
+		},
 		getRepoRunDetails: async (runId: string) => {
 			const r = runs.find((x) => x.ref.id === runId)!;
 			return {
@@ -3466,6 +3489,19 @@ test("runInteractiveTui: w opens Repos Hub, n opens Skill Picker -> budget overr
 				state: r.state,
 				usage: r.usage!,
 				recentMessages: [{ role: "assistant" as const, text: "Auditing repository..." }],
+				agentChanges: {
+					worktreePath: r.ref.worktreePath,
+					baseHeadSha: r.ref.baseSha,
+					currentHeadSha: r.ref.baseSha,
+					hasChanges: true,
+					localCommits: [],
+					statusShort: " M src/auth.ts",
+					diffStat: " src/auth.ts | 2 +-",
+					diff: "diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -12 +12 @@\n-const s = 'dev';\n+const s = process.env.SECRET;",
+					untrackedFiles: [],
+					truncated: false,
+					source: "worktree" as const,
+				},
 			};
 		},
 		getPrDetails: async () => ({
@@ -3535,6 +3571,35 @@ test("runInteractiveTui: w opens Repos Hub, n opens Skill Picker -> budget overr
 	fakeInput.write("\r");
 	await new Promise((r) => setTimeout(r, 60));
 	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Repo Inspector · acme\/web/);
+	assert.ok(watchedRuns.includes("run-999111"), "should attach live repo run watcher");
+
+	// 6. Switch to 2:Runs & Report -> press 'd' to cycle finding status -> press 'D' to jump to src/auth.ts in 5:Changes
+	fakeInput.write("2");
+	await new Promise((r) => setTimeout(r, 50));
+	fakeInput.write("d");
+	await new Promise((r) => setTimeout(r, 60));
+	assert.deepEqual(statusUpdates, [{ runId: "run-999111", findingId: "f-1", status: "dismissed" }]);
+	fakeInput.write("D");
+	await new Promise((r) => setTimeout(r, 60));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Isolated Worktree Changes/);
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /src\/auth\.ts/);
+
+	// 7. In-tab search '/' and section jump '}' in 5:Changes, then 'g' -> 'w' jumps directly from Agents to Repos Hub
+	fakeInput.write("/SECRET\r");
+	await new Promise((r) => setTimeout(r, 50));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Match 1\/\d+ for "SECRET"/);
+	// Node readline waits ~500ms to disambiguate bare Escape from ANSI escape sequences
+	fakeInput.write("\x1b");
+	await new Promise((r) => setTimeout(r, 550));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Cleared in-tab search/);
+	fakeInput.write("}");
+	await new Promise((r) => setTimeout(r, 50));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Jumped to src\/auth\.ts/);
+	fakeInput.write("g");
+	await new Promise((r) => setTimeout(r, 50));
+	fakeInput.write("w");
+	await new Promise((r) => setTimeout(r, 50));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Repos Hub \(1\)/);
 
 	fakeInput.write("\x03");
 	await tuiPromise;

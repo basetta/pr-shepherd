@@ -870,6 +870,7 @@ test("CLI one-shot and REPL repo commands: skills, run, runs, show-run, export-r
 		assert.match(helpRes.stdout, /runs \[repo\] \[--json\]/);
 		assert.match(helpRes.stdout, /export-run <runId>/);
 		assert.match(helpRes.stdout, /--max-cost-per-run <usd>/);
+		assert.match(helpRes.stdout, /--skill-dir <dir>/);
 
 		const cliSkillsRes = await execFileAsync(
 			cliPath,
@@ -939,6 +940,22 @@ test("CLI one-shot and REPL repo commands: skills, run, runs, show-run, export-r
 			BACKGROUND_CONTEXT,
 		);
 		try {
+			const ansLines: string[] = [];
+			await executeRepoReplCommand("answer-run", [runId, "f-1", "Please", "rotate", "secret"], shepherd2, (l) =>
+				ansLines.push(l),
+			);
+			assert.match(ansLines.join("\n"), /Answered f-1 on repo run/);
+
+			const steerLines: string[] = [];
+			await executeRepoReplCommand("steer-run", [runId, "Double-check", "tests"], shepherd2, (l) =>
+				steerLines.push(l),
+			);
+			assert.match(steerLines.join("\n"), new RegExp(`Sent .* to repo run ${runId}`));
+
+			const abortLines: string[] = [];
+			await executeRepoReplCommand("abort-run", [runId], shepherd2, (l) => abortLines.push(l));
+			assert.match(abortLines.join("\n"), new RegExp(`Aborted active run/approval on repo run ${runId}`));
+
 			const delLines: string[] = [];
 			await executeRepoReplCommand("delete-run", [runId], shepherd2, (l) => delLines.push(l));
 			assert.match(delLines.join("\n"), new RegExp(`Deleted repo run ${runId}`));

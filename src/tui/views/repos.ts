@@ -12,10 +12,12 @@ import {
 	formatCost,
 	formatTokens,
 	GREEN,
+	highlightSearchMatches,
 	MAGENTA,
 	padRight,
 	RED,
 	RESET,
+	stripAnsi,
 	truncateAnsi,
 	truncatePlain,
 	WHITE,
@@ -33,7 +35,13 @@ import {
 	joinColumns,
 	renderPanel,
 } from "../theme.ts";
-import type { DiffLayoutMode, RepoDetailTab, RepoRunDetailSnapshot } from "../types.ts";
+import type {
+	DetailLinesMeta,
+	DetailSectionMarker,
+	DiffLayoutMode,
+	RepoDetailTab,
+	RepoRunDetailSnapshot,
+} from "../types.ts";
 import { renderSideBySideDiffLines } from "./detail.ts";
 import { formatSkillSourceBadge } from "./skills.ts";
 
@@ -357,6 +365,9 @@ export interface RenderRepoDetailOptions {
 	readonly cols: number;
 	readonly height: number;
 	readonly setScrollOffset: (next: number) => void;
+	readonly searchQuery?: string;
+	readonly activeMatchLine?: number;
+	readonly onLinesMeta?: (meta: DetailLinesMeta) => void;
 }
 
 const REPO_TABS: readonly { readonly id: RepoDetailTab; readonly num: string; readonly label: string }[] = [
@@ -388,6 +399,9 @@ export function renderRepoDetailPane(options: RenderRepoDetailOptions): string[]
 		cols,
 		height,
 		setScrollOffset,
+		searchQuery,
+		activeMatchLine,
+		onLinesMeta,
 	} = options;
 
 	const selectedRun = runs[Math.max(0, Math.min(selectedRunIndex, runs.length - 1))];
@@ -429,23 +443,43 @@ export function renderRepoDetailPane(options: RenderRepoDetailOptions): string[]
 	if (tab === "prs") {
 		bodyLines = renderRepoPrsTab(prRows, selectedPrIndex, spin, cols, bodyHeight);
 		setScrollOffset(0);
+		onLinesMeta?.({ matchLines: [], sectionLines: [] });
 	} else if (tab === "skills") {
 		bodyLines = renderRepoSkillsTab(skills, selectedSkillIndex, cols, bodyHeight);
 		setScrollOffset(0);
+		onLinesMeta?.({ matchLines: [], sectionLines: [] });
 	} else {
+		const sectionLines: DetailSectionMarker[] = [];
 		const contentLines =
 			tab === "runs"
 				? buildRunsReportLines(runs, selectedRun, selectedRunIndex, runDetail, selectedFindingIndex, spin, now, cols)
 				: tab === "approval"
 					? buildRepoApprovalLines(selectedRun, runDetail, cols)
 					: tab === "live"
-						? buildRepoLiveLines(selectedRun, runDetail, defaultModel, spin, cols)
-						: buildRepoChangesLines(selectedRun, runDetail, diffLayout, cols);
+						? buildRepoLiveLines(selectedRun, runDetail, defaultModel, spin, cols, sectionLines)
+						: buildRepoChangesLines(selectedRun, runDetail, diffLayout, cols, sectionLines);
+
+		const needle = searchQuery?.trim().toLowerCase() ?? "";
+		const matchLines: number[] = [];
+		if (needle) {
+			for (let i = 0; i < contentLines.length; i++) {
+				if (stripAnsi(contentLines[i]!).toLowerCase().includes(needle)) {
+					matchLines.push(i);
+				}
+			}
+		}
+		onLinesMeta?.({ matchLines, sectionLines });
 
 		const maxOffset = Math.max(0, contentLines.length - bodyHeight);
 		const clampedOffset = Math.max(0, Math.min(scrollOffset, maxOffset));
 		setScrollOffset(clampedOffset);
-		bodyLines = contentLines.slice(clampedOffset, clampedOffset + bodyHeight);
+		bodyLines = contentLines.slice(clampedOffset, clampedOffset + bodyHeight).map((line, i) => {
+			const lineIdx = clampedOffset + i;
+			if (!needle) return line;
+			const highlighted = highlightSearchMatches(line, searchQuery!);
+			const marker = activeMatchLine === lineIdx ? `${YELLOW}${BOLD}▶${RESET}` : " ";
+			return truncateAnsi(`${marker}${highlighted}`, cols);
+		});
 	}
 
 	const result = [...headerLines, ...bodyLines];
@@ -761,6 +795,7 @@ function buildRepoLiveLines(
 	defaultModel: ModelRef,
 	spin: string,
 	cols: number,
+	sectionLines?: DetailSectionMarker[],
 ): string[] {
 	const lines: string[] = [];
 	if (!selectedRun) {
@@ -822,11 +857,13 @@ function buildRepoLiveLines(
 	} else {
 		for (const msg of messages) {
 			if (msg.role === "user") {
+				sectionLines?.push({ line: lines.length, label: "You" });
 				lines.push(`  ${CYAN}${BOLD}You:${RESET}`);
 				for (const wrapped of wrapText(msg.text, Math.max(20, cols - 6))) {
 					lines.push(`    ${FG_TEXT}${wrapped}${RESET}`);
 				}
 			} else if (msg.role === "assistant") {
+				sectionLines?.push({ line: lines.length, label: "Agent" });
 				lines.push(`  ${GREEN}${BOLD}Agent:${RESET}`);
 				for (const wrapped of wrapText(msg.text, Math.max(20, cols - 6))) {
 					lines.push(`    ${FG_TEXT}${wrapped}${RESET}`);
@@ -852,6 +889,7 @@ function buildRepoChangesLines(
 	detail: RepoRunDetailSnapshot | undefined,
 	diffLayout: DiffLayoutMode,
 	cols: number,
+	sectionLines?: DetailSectionMarker[],
 ): string[] {
 	const lines: string[] = [];
 	if (!selectedRun) {
@@ -889,12 +927,20 @@ function buildRepoChangesLines(
 
 	if (changes.diff) {
 		if (diffLayout === "side-by-side" && cols >= 80) {
-			const rendered = renderSideBySideDiffLines(changes.diff, cols - 2);
+			const rendered = renderSideBySideDiffLines(changes.diff, cols - 2, lines.length);
+			sectionLines?.push(...rendered.sectionLines);
 			for (const l of rendered.lines) {
 				lines.push(` ${l}`);
 			}
 		} else {
 			for (const rawLine of changes.diff.split(/\r?\n/)) {
+				if (rawLine.startsWith("diff --git ")) {
+					const match = rawLine.match(/^diff --git a\/(.+?) b\/(.+)$/);
+					sectionLines?.push({
+						line: lines.length,
+						label: match?.[2] ?? rawLine.slice("diff --git ".length).trim(),
+					});
+				}
 				const colored = rawLine.startsWith("+") && !rawLine.startsWith("+++")
 					? `${GREEN}${rawLine}${RESET}`
 					: rawLine.startsWith("-") && !rawLine.startsWith("---")

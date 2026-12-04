@@ -187,9 +187,16 @@ test("config.toml parses [skills], per-repo default_branch/enabled_skills/defaul
 		assert.deepEqual(ov?.enabledSkills, ["audit"]);
 		assert.deepEqual(ov?.defaultSkills, ["audit"]);
 
-		const parsed = parseCliConfig(["--config", cfgPath, "--max-cost-per-run", "2.00"], {});
+		const parsed = parseCliConfig(
+			["--config", cfgPath, "--max-cost-per-run", "2.00", "--skill-dir", "./cli-skills"],
+			{ PR_SHEPHERD_SKILL_DIRS: "./env-skills,./cli-skills" },
+		);
 		assert.equal(parsed.config.budget?.maxCostPerRun, 2.0);
-		assert.deepEqual(parsed.config.skillDirs, [path.resolve(tmpDir, "team-skills")]);
+		assert.deepEqual(parsed.config.skillDirs, [
+			path.resolve(process.cwd(), "cli-skills"),
+			path.resolve(process.cwd(), "env-skills"),
+			path.resolve(tmpDir, "team-skills"),
+		]);
 		assert.deepEqual(parsed.config.skillSources, ["repo", "config", "pi"]);
 		assert.deepEqual(parsed.config.enabledSkills, ["audit", "tdd"]);
 		assert.deepEqual(parsed.config.disabledSkills, ["noisy"]);

@@ -1156,11 +1156,25 @@ export class PrShepherd {
 			const busy = summary.workingConversationIds.has(ref.conversationId);
 			const activityDetail = busy ? extractLiveDetail(snap?.live) : undefined;
 			const startedAt = busy ? startedAtByConv.get(ref.conversationId) : undefined;
+			const usage = snap?.usage ?? summarizeUsageState(undefined);
+			const storedStatus = snap?.repoRunState?.status ?? ref.status;
+			const effectiveStatus = deriveEffectiveRepoRunStatus({
+				storedStatus,
+				busy,
+				awaitingApproval: Boolean(approval),
+				live: snap?.live,
+				hasTurnActivity: usage.totalTokens > 0,
+			});
+			const effectiveState =
+				snap?.repoRunState && snap.repoRunState.status !== effectiveStatus
+					? { ...snap.repoRunState, status: effectiveStatus }
+					: snap?.repoRunState;
+			const effectiveRef = ref.status !== effectiveStatus ? { ...ref, status: effectiveStatus } : ref;
 			return {
-				ref,
-				state: snap?.repoRunState,
+				ref: effectiveRef,
+				state: effectiveState,
 				...(snap?.agent?.model ? { model: snap.agent.model } : {}),
-				usage: snap?.usage ?? summarizeUsageState(undefined),
+				usage,
 				busy,
 				awaitingApproval: Boolean(approval),
 				...(approval ? { approvalKind: approval.kind } : {}),
@@ -1269,6 +1283,15 @@ export class PrShepherd {
 				? Date.parse(ref.updatedAt)
 				: (repoRunState?.updatedAt ?? runRef?.updatedAt ?? runRef?.createdAt ?? Number.NaN);
 			const lastActivityAt = startedAt ?? (Number.isFinite(updatedMs) ? updatedMs : undefined);
+			const effectiveRepoRunStatus = isRepoRun
+				? deriveEffectiveRepoRunStatus({
+						storedStatus: repoRunState?.status ?? runRef?.status ?? "running",
+						busy: isWorking,
+						awaitingApproval: Boolean(approval),
+						live,
+						hasTurnActivity: usage.totalTokens > 0,
+					})
+				: undefined;
 			const rowActivity = isWorking
 				? (formatLiveActivity(live) ?? "working")
 				: approval
@@ -1280,7 +1303,7 @@ export class PrShepherd {
 					: isStalled
 						? "stalled in reviewing (press r to retry)"
 						: isRepoRun
-							? (repoRunState?.status ?? runRef?.status ?? "idle")
+							? (effectiveRepoRunStatus ?? "idle")
 							: (prState?.status ?? "idle");
 
 			const title =
@@ -1301,9 +1324,7 @@ export class PrShepherd {
 				...(title ? { title } : {}),
 				status,
 				...(prState?.status ? { prStatus: prState.status } : {}),
-				...(isRepoRun && (repoRunState?.status ?? runRef?.status)
-					? { repoRunStatus: repoRunState?.status ?? runRef?.status }
-					: {}),
+				...(effectiveRepoRunStatus ? { repoRunStatus: effectiveRepoRunStatus } : {}),
 				...(isStalled ? { isStalled: true } : {}),
 				...(retrying ? { retrying } : {}),
 				...(approval ? { approvalKind: approval.kind } : {}),
@@ -3298,16 +3319,65 @@ export class PrShepherd {
 			: undefined;
 
 		const pendingApproval = approvals.find((a) => a.conversationId === ref.conversationId);
+		const usage = summarizeUsageState(usageState);
+		const hasAssistantReply = recentMessages.some((m) => m.role === "assistant");
+		const effectiveStatus = deriveEffectiveRepoRunStatus({
+			storedStatus: state?.status ?? ref.status,
+			busy: Boolean(live?.run),
+			awaitingApproval: Boolean(pendingApproval),
+			live,
+			hasTurnActivity: usage.totalTokens > 0 || hasAssistantReply,
+		});
+		const finalState =
+			enrichedState && enrichedState.status !== effectiveStatus
+				? { ...enrichedState, status: effectiveStatus }
+				: enrichedState;
+		const finalRef = ref.status !== effectiveStatus ? { ...ref, status: effectiveStatus } : ref;
 		return {
-			ref,
-			state: enrichedState,
+			ref: finalRef,
+			state: finalState,
 			...(agent?.model ? { model: agent.model } : {}),
-			usage: summarizeUsageState(usageState),
+			usage,
 			...(live ? { live } : {}),
 			recentMessages,
 			...(pendingApproval ? { pendingApproval } : {}),
 			...(agentChanges ? { agentChanges } : {}),
 		};
+	}
+
+	async watchRepoRun(
+		identifier: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{ readonly ref: TrackedRepoRunRef; readonly watch: ConversationWatch }> {
+		const ref = await this.resolveRepoRun(identifier, context);
+		const conv = await this.harness.conversation(ref.conversationId, context);
+		if (!conv) throw new Error(`Conversation ${ref.conversationId} not found for repo run ${ref.id}`);
+		const watch = await conv.watch(context);
+		return { ref, watch };
+	}
+
+	async updateRepoFindingStatus(
+		runIdentifier: string,
+		findingId: string,
+		status: FindingStatus,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<RepoRunState> {
+		const ref = await this.resolveRepoRun(runIdentifier, context);
+		const conv = await this.harness.conversation(ref.conversationId, context);
+		if (!conv) throw new Error(`Conversation ${ref.conversationId} not found for repo run ${ref.id}`);
+
+		const nowMs = this.#now();
+		await conv.commit(async (tx) => {
+			const doc = await tx.doc(RepoRunDoc, ref.conversationId);
+			const target = doc.findings.find((f) => f.id === findingId);
+			if (!target) throw new Error(`Finding "${findingId}" not found on repo run ${ref.id}`);
+			target.status = status;
+			doc.updatedAt = nowMs;
+		}, context);
+
+		const updated = await this.harness.snapshot(RepoRunDoc, ref.conversationId, context);
+		if (!updated) throw new Error(`Repo run state missing for ${ref.id}`);
+		return updated;
 	}
 
 	async getRepoRunChanges(
@@ -3682,6 +3752,20 @@ function computeStartedAtByConv(tasks: readonly LiveTaskLike[]): Map<Conversatio
 		}
 	}
 	return map;
+}
+
+export function deriveEffectiveRepoRunStatus(options: {
+	readonly storedStatus: RepoRunStatus;
+	readonly busy: boolean;
+	readonly awaitingApproval: boolean;
+	readonly live?: LiveState;
+	readonly hasTurnActivity?: boolean;
+}): RepoRunStatus {
+	if (options.storedStatus === "aborted") return "aborted";
+	if (options.busy || options.awaitingApproval) return "running";
+	if (options.live?.runFailure) return "failed";
+	if (options.storedStatus === "running" && options.hasTurnActivity) return "completed";
+	return options.storedStatus;
 }
 
 export { makePrKey };

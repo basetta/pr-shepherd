@@ -8,7 +8,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { checkBudgetExceeded, formatBudgetInline, parseBudgetInput } from "../src/extension/budget.ts";
 import type { CreatePrFromWorktreeResult, GitHubAdapter } from "../src/git.ts";
-import { PrShepherd } from "../src/shepherd.ts";
+import { deriveEffectiveRepoRunStatus, PrShepherd } from "../src/shepherd.ts";
 import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
 
 async function writeSkill(rootDir: string, name: string, description: string, body: string): Promise<string> {
@@ -507,4 +507,171 @@ test("Budget: maxCostPerRun check, fallback to maxCostPerPr, formatting, and par
 		maxSessionCost: 25,
 	});
 	assert.equal(formatBudgetInline(parsed.budget), "session=25 daily=10 pr=1.5 run=2.25");
+});
+
+test("Repo Agent: deriveEffectiveRepoRunStatus, watchRepoRun, and updateRepoFindingStatus", async () => {
+	assert.equal(
+		deriveEffectiveRepoRunStatus({ storedStatus: "aborted", busy: true, awaitingApproval: false }),
+		"aborted",
+	);
+	assert.equal(
+		deriveEffectiveRepoRunStatus({ storedStatus: "running", busy: true, awaitingApproval: false }),
+		"running",
+	);
+	assert.equal(
+		deriveEffectiveRepoRunStatus({ storedStatus: "running", busy: false, awaitingApproval: true }),
+		"running",
+	);
+	assert.equal(
+		deriveEffectiveRepoRunStatus({
+			storedStatus: "running",
+			busy: false,
+			awaitingApproval: false,
+			live: { runFailure: { reason: "error", detail: "503" } } as never,
+		}),
+		"failed",
+	);
+	assert.equal(
+		deriveEffectiveRepoRunStatus({
+			storedStatus: "running",
+			busy: false,
+			awaitingApproval: false,
+			hasTurnActivity: true,
+		}),
+		"completed",
+	);
+	assert.equal(
+		deriveEffectiveRepoRunStatus({
+			storedStatus: "running",
+			busy: false,
+			awaitingApproval: false,
+			hasTurnActivity: false,
+		}),
+		"running",
+	);
+
+	// Real PrShepherd test: plain-text completion without record_repo_report -> completed, plus watchRepoRun & updateRepoFindingStatus
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-repo-parity-"));
+	try {
+		const { repoPath, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return [];
+			},
+			async ensureWorktree() {
+				return repoPath;
+			},
+			async resolveDefaultBranch() {
+				return "main";
+			},
+			async ensureRepoWorktree({ ownerRepo, runId, worktreesDir: wtDir }) {
+				const wtPath = path.join(wtDir, `${ownerRepo.replace("/", "-")}-${runId}`);
+				await fs.mkdir(wtDir, { recursive: true });
+				await execFileAsync("git", ["worktree", "add", "--detach", wtPath, prSha], { cwd: repoPath });
+				return { worktreePath: wtPath, baseSha: prSha };
+			},
+			async removeWorktree({ localRepoPath, worktreePath }) {
+				await execFileAsync("git", ["worktree", "remove", "--force", worktreePath], { cwd: localRepoPath }).catch(() =>
+					fs.rm(worktreePath, { recursive: true, force: true }),
+				);
+			},
+			async getPrDiff() {
+				return { mode: "full", range: "a..b", changedFiles: "", diff: "", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "";
+			},
+			async postReview() {
+				return "";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "" };
+			},
+		};
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "m1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([
+			// Run 1: plain text reply without record_repo_report
+			fauxAssistantMessage("All good, no issues found."),
+			// Run 2: records a finding so we can toggle status
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"record_repo_report",
+						{
+							summary: "One finding",
+							findings: [
+								{
+									id: "f-1",
+									severity: "major",
+									file: "auth.ts",
+									line: 1,
+									title: "Test finding",
+									details: "Check this.",
+									status: "open",
+								},
+							],
+						},
+						{ id: "call-rep" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Done."),
+		]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					postComments: false,
+					model: { provider: "faux", modelId: "m1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			const run1 = await shepherd.startRepoRun("acme/demo", { prompt: "Quick check" }, BACKGROUND_CONTEXT);
+			await waitUntil(async () => {
+				const details = await shepherd.getRepoRunDetails(run1.ref.id, BACKGROUND_CONTEXT, {
+					includeWorktreeChanges: false,
+				});
+				return details.recentMessages.some((m) => m.role === "assistant");
+			});
+			const details1 = await shepherd.getRepoRunDetails(run1.ref.id, BACKGROUND_CONTEXT, {
+				includeWorktreeChanges: false,
+			});
+			assert.equal(details1.state?.status, "completed");
+
+			const { watch } = await shepherd.watchRepoRun(run1.ref.id, BACKGROUND_CONTEXT);
+			await watch.stop();
+
+			const run2 = await shepherd.startRepoRun("acme/demo", { prompt: "Audit" }, BACKGROUND_CONTEXT);
+			await waitUntil(async () => {
+				const d = await shepherd.getRepoRunDetails(run2.ref.id, BACKGROUND_CONTEXT, {
+					includeWorktreeChanges: false,
+				});
+				return (d.state?.findings.length ?? 0) === 1;
+			});
+			const updated = await shepherd.updateRepoFindingStatus(run2.ref.id, "f-1", "resolved", BACKGROUND_CONTEXT);
+			assert.equal(updated.findings[0]?.status, "resolved");
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
 });

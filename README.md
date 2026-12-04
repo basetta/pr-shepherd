@@ -383,6 +383,7 @@ pr-shepherd export-run run-abc123 out.md  # Export repo run report & findings as
 | `--max-daily-cost <usd>` | `PR_SHEPHERD_MAX_DAILY_COST` | — | Cap cumulative USD spend per UTC day |
 | `--max-session-cost <usd>` | `PR_SHEPHERD_MAX_SESSION_COST` | — | Cap cumulative USD spend across the session |
 | `--pi-agent-dir <dir>` | `PI_CODING_AGENT_DIR` | `~/.pi/agent` | Pi config/auth directory |
+| `--skill-dir <dir>` | `PR_SHEPHERD_SKILL_DIRS` | — | Additional `SKILL.md` directories to scan (repeatable / colon-separated) |
 | `--skip-preflight` | — | `false` | Skip interactive startup preflight prompt |
 | `--repl` | — | `false` | Launch in line-based REPL instead of TUI |
 | — | `PR_SHEPHERD_EDITOR` | `$VISUAL` / `$EDITOR` / `cursor` / `code` / `vi` | Editor used for `O` (open finding `file:line`) |
@@ -401,6 +402,7 @@ repos | add-repo <path> | remove-repo <id>  Manage watched local repos
 skills [repo]                               List discovered SKILL.md skills with source & description
 run <repo> [--skill <n>]... [prompt]        Start an isolated repo-level agent run
 runs [repo] | show-run <runId>              List repo runs or inspect summary, findings & approval
+steer-run <runId> <msg> | answer-run <runId> <id> <reply> | abort-run <runId>
 export-run <runId> [file.md]                Export repo run report & findings as Markdown
 delete-run <runId>                          Abort and delete a repo run + its isolated worktree
 list | show <pr> | watch <pr> | open <pr>   Inspect tracked PRs

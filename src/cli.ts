@@ -70,6 +70,7 @@ Options:
   --max-session-cost <usd>   Cap cumulative USD spend across the session
   --auto-investigate-ci      Auto-steer PR agent with failure logs when CI fails (opt-in)
   --pi-agent-dir <dir>       Directory containing Pi settings.json/models.json/auth.json
+  --skill-dir <dir>          Additional directory to scan for SKILL.md skills (repeatable)
   --skip-preflight           Skip interactive startup preflight prompt on auth/repo errors
   --repl                     Launch in line-based command REPL instead of TUI`);
 }
@@ -89,6 +90,7 @@ const VALUE_FLAGS = new Set([
 	"--max-daily-cost",
 	"--max-session-cost",
 	"--pi-agent-dir",
+	"--skill-dir",
 	"--thinking",
 	"--thinking-level",
 	"--model",
@@ -1434,6 +1436,9 @@ async function runRepl(options: {
 					case "run":
 					case "runs":
 					case "show-run":
+					case "steer-run":
+					case "answer-run":
+					case "abort-run":
 					case "export-run":
 					case "delete-run": {
 						await executeRepoReplCommand(cmd, rest, shepherd);
@@ -1785,7 +1790,16 @@ export function parseRunCommandArgs(args: readonly string[]): {
 }
 
 export async function executeRepoReplCommand(
-	cmd: "skills" | "run" | "runs" | "show-run" | "export-run" | "delete-run",
+	cmd:
+		| "skills"
+		| "run"
+		| "runs"
+		| "show-run"
+		| "steer-run"
+		| "answer-run"
+		| "abort-run"
+		| "export-run"
+		| "delete-run",
 	rest: readonly string[],
 	shepherd: PrShepherd,
 	log: (line: string) => void = (line) => console.log(line),
@@ -1935,6 +1949,41 @@ export async function executeRepoReplCommand(
 			log("");
 			return;
 		}
+		case "steer-run": {
+			const runId = rest[0]?.trim();
+			const msg = rest.slice(1).join(" ").trim();
+			if (!runId || !msg) {
+				log("Usage: steer-run <runId> <instruction or follow-up>");
+				return;
+			}
+			const { ref, mode } = await shepherd.steerRepoRun(runId, msg, BACKGROUND_CONTEXT);
+			log(`${GREEN}Sent (${mode}) to repo run ${ref.id} (${ref.ownerRepo}).${RESET}`);
+			return;
+		}
+		case "answer-run": {
+			const runId = rest[0]?.trim();
+			const findingId = rest[1]?.trim();
+			const reply = rest.slice(2).join(" ").trim();
+			if (!runId || !findingId || !reply) {
+				log("Usage: answer-run <runId> <finding-id> <your answer>");
+				return;
+			}
+			const res = await shepherd.answerRepoFinding(runId, findingId, reply, BACKGROUND_CONTEXT);
+			log(
+				`${GREEN}Answered ${res.findingId} on repo run ${res.ref.id} (${res.ref.ownerRepo}) — agent started working (${res.delivery}).${RESET}`,
+			);
+			return;
+		}
+		case "abort-run": {
+			const runId = rest[0]?.trim();
+			if (!runId) {
+				log("Usage: abort-run <runId>");
+				return;
+			}
+			const ref = await shepherd.abortRepoRun(runId, BACKGROUND_CONTEXT);
+			log(`${YELLOW}Aborted active run/approval on repo run ${ref.id} (${ref.ownerRepo}).${RESET}`);
+			return;
+		}
 		case "export-run": {
 			const runId = rest[0]?.trim();
 			if (!runId) {
@@ -1982,6 +2031,9 @@ ${BOLD}Commands:${RESET}
   run <repo> [--skill <n>]... [prompt] Start an isolated repo-level agent run
   runs [repo]                    List repo runs with status, skills, findings count, and cost
   show-run <runId>               Show repo run summary, findings, pending PR approval, and transcript
+  steer-run <runId> <message>    Steer a running repo agent or send a follow-up instruction
+  answer-run <runId> <id> <msg>  Answer a repo-run finding so the agent acts on it immediately
+  abort-run <runId>              Abort an active repo run or parked PR creation approval
   export-run <runId> [file.md]   Export repo run report & findings as Markdown
   delete-run <runId>             Abort and remove a repo run + its isolated worktree
   poll                           Wake the sleeping poller task immediately

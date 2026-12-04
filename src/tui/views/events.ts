@@ -640,10 +640,12 @@ export function renderKeyLegend(
 				: repoTab === "runs"
 					? [
 							{ key: "n", label: "new run", accent: GREEN },
-							{ key: "Enter/w", label: "reply finding", accent: CYAN },
+							{ key: "Enter/w", label: "reply", accent: CYAN },
+							{ key: "d", label: "status" },
+							{ key: "D", label: "diff" },
+							{ key: "O", label: "editor" },
+							{ key: "y/Y", label: "copy" },
 							{ key: "[/]", label: "run" },
-							{ key: "y", label: "copy MD" },
-							{ key: "s", label: "steer" },
 							{ key: "X", label: "delete", accent: RED },
 						]
 					: repoTab === "approval"
@@ -651,23 +653,29 @@ export function renderKeyLegend(
 								{ key: "a", label: "approve PR", accent: GREEN },
 								{ key: "e", label: "edit($EDITOR)" },
 								{ key: "x", label: "reject", accent: RED },
+								{ key: "/", label: "find" },
 							]
 						: repoTab === "live"
 							? [
 									{ key: "s", label: "steer", accent: CYAN },
 									{ key: "K", label: "abort", accent: RED },
 									{ key: "M", label: "model" },
+									{ key: "{/}", label: "msg" },
+									{ key: "/", label: "find" },
 									{ key: "[/]", label: "run" },
 								]
 							: repoTab === "changes"
 								? [
 										{ key: "w", label: "split diff", accent: CYAN },
 										{ key: "!", label: "shell" },
+										{ key: "{/}", label: "file" },
+										{ key: "/", label: "find" },
 										{ key: "[/]", label: "run" },
 									]
 								: [
 										{ key: "Enter", label: "run skill", accent: GREEN },
 										{ key: "n", label: "multi-select", accent: CYAN },
+										{ key: "r", label: "reload" },
 									];
 		items = [
 			{ key: "Esc", label: "back" },

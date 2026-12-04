@@ -1134,6 +1134,7 @@ export function parseCliConfig(
 	const file = loadedFile.data;
 
 	const repos: string[] = [];
+	const cliSkillDirs: string[] = [];
 	const seenRepos = new Set<string>();
 	const addRepoPath = (raw: string, base: string) => {
 		const resolved = expandHomePath(raw, base);
@@ -1311,6 +1312,9 @@ export function parseCliConfig(
 		} else if (arg === "--pi-agent-dir") {
 			const next = argv[++i];
 			if (next) piAgentDir = expandHomePath(next, cwd);
+		} else if (arg === "--skill-dir") {
+			const next = argv[++i];
+			if (next?.trim()) cliSkillDirs.push(expandHomePath(next.trim(), cwd));
 		} else if (arg === "--thinking" || arg === "--thinking-level") {
 			const next = argv[++i]?.trim();
 			if (next && VALID_THINKING_LEVELS.has(next)) {
@@ -1410,9 +1414,15 @@ export function parseCliConfig(
 		...new Set([...(file.enabledModels ?? []), ...(piConfig?.enabledModels ?? [])]),
 	];
 	const customProviders = piConfig?.configProviders;
-	const skillDirs = file.skillDirs
-		? [...new Set(file.skillDirs.map((d) => expandHomePath(d, fileDir)))]
-		: undefined;
+	const envSkillDirs = env.PR_SHEPHERD_SKILL_DIRS?.trim()
+		? env.PR_SHEPHERD_SKILL_DIRS.split(path.delimiter === ":" ? /[:,]/ : /[;,]/)
+				.map((s) => s.trim())
+				.filter(Boolean)
+				.map((d) => expandHomePath(d, cwd))
+		: [];
+	const fileSkillDirs = file.skillDirs ? file.skillDirs.map((d) => expandHomePath(d, fileDir)) : [];
+	const mergedSkillDirs = [...new Set([...cliSkillDirs, ...envSkillDirs, ...fileSkillDirs])];
+	const skillDirs = mergedSkillDirs.length > 0 ? mergedSkillDirs : undefined;
 
 	return {
 		config: {
