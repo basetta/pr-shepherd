@@ -18,7 +18,9 @@ import type {
 	PendingApproval,
 	PrShepherd,
 	PrSummaryRow,
+	RepoRunSummaryRow,
 } from "../src/shepherd.ts";
+import type { DiscoveredSkill } from "../src/skills.ts";
 import { runInteractiveTui } from "../src/tui.ts";
 
 const COLS = 136;
@@ -400,11 +402,237 @@ const rows: PrSummaryRow[] = [
 	},
 ];
 
-const pendingApprovals: PendingApproval[] = [demoApproval];
+const demoRepoCreatePrApproval: PendingApproval = {
+	kind: "create_pr",
+	taskId: 905 as never,
+	conversationId: 201 as never,
+	prKey: "acme/payments-api#run-a4f91c",
+	prNumber: 0,
+	prTitle: "fix(auth): enforce strict idempotency & constant-time HMAC signature checks",
+	signalKey: "sig-run-a4f91c",
+	event: "CREATE_PR",
+	runId: "run-a4f91c",
+	ownerRepo: "acme/payments-api",
+	branchName: "fix/security-audit-hmac",
+	baseBranch: "main",
+	commitMessage: "fix(auth): use timingSafeEqual for webhook signature verification",
+	prDraft: false,
+	body: "## Summary\n- Replace string `===` webhook signature comparison with `crypto.timingSafeEqual`.\n- Add length-check guard to prevent timing oracle & buffer-length throws.\n- Add regression unit tests covering malformed and truncated signatures.",
+	until: now + 23 * 3600_000,
+};
+
+const pendingApprovals: PendingApproval[] = [demoApproval, demoRepoCreatePrApproval];
+
+const demoSkillsByRepo: Record<string, DiscoveredSkill[]> = {
+	"acme/payments-api": [
+		{
+			name: "security-audit",
+			description: "Audit authentication, webhook HMAC verification, and authorization boundaries",
+			filePath: "/Users/dev/repos/payments-api/.agents/skills/security-audit/SKILL.md",
+			baseDir: "/Users/dev/repos/payments-api/.agents/skills/security-audit",
+			source: "repo",
+			isDefault: true,
+		},
+		{
+			name: "api-standards-review",
+			description: "Validate REST endpoints, error schemas, and OpenAPI compatibility",
+			filePath: "/Users/dev/team-skills/api-standards-review/SKILL.md",
+			baseDir: "/Users/dev/team-skills/api-standards-review",
+			source: "config",
+		},
+		{
+			name: "dependency-upgrade",
+			description: "Inspect outdated packages, breaking changelog notes, and test regressions",
+			filePath: "/Users/dev/.pi/agent/skills/dependency-upgrade/SKILL.md",
+			baseDir: "/Users/dev/.pi/agent/skills/dependency-upgrade",
+			source: "pi",
+		},
+		{
+			name: "supply-chain-audit",
+			description: "Check lockfiles, Dockerfiles, and GitHub Actions for unpinned refs",
+			filePath: "/Users/dev/.claude/skills/supply-chain-audit/SKILL.md",
+			baseDir: "/Users/dev/.claude/skills/supply-chain-audit",
+			source: "claude",
+		},
+	],
+	"acme/web-checkout": [
+		{
+			name: "a11y-audit",
+			description: "Verify keyboard focus, ARIA attributes, and form error announcements",
+			filePath: "/Users/dev/repos/web-checkout/.agents/skills/a11y-audit/SKILL.md",
+			baseDir: "/Users/dev/repos/web-checkout/.agents/skills/a11y-audit",
+			source: "repo",
+			isDefault: true,
+		},
+		{
+			name: "dependency-upgrade",
+			description: "Inspect outdated packages, breaking changelog notes, and test regressions",
+			filePath: "/Users/dev/.pi/agent/skills/dependency-upgrade/SKILL.md",
+			baseDir: "/Users/dev/.pi/agent/skills/dependency-upgrade",
+			source: "pi",
+		},
+	],
+};
+
+const demoRepoRuns: RepoRunSummaryRow[] = [
+	{
+		ref: {
+			id: "run-a4f91c",
+			ownerRepo: "acme/payments-api",
+			localRepoPath: "/Users/dev/repos/payments-api",
+			worktreePath: "/Users/dev/.local/share/pr-shepherd/worktrees/acme_payments-api-run-a4f91c",
+			baseBranch: "main",
+			baseSha: "9f31d208aa1c4e9b",
+			prompt: "Audit webhook signature verification & auth middleware; fix any critical findings",
+			skills: ["security-audit"],
+			conversationId: 201 as never,
+			status: "running",
+			createdAt: now - 18 * 60_000,
+			updatedAt: now - 2 * 60_000,
+		},
+		state: {
+			id: "run-a4f91c",
+			ownerRepo: "acme/payments-api",
+			localRepoPath: "/Users/dev/repos/payments-api",
+			worktreePath: "/Users/dev/.local/share/pr-shepherd/worktrees/acme_payments-api-run-a4f91c",
+			baseBranch: "main",
+			baseSha: "9f31d208aa1c4e9b",
+			taskPrompt: "Audit webhook signature verification & auth middleware; fix any critical findings",
+			skills: ["security-audit"],
+			loadedSkills: [],
+			status: "completed",
+			createdAt: now - 18 * 60_000,
+			updatedAt: now - 2 * 60_000,
+			summary:
+				"Audited 14 webhook and auth files. Fixed non-constant-time HMAC comparison in `verifySignature.ts` and prepared an approval-gated PR.",
+			reportMarkdown:
+				"### Scope\nAudited `src/webhooks/` and `src/middleware/auth.ts` using `security-audit`.\n\n### Action Taken\n- Replaced `sig === expected` with `crypto.timingSafeEqual` after length validation.\n- Verified `npm test` (48/48 passing) in isolated worktree.",
+			findings: [
+				{
+					id: "f-1",
+					severity: "critical",
+					file: "src/webhooks/verifySignature.ts",
+					line: 34,
+					title: "Non-constant-time HMAC signature comparison",
+					details:
+						"Direct string equality (`providedSig === computedHex`) leaks byte-by-byte timing differences. Replaced with `crypto.timingSafeEqual(Buffer.from(providedSig, 'hex'), expectedBuf)` in the isolated worktree.",
+					status: "open",
+					userResponse: "Did you also guard against odd-length hex strings throwing RangeError?",
+					agentResponse:
+						"Yes — added an explicit `/^[0-9a-f]{64}$/i` format check before `Buffer.from(..., 'hex')` and unit tests for truncated/non-hex headers.",
+				},
+				{
+					id: "f-2",
+					severity: "minor",
+					file: "src/middleware/auth.ts",
+					line: 88,
+					title: "Log rejected API key prefix instead of raw header length",
+					details:
+						"Include safe 6-char key prefix in audit log so invalid key rotations are easier to diagnose without exposing secrets.",
+					status: "open",
+				},
+			],
+		},
+		model: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+		busy: false,
+		awaitingApproval: true,
+		approvalKind: "create_pr",
+		activity: "awaiting CREATE PR approval",
+		usage: {
+			inputTokens: 21400,
+			outputTokens: 2640,
+			cacheReadTokens: 38200,
+			cacheWriteTokens: 11200,
+			totalTokens: 73440,
+			totalCost: 0.1582,
+			byModel: [
+				{
+					model: "anthropic/claude-sonnet-4-6",
+					inputTokens: 21400,
+					outputTokens: 2640,
+					cacheReadTokens: 38200,
+					cacheWriteTokens: 11200,
+					totalTokens: 73440,
+					cost: 0.1582,
+				},
+			],
+		},
+	},
+	{
+		ref: {
+			id: "run-7b2e04",
+			ownerRepo: "acme/web-checkout",
+			localRepoPath: "/Users/dev/repos/web-checkout",
+			worktreePath: "/Users/dev/.local/share/pr-shepherd/worktrees/acme_web-checkout-run-7b2e04",
+			baseBranch: "main",
+			baseSha: "c104aa932f7e81a2",
+			prompt: "Check checkout form accessibility and keyboard focus order",
+			skills: ["a11y-audit"],
+			conversationId: 202 as never,
+			status: "completed",
+			createdAt: now - 3 * 3600_000,
+			updatedAt: now - 2 * 3600_000,
+		},
+		state: {
+			id: "run-7b2e04",
+			ownerRepo: "acme/web-checkout",
+			localRepoPath: "/Users/dev/repos/web-checkout",
+			worktreePath: "/Users/dev/.local/share/pr-shepherd/worktrees/acme_web-checkout-run-7b2e04",
+			baseBranch: "main",
+			baseSha: "c104aa932f7e81a2",
+			taskPrompt: "Check checkout form accessibility and keyboard focus order",
+			skills: ["a11y-audit"],
+			loadedSkills: [],
+			status: "completed",
+			createdAt: now - 3 * 3600_000,
+			updatedAt: now - 2 * 3600_000,
+			summary: "No critical blockers; promo error banner should use aria-live='polite'.",
+			findings: [],
+		},
+		model: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+		busy: false,
+		awaitingApproval: false,
+		activity: "completed",
+		usage: {
+			inputTokens: 11800,
+			outputTokens: 1120,
+			cacheReadTokens: 19400,
+			cacheWriteTokens: 5200,
+			totalTokens: 37520,
+			totalCost: 0.0748,
+			byModel: [
+				{
+					model: "anthropic/claude-sonnet-4-6",
+					inputTokens: 11800,
+					outputTokens: 1120,
+					cacheReadTokens: 19400,
+					cacheWriteTokens: 5200,
+					totalTokens: 37520,
+					cost: 0.0748,
+				},
+			],
+		},
+	},
+];
+
+const demoRepoRunDiff = [
+	"diff --git a/src/webhooks/verifySignature.ts b/src/webhooks/verifySignature.ts",
+	"--- a/src/webhooks/verifySignature.ts",
+	"+++ b/src/webhooks/verifySignature.ts",
+	"@@ -33,3 +33,7 @@ export function verifyStripeSignature(payload: string, headerSig: string, secret",
+	"   const expectedHex = hmacSha256(secret, payload);",
+	"-  return headerSig === expectedHex;",
+	"+  if (!/^[0-9a-f]{64}$/i.test(headerSig)) return false;",
+	"+  return crypto.timingSafeEqual(",
+	"+    Buffer.from(headerSig, \"hex\"),",
+	"+    Buffer.from(expectedHex, \"hex\"),",
+	"+  );",
+	" }",
+].join("\n");
 
 const agentActivity: AgentActivity = {
 	workingCount: 1,
-	awaitingApprovalCount: 1,
+	awaitingApprovalCount: 2,
 	maxConcurrentReviews: 3,
 	lastPollAt: now - 14_000,
 	polling: false,
@@ -426,31 +654,48 @@ const agentActivity: AgentActivity = {
 
 const agentsOverview: AgentsOverview = {
 	workingCount: 1,
-	awaitingApprovalCount: 1,
+	awaitingApprovalCount: 2,
 	stalledCount: 0,
 	maxConcurrentReviews: 3,
 	polling: false,
 	sessionUsage: {
-		inputTokens: 46710,
-		outputTokens: 4860,
-		cacheReadTokens: 90300,
-		cacheWriteTokens: 32500,
-		totalTokens: 174370,
-		totalCost: 0.3413,
+		inputTokens: 79910,
+		outputTokens: 8620,
+		cacheReadTokens: 147900,
+		cacheWriteTokens: 48900,
+		totalTokens: 285330,
+		totalCost: 0.5743,
 		byModel: [
 			{
 				model: "anthropic/claude-sonnet-4-6",
-				inputTokens: 46710,
-				outputTokens: 4860,
-				cacheReadTokens: 90300,
-				cacheWriteTokens: 32500,
-				totalTokens: 174370,
-				cost: 0.3413,
+				inputTokens: 79910,
+				outputTokens: 8620,
+				cacheReadTokens: 147900,
+				cacheWriteTokens: 48900,
+				totalTokens: 285330,
+				cost: 0.5743,
 			},
 		],
 	},
+	usageByRepo: [
+		{
+			ownerRepo: "acme/payments-api",
+			repoShort: "payments-api",
+			prCount: 2,
+			totalTokens: 188690,
+			totalCost: 0.382,
+		},
+		{
+			ownerRepo: "acme/web-checkout",
+			repoShort: "web-checkout",
+			prCount: 2,
+			totalTokens: 96640,
+			totalCost: 0.1923,
+		},
+	],
 	agents: [
 		{
+			kind: "pr",
 			conversationId: 102 as never,
 			prKey: "acme/web-checkout#289",
 			repoShort: "web-checkout",
@@ -472,6 +717,25 @@ const agentsOverview: AgentsOverview = {
 			usage: rows[1]!.usage!,
 		},
 		{
+			kind: "repo",
+			conversationId: 201 as never,
+			runId: "run-a4f91c",
+			ownerRepo: "acme/payments-api",
+			repoShort: "payments-api",
+			skills: ["security-audit"],
+			title: "Audit webhook signature verification & auth middleware; fix any critical findings",
+			label: "run-a4f91c",
+			status: "approval",
+			repoRunStatus: "completed",
+			model: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+			activity: "awaiting CREATE PR approval",
+			approvalKind: "create_pr",
+			lastActivityAt: now - 2 * 60_000,
+			turns: 7,
+			usage: demoRepoRuns[0]!.usage!,
+		},
+		{
+			kind: "pr",
 			conversationId: 101 as never,
 			prKey: "acme/payments-api#412",
 			repoShort: "payments-api",
@@ -488,6 +752,7 @@ const agentsOverview: AgentsOverview = {
 			usage: rows[0]!.usage!,
 		},
 		{
+			kind: "pr",
 			conversationId: 103 as never,
 			prKey: "acme/payments-api#409",
 			repoShort: "payments-api",
@@ -503,6 +768,7 @@ const agentsOverview: AgentsOverview = {
 			usage: rows[2]!.usage!,
 		},
 		{
+			kind: "pr",
 			conversationId: 104 as never,
 			prKey: "acme/web-checkout#284",
 			repoShort: "web-checkout",
@@ -520,6 +786,11 @@ const agentsOverview: AgentsOverview = {
 	],
 };
 
+const demoWatchedRepos = [
+	{ ownerRepo: "acme/payments-api", localPath: "/Users/dev/repos/payments-api", addedAt: now - 86_400_000 },
+	{ ownerRepo: "acme/web-checkout", localPath: "/Users/dev/repos/web-checkout", addedAt: now - 86_400_000 },
+];
+
 const inertWatch = (value: unknown = { docs: {} }) => ({
 	value,
 	start() {},
@@ -534,16 +805,61 @@ const mockShepherd = {
 	getPostComments: () => true,
 	getThinkingLevel: () => "medium" as const,
 	setThinkingLevel: async () => {},
+	getBudget: () => ({ maxCostPerPr: 0.5, maxCostPerRun: 1.0, maxDailyCost: 5.0, maxSessionCost: 15.0 }),
 	markCommentsSeen: async () => {},
-	listRepos: async () => [
-		{ ownerRepo: "acme/payments-api", localPath: "/Users/dev/repos/payments-api", addedAt: now - 86_400_000 },
-		{ ownerRepo: "acme/web-checkout", localPath: "/Users/dev/repos/web-checkout", addedAt: now - 86_400_000 },
-	],
+	listRepos: async () => demoWatchedRepos,
 	listPrs: async () => rows,
+	listRepoRuns: async (repo?: string) => (repo ? demoRepoRuns.filter((r) => r.ref.ownerRepo === repo) : demoRepoRuns),
+	listRepoSkills: async (repo?: string) => ({
+		repo: demoWatchedRepos.find((r) => r.ownerRepo === repo),
+		skills: (repo ? demoSkillsByRepo[repo] : demoSkillsByRepo["acme/payments-api"]) ?? [],
+	}),
 	listPendingApprovals: async () => pendingApprovals,
 	getAgentActivity: async () => agentActivity,
 	getAgentsOverview: async () => agentsOverview,
+	getTuiSnapshot: async () => ({
+		rows,
+		repos: demoWatchedRepos,
+		repoRuns: demoRepoRuns,
+		approvals: pendingApprovals,
+		activity: agentActivity,
+		overview: agentsOverview,
+		viewerLogin: "dev",
+	}),
 	watchPr: async () => inertWatch(),
+	getRepoRunDetails: async (runId: string) => {
+		const row = demoRepoRuns.find((r) => r.ref.id === runId) ?? demoRepoRuns[0]!;
+		return {
+			ref: row.ref,
+			state: row.state,
+			model: row.model,
+			usage: row.usage,
+			live: undefined,
+			recentMessages: [
+				{
+					role: "assistant" as const,
+					text: "Audited `src/webhooks/verifySignature.ts` and replaced string equality with `crypto.timingSafeEqual`. All 48 webhook tests pass.",
+				},
+			],
+			pendingApproval: pendingApprovals.find((a) => a.runId === row.ref.id),
+			agentChanges: {
+				worktreePath: row.ref.worktreePath,
+				baseHeadSha: row.ref.baseSha,
+				currentHeadSha: row.ref.baseSha,
+				hasChanges: row.ref.id === "run-a4f91c",
+				localCommits: [],
+				statusShort: row.ref.id === "run-a4f91c" ? " M src/webhooks/verifySignature.ts" : "",
+				diffStat:
+					row.ref.id === "run-a4f91c"
+						? " src/webhooks/verifySignature.ts | 8 +++++++-\n 1 file changed, 7 insertions(+), 1 deletion(-)"
+						: "",
+				diff: row.ref.id === "run-a4f91c" ? demoRepoRunDiff : "",
+				untrackedFiles: [],
+				truncated: false,
+				source: row.ref.id === "run-a4f91c" ? ("worktree" as const) : ("none" as const),
+			},
+		};
+	},
 	getPrDetails: async (id: string) => {
 		const row = rows.find((r) => r.ref.key === id || String(r.ref.number) === id) ?? rows[0]!;
 		return {
@@ -829,9 +1145,33 @@ sendKey("2", { name: "2" });
 await sleep(200);
 const frameApproval = latestFrame;
 
-// 5. Press Esc then 'g' -> Agents & Cost dashboard (toggle 'v' twice: running -> attention -> all)
+// 5. Press Esc then 'w' -> Repos Hub (with split preview of PRs, runs, and skills)
 sendKey("\x1b", { name: "escape" });
 await sleep(150);
+sendKey("w", { name: "w" });
+await sleep(300);
+const frameReposHub = latestFrame;
+
+// 6. Press 'n' -> Fuzzy Skill Picker overlay for acme/payments-api
+sendKey("n", { name: "n" });
+await sleep(250);
+const frameSkillPicker = latestFrame;
+sendKey("\x1b", { name: "escape" });
+await sleep(150);
+
+// 7. Press Enter on acme/payments-api -> Repo Inspector, press '2' -> 2:Runs & Report
+sendKey("\r", { name: "return" });
+await sleep(250);
+sendKey("2", { name: "2" });
+await sleep(250);
+const frameRepoInspector = latestFrame;
+
+// 8. Press '3' -> Repo Inspector 3:Approval (approval-gated create_github_pr + inline diff)
+sendKey("3", { name: "3" });
+await sleep(250);
+const frameRepoApproval = latestFrame;
+
+// 9. Press 'g' -> Agents & Cost dashboard (toggle 'v' twice: running -> attention -> all)
 sendKey("g", { name: "g" });
 await sleep(200);
 sendKey("v", { name: "v" });
@@ -853,6 +1193,10 @@ try {
 	renderPng(tmpDir, "pr-findings", "pr-shepherd — Findings Inspector & Inline Q&A", frameFindings);
 	renderPng(tmpDir, "pr-approval", "pr-shepherd — Human-Gated GitHub Review Approval", frameApproval);
 	renderPng(tmpDir, "agents-dashboard", "pr-shepherd — Agents & Cost Dashboard", frameAgents);
+	renderPng(tmpDir, "repos-hub", "pr-shepherd — Repos Hub & Live Repo Preview (w)", frameReposHub);
+	renderPng(tmpDir, "skill-picker", "pr-shepherd — Fuzzy Skill Picker & Multi-Select (n)", frameSkillPicker);
+	renderPng(tmpDir, "repo-inspector", "pr-shepherd — Repo Inspector: Runs, Report & Findings", frameRepoInspector);
+	renderPng(tmpDir, "repo-approval", "pr-shepherd — Approval-Gated PR Creation (create_github_pr)", frameRepoApproval);
 } finally {
 	fs.rmSync(tmpDir, { recursive: true, force: true });
 }

@@ -244,6 +244,8 @@ Inspect all route handlers and middleware for missing auth checks...
 
 ### Repos Hub (`w`), Skill Picker (`n`) & 6-Tab Repo Inspector
 
+![PR Shepherd — Repos Hub & Live Repo Preview](docs/screenshots/repos-hub.png)
+
 Press **`w`** from the PR table to open the **Repos Hub** (watched repos with open PR count, CI health, active repo runs, spend, and a wide-terminal live preview of open PRs, recent runs, and discovered skills):
 
 1. Press **`n`** on a repository to open the **Fuzzy Skill Picker** — type to filter by `name`, `description`, or `[source]`, press `Space` to toggle skills (`c` to clear), press `Enter` to confirm, and type your task prompt.
@@ -314,13 +316,22 @@ Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked s
 ### More Screenshots
 
 <details>
-<summary>View Findings Q&A, Approval Gate, Agents Dashboard, and Floating Help screenshots</summary>
+<summary>View Findings Q&A, Approval Gate, Repo Inspector, Skill Picker, Agents Dashboard, and Floating Help screenshots</summary>
 
 #### Findings Inspector & Inline Q&A (`1:Findings`)
 ![PR Shepherd — Findings Inspector & Inline Q&A](docs/screenshots/pr-findings.png)
 
 #### Human-Gated Review Approval (`2:Approval`)
 ![PR Shepherd — Human-Gated GitHub Review Approval](docs/screenshots/pr-approval.png)
+
+#### Fuzzy Skill Picker (`n`)
+![PR Shepherd — Fuzzy Skill Picker & Multi-Select](docs/screenshots/skill-picker.png)
+
+#### Repo Inspector: Runs, Report & Findings (`2:Runs & Report`)
+![PR Shepherd — Repo Inspector: Runs, Report & Findings](docs/screenshots/repo-inspector.png)
+
+#### Approval-Gated PR Creation (`3:Approval`)
+![PR Shepherd — Approval-Gated PR Creation](docs/screenshots/repo-approval.png)
 
 #### Agents & Cost Dashboard (`g`)
 ![PR Shepherd — Agents & Cost Dashboard](docs/screenshots/agents-dashboard.png)
