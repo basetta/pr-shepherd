@@ -8,7 +8,7 @@ Goal: Add repository-scoped views (Repos Hub + 6-tab Repo Inspector) and durable
 
 - **TUI Navigation**: Dedicated **Repos Hub** (`w`) + 6-tab **Repo Inspector** (`1:PRs`, `2:Runs & Report`, `3:Approval`, `4:Live`, `5:Changes`, `6:Skills`) rather than an always-on sidebar rail.
 - **Execution Isolation & Write Safety**: Every repo run executes in an isolated git worktree off `origin/<defaultBranch>` (`<worktreesDir>/<safeRepo>-run-<shortId>`), never touching the user's local checkout. Edits can be published only through a durable human approval gate (`CreatePrApproval` → push new branch + `gh pr create`).
-- **Skill Discovery**: Standard `SKILL.md` (YAML frontmatter `name` + `description` + Markdown body) auto-discovered from repo-local `.agents/skills`, `.claude/skills`, `.pr-shepherd/skills`, explicit `config.toml` `skill_dirs`, `~/.config/pr-shepherd/skills`, `~/.pi/agent/skills`, and `~/.claude/skills`.
+- **Skill Discovery vs. Loading**: Standard `SKILL.md` files (YAML frontmatter `name` + `description` + Markdown body) are indexed as lightweight metadata from configurable sources (`repo`, `config`, `user`, `pi`, `claude`) and filtered by optional `skill_sources` / `enabled_skills` / `disabled_skills` rules in `config.toml`. **Zero skill bodies are auto-loaded** — you explicitly choose which 0, 1, or N skills to load for each run in the TUI Skill Picker (or `--skill` in CLI), with optional per-repo `default_skills` pre-checked for convenience.
 - **Structured Outputs**: Repo runs reuse `PrFinding[]` (severity, `file:line`, Q&A, status, Markdown export) alongside a summary/report via `record_repo_report`, stored in a sibling durable conversation doc (`RepoRunDoc`).
 
 ---
@@ -20,18 +20,27 @@ Users maintain reusable domain skills (`SKILL.md` files) across Pi, Claude, repo
 
 ### Design
 1. Create `src/skills.ts`:
-   - Define `SkillSource = "repo" | "config" | "user" | "pi" | "claude"` and `DiscoveredSkill` (`name`, `description`, `body`, `filePath`, `baseDir`, `source`, `pinned?`).
-   - Implement `parseSkillMarkdown(raw, filePath, source)` parsing YAML frontmatter (`name`, `description`, quoted or multiline descriptions) with fallback to directory name if `name` is omitted.
-   - Implement `discoverSkills(options)` scanning recursively (bounded depth, skipping `node_modules`/`.git`) in precedence order (higher wins on case-insensitive `name` collision):
+   - Define `SkillSource = "repo" | "config" | "user" | "pi" | "claude"`, `DiscoveredSkill` (metadata-only: `name`, `description`, `filePath`, `baseDir`, `source`, `isDefault?`), and `LoadedSkill` (`DiscoveredSkill & { body: string }`).
+   - Implement `parseSkillFrontmatter(raw, filePath, source)` (lightweight metadata extraction for discovery) and `loadSkillContent(skill)` (lazy body reader called **only** for skills explicitly chosen for a run). Support single-line, quoted, and folded/multiline descriptions, with fallback to directory name if `name` is omitted.
+   - Implement `discoverSkills(options)` scanning recursively (bounded depth, skipping `node_modules`/`.git`) across enabled `skillSources` (default all 5) in precedence order (higher wins on case-insensitive `name` collision):
      1. Repo-local: `<repo>/.agents/skills`, `<repo>/.claude/skills`, `<repo>/.pr-shepherd/skills` (`repo`)
      2. Explicit `skillDirs` from `config.toml` (`config`)
      3. `~/.config/pr-shepherd/skills` (`user`)
      4. `<piAgentDir>/skills` (`~/.pi/agent/skills`) (`pi`)
      5. `~/.claude/skills` (`claude`)
-   - Sort pinned per-repo skills first, then by source priority and alphabetical name.
+   - Filter discovered catalog with optional `enabledSkills` (allowlist) and `disabledSkills` (denylist) so users can control which discovered skills appear in the catalog globally or per repo.
+   - Mark `isDefault: true` for per-repo `default_skills` and sort defaults first, then by source priority and alphabetical name.
+   - Implement `loadSelectedSkills(catalog, requestedNames)` to load full `SKILL.md` bodies strictly for the skill(s) selected by the user (failing clearly on unknown skill names).
 2. Extend `src/config.ts`:
-   - Top-level `skill_dirs = [...]` (`skillDirs?: readonly string[]`) in `ShepherdConfigFile` / `ShepherdConfig` (with `~/` expansion relative to config file dir).
-   - Per-repo `[repo."owner/repo"]` overrides: `default_branch` (`defaultBranch?: string`) and `skills = [...]` (`skills?: readonly string[]`).
+   - Top-level skill config (or `[skills]` table):
+     - `skill_dirs = [...]` (`skillDirs?: readonly string[]`, with `~/` expansion relative to config file dir)
+     - `skill_sources = ["repo", "config", "user", "pi", "claude"]` (`skillSources?: readonly SkillSource[]`)
+     - `enabled_skills = [...]` (`enabledSkills?: readonly string[]`)
+     - `disabled_skills = [...]` (`disabledSkills?: readonly string[]`)
+   - Per-repo `[repo."owner/repo"]` overrides:
+     - `default_branch` (`defaultBranch?: string`)
+     - `enabled_skills = [...]` (`enabledSkills?: readonly string[]` — optional per-repo allowlist)
+     - `default_skills = [...]` (`defaultSkills?: readonly string[]` — pre-checked in the Skill Picker, toggleable before launch)
    - Optional `[budget]`: `max_cost_per_run` (`maxCostPerRun?: number`, falling back to `maxCostPerPr` when checking repo runs).
    - Update `writeStarterConfig()` with commented examples.
 
@@ -41,9 +50,10 @@ Users maintain reusable domain skills (`SKILL.md` files) across Pi, Claude, repo
 - `test/skills.test.ts` (new)
 
 ### Acceptance Criteria
-- [ ] `parseSkillMarkdown` parses YAML frontmatter (`name`, `description`) and body cleanly across single-line, quoted, and folded/multiline descriptions.
-- [ ] `discoverSkills` discovers skills across all configured & standard directories, deduplicates by precedence (`repo > config > user > pi > claude`), and marks pinned repo skills.
-- [ ] `config.toml` parses `skill_dirs`, `[repo."owner/repo"].default_branch`, `[repo."owner/repo"].skills`, and `[budget].max_cost_per_run`.
+- [ ] `parseSkillFrontmatter` / `loadSkillContent` parse YAML frontmatter (`name`, `description`) and body cleanly across single-line, quoted, and folded/multiline descriptions; discovery does not load bodies into agent context automatically.
+- [ ] `discoverSkills` respects `skill_sources`, deduplicates by precedence (`repo > config > user > pi > claude`), applies `enabled_skills` / `disabled_skills` filtering, and marks per-repo `default_skills`.
+- [ ] `loadSelectedSkills` loads full `SKILL.md` contents only for explicitly chosen skill names and errors cleanly on unknown names.
+- [ ] `config.toml` parses `skill_dirs`, `skill_sources`, `enabled_skills`, `disabled_skills`, `[repo."owner/repo"].default_branch`, `[repo."owner/repo"].enabled_skills`, `[repo."owner/repo"].default_skills`, and `[budget].max_cost_per_run`.
 - [ ] `npm run check && npm run build` passes.
 
 ---
@@ -120,7 +130,7 @@ Users currently navigate PRs globally with an `R` repo filter cycle, with no ded
      - `5:Changes` — worktree diff vs `origin/<baseBranch>` (`w` unified/side-by-side, `!` worktree shell).
      - `6:Skills` — discovered skills for this repo with source pills (`[repo]`, `[config]`, `[user]`, `[pi]`, `[claude]`) and descriptions (`Enter` launches run with skill).
 3. Create `src/tui/views/skills.ts`:
-   - Fuzzy Skill Picker overlay (modeled after `models.ts`): type to filter `name` + `description` + source, `Space` toggles multi-skill selection, `Enter` confirms selection (including ad-hoc empty selection) and prompts for task instructions.
+   - Fuzzy Skill Picker overlay (modeled after `models.ts`): type to filter `name` + `description` + source, pre-checks any per-repo `default_skills` (toggleable), `Space` toggles individual skills on/off, `c` clears selection, and `Enter` confirms the chosen 0/1/N skills to load for this run before prompting for task instructions.
 4. Wire into `src/tui/index.ts`, `src/tui/views/agents.ts`, and `src/tui/views/events.ts`:
    - `w` toggles Repos Hub from PR table / global; `n` in Repos Hub or Repo Inspector opens Skill Picker for the focused repo.
    - Show repo runs in `g` Agents & Cost with `[REPO]` badge + skill tags; `Enter` jumps directly into that run's `Live`/`Runs` tab.
@@ -158,7 +168,7 @@ Repo runs and skill discovery should also be scriptable and accessible from the 
    - `export-run <runId> [file.md]` — export repo run report & findings as Markdown.
    - `delete-run <runId>` — abort and remove a repo run + its worktree.
 2. Add one-shot CLI support (`pr-shepherd skills [--json]`, `pr-shepherd runs [--json]`) where helpful.
-3. Update `README.md` with a **Repo Views & Skills** section covering `SKILL.md` discovery paths, `config.toml` `skill_dirs` / per-repo `skills`, TUI `w` Repos Hub workflow, and approval-gated `create_github_pr`.
+3. Update `README.md` with a **Repo Views & Skills** section covering `SKILL.md` discovery vs. lazy loading, `config.toml` `skill_dirs` / `skill_sources` / `enabled_skills` / `disabled_skills` / per-repo `default_skills`, TUI `w` Repos Hub workflow, and approval-gated `create_github_pr`.
 
 ### Files
 - `src/cli.ts`
