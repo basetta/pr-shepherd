@@ -8,6 +8,16 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-04
+
+### Added
+
+- **budget,ci:** Add max_daily_cost, live budget override, and 5:CI failed job re-run ([`19b5f48`](https://github.com/basetta/pr-shepherd/commit/19b5f48d09508a3f8cc7e320a5f3bd51b79f588b))
+
+### Maintenance
+
+- **lint:** Eliminate all Biome warnings and enforce --error-on-warnings ([`b7b1681`](https://github.com/basetta/pr-shepherd/commit/b7b1681c79fdf46a55164e3802143fc59de8d6ad))
+
 ## [0.7.0] - 2026-12-04
 
 ### Added
@@ -144,7 +154,8 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 - Split monolithic test/shepherd.test.ts into domain-focused test files ([`07611d3`](https://github.com/basetta/pr-shepherd/commit/07611d3ea1bed693054b671aa37cafbcf5c16d30))
 - Initial Commit ([`90281de`](https://github.com/basetta/pr-shepherd/commit/90281de4b8f73bf498beb717f8d830bd77d0996d))
 
-[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/basetta/pr-shepherd/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/basetta/pr-shepherd/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/basetta/pr-shepherd/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/basetta/pr-shepherd/compare/v0.4.0...v0.5.0
