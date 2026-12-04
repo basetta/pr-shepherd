@@ -8,6 +8,14 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-04
+
+### Added
+
+- **poller,tui:** Add draft-to-ready review trigger, auto_investigate_ci, and per-repo spend breakdown ([`16ffc4a`](https://github.com/basetta/pr-shepherd/commit/16ffc4a7641a6886edbae6ebd68571e569d2684c))
+- **tui,budget:** Add PR table multi-select batch workflows and [budget] cost guardrails ([`518ba71`](https://github.com/basetta/pr-shepherd/commit/518ba716cf8387a41b91b589ed87db05e355cefa))
+- **guards:** Block destructive git reset/clean/checkout/restore/rebase commands via bash ([`7b1fa09`](https://github.com/basetta/pr-shepherd/commit/7b1fa09db6186ad7c7b9369c009e6eecb098eb21))
+
 ## [0.6.0] - 2026-12-03
 
 ### Added
@@ -136,7 +144,8 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 - Split monolithic test/shepherd.test.ts into domain-focused test files ([`07611d3`](https://github.com/basetta/pr-shepherd/commit/07611d3ea1bed693054b671aa37cafbcf5c16d30))
 - Initial Commit ([`90281de`](https://github.com/basetta/pr-shepherd/commit/90281de4b8f73bf498beb717f8d830bd77d0996d))
 
-[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/basetta/pr-shepherd/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/basetta/pr-shepherd/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/basetta/pr-shepherd/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/basetta/pr-shepherd/compare/v0.3.0...v0.4.0
