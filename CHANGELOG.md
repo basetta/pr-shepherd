@@ -8,6 +8,16 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-04
+
+### Fixed
+
+- **security:** Harden agent bash guard and untrusted PR input ([`abb531e`](https://github.com/basetta/pr-shepherd/commit/abb531e37b922b7217c643edeba059f8b8d8c435))
+
+### Maintenance
+
+- **release:** Push release commit and tag only after build and smoke test ([`636061a`](https://github.com/basetta/pr-shepherd/commit/636061a93f77dead9bb4d52295bc988cd7c89d62))
+
 ## [0.10.0] - 2026-12-04
 
 ### Added
@@ -175,7 +185,8 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 - Split monolithic test/shepherd.test.ts into domain-focused test files ([`07611d3`](https://github.com/basetta/pr-shepherd/commit/07611d3ea1bed693054b671aa37cafbcf5c16d30))
 - Initial Commit ([`90281de`](https://github.com/basetta/pr-shepherd/commit/90281de4b8f73bf498beb717f8d830bd77d0996d))
 
-[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/basetta/pr-shepherd/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/basetta/pr-shepherd/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/basetta/pr-shepherd/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/basetta/pr-shepherd/compare/v0.7.0...v0.8.0
