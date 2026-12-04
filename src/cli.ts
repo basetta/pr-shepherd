@@ -80,6 +80,7 @@ const VALUE_FLAGS = new Set([
 	"--max-concurrency",
 	"--max-open-prs",
 	"--max-cost-per-pr",
+	"--max-cost-per-run",
 	"--max-daily-cost",
 	"--max-session-cost",
 	"--pi-agent-dir",

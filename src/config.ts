@@ -15,6 +15,7 @@ import {
 	type PiModelConfig,
 	type PiProviderConfig,
 } from "./pi-models.ts";
+import { VALID_SKILL_SOURCES, type SkillSource } from "./skills.ts";
 
 export interface SelectableModel {
 	readonly provider: string;
@@ -27,6 +28,8 @@ export interface SelectableModel {
 export interface BudgetConfig {
 	/** Maximum cumulative USD spend allowed for a single PR conversation. */
 	readonly maxCostPerPr?: number;
+	/** Maximum cumulative USD spend allowed for a single repo-level agent run (defaults to maxCostPerPr if unset). */
+	readonly maxCostPerRun?: number;
 	/** Maximum cumulative USD spend allowed in a single UTC day. */
 	readonly maxDailyCost?: number;
 	/** Maximum cumulative USD spend allowed across the entire session/DB. */
@@ -50,6 +53,9 @@ export interface RepoOverrideConfig {
 	readonly thinkingLevel?: ModelThinkingLevel;
 	readonly postComments?: boolean;
 	readonly autoInvestigateCi?: boolean;
+	readonly defaultBranch?: string;
+	readonly enabledSkills?: readonly string[];
+	readonly defaultSkills?: readonly string[];
 	readonly filters?: PrFilterConfig;
 	readonly reviewPrompt?: string;
 	readonly reviewPromptFile?: string;
@@ -107,6 +113,10 @@ export interface ShepherdConfigFile {
 	readonly providers?: Record<string, PiProviderConfig>;
 	readonly piAgentDir?: string;
 	readonly repos?: readonly string[];
+	readonly skillDirs?: readonly string[];
+	readonly skillSources?: readonly SkillSource[];
+	readonly enabledSkills?: readonly string[];
+	readonly disabledSkills?: readonly string[];
 	readonly reviewPrompt?: string;
 	readonly reviewPromptFile?: string;
 }
@@ -146,6 +156,10 @@ export interface ShepherdConfig {
 	readonly reviewPrompt?: string;
 	readonly reviewPromptPath?: string;
 	readonly initialRepos: readonly string[];
+	readonly skillDirs?: readonly string[];
+	readonly skillSources?: readonly SkillSource[];
+	readonly enabledSkills?: readonly string[];
+	readonly disabledSkills?: readonly string[];
 	readonly piAgentDir?: string;
 }
 
@@ -469,6 +483,10 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		raw.budget && typeof raw.budget === "object" && !Array.isArray(raw.budget)
 			? (raw.budget as Record<string, unknown>)
 			: undefined;
+	const skillsTable =
+		raw.skills && typeof raw.skills === "object" && !Array.isArray(raw.skills)
+			? (raw.skills as Record<string, unknown>)
+			: undefined;
 
 	const dbPath = pickString(raw.db_path, raw.dbPath, storage?.db_path, storage?.dbPath);
 	const worktreesDir = pickString(raw.worktrees_dir, raw.worktreesDir, storage?.worktrees_dir, storage?.worktreesDir);
@@ -510,6 +528,12 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		raw.max_cost_per_pr,
 		raw.maxCostPerPr,
 	);
+	const maxCostPerRun = pickNumber(
+		budgetTable?.max_cost_per_run,
+		budgetTable?.maxCostPerRun,
+		raw.max_cost_per_run,
+		raw.maxCostPerRun,
+	);
 	const maxDailyCost = pickNumber(
 		budgetTable?.max_daily_cost,
 		budgetTable?.maxDailyCost,
@@ -523,9 +547,13 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		raw.maxSessionCost,
 	);
 	const budget: BudgetConfig | undefined =
-		maxCostPerPr !== undefined || maxDailyCost !== undefined || maxSessionCost !== undefined
+		maxCostPerPr !== undefined ||
+		maxCostPerRun !== undefined ||
+		maxDailyCost !== undefined ||
+		maxSessionCost !== undefined
 			? {
 					...(maxCostPerPr !== undefined ? { maxCostPerPr } : {}),
+					...(maxCostPerRun !== undefined ? { maxCostPerRun } : {}),
 					...(maxDailyCost !== undefined ? { maxDailyCost } : {}),
 					...(maxSessionCost !== undefined ? { maxSessionCost } : {}),
 				}
@@ -629,6 +657,39 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 	const repoOverrides = normalizeRepoOverridesTable(raw.repo);
 	const piAgentDir = pickString(raw.pi_agent_dir, raw.piAgentDir);
 	const repos = pickStringArray(raw.repos);
+	const skillDirs = pickStringArray(
+		raw.skill_dirs,
+		raw.skillDirs,
+		skillsTable?.dirs,
+		skillsTable?.skill_dirs,
+		skillsTable?.skillDirs,
+	);
+	const rawSkillSources = pickStringArray(
+		raw.skill_sources,
+		raw.skillSources,
+		skillsTable?.sources,
+		skillsTable?.skill_sources,
+		skillsTable?.skillSources,
+	);
+	const skillSources = rawSkillSources
+		? rawSkillSources
+				.map((s) => s.trim().toLowerCase())
+				.filter((s): s is SkillSource => VALID_SKILL_SOURCES.has(s))
+		: undefined;
+	const enabledSkills = pickStringArray(
+		raw.enabled_skills,
+		raw.enabledSkills,
+		skillsTable?.enabled,
+		skillsTable?.enabled_skills,
+		skillsTable?.enabledSkills,
+	);
+	const disabledSkills = pickStringArray(
+		raw.disabled_skills,
+		raw.disabledSkills,
+		skillsTable?.disabled,
+		skillsTable?.disabled_skills,
+		skillsTable?.disabledSkills,
+	);
 	const reviewPrompt = pickString(raw.review_prompt, raw.reviewPrompt, review?.review_prompt, review?.reviewPrompt);
 	const reviewPromptFile = pickString(
 		raw.review_prompt_file,
@@ -657,6 +718,10 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		...(providers !== undefined ? { providers } : {}),
 		...(piAgentDir !== undefined ? { piAgentDir } : {}),
 		...(repos !== undefined ? { repos } : {}),
+		...(skillDirs !== undefined ? { skillDirs } : {}),
+		...(skillSources && skillSources.length > 0 ? { skillSources } : {}),
+		...(enabledSkills !== undefined ? { enabledSkills } : {}),
+		...(disabledSkills !== undefined ? { disabledSkills } : {}),
 		...(reviewPrompt !== undefined ? { reviewPrompt } : {}),
 		...(reviewPromptFile !== undefined ? { reviewPromptFile } : {}),
 	};
@@ -692,6 +757,9 @@ function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideC
 			rawThinking && VALID_THINKING_LEVELS.has(rawThinking) ? (rawThinking as ModelThinkingLevel) : undefined;
 		const postComments = pickBool(entry.post_comments, entry.postComments);
 		const autoInvestigateCi = pickBool(entry.auto_investigate_ci, entry.autoInvestigateCi);
+		const defaultBranch = pickString(entry.default_branch, entry.defaultBranch);
+		const enabledSkills = pickStringArray(entry.enabled_skills, entry.enabledSkills);
+		const defaultSkills = pickStringArray(entry.default_skills, entry.defaultSkills);
 		const reviewPrompt = pickString(entry.review_prompt, entry.reviewPrompt);
 		const reviewPromptFile = pickString(entry.review_prompt_file, entry.reviewPromptFile);
 
@@ -761,6 +829,9 @@ function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideC
 			thinkingLevel !== undefined ||
 			postComments !== undefined ||
 			autoInvestigateCi !== undefined ||
+			defaultBranch !== undefined ||
+			enabledSkills !== undefined ||
+			defaultSkills !== undefined ||
 			filters !== undefined ||
 			reviewPrompt !== undefined ||
 			reviewPromptFile !== undefined
@@ -770,6 +841,9 @@ function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideC
 				...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
 				...(postComments !== undefined ? { postComments } : {}),
 				...(autoInvestigateCi !== undefined ? { autoInvestigateCi } : {}),
+				...(defaultBranch !== undefined ? { defaultBranch } : {}),
+				...(enabledSkills !== undefined ? { enabledSkills } : {}),
+				...(defaultSkills !== undefined ? { defaultSkills } : {}),
 				...(filters !== undefined ? { filters } : {}),
 				...(reviewPrompt !== undefined ? { reviewPrompt } : {}),
 				...(reviewPromptFile !== undefined ? { reviewPromptFile } : {}),
@@ -905,12 +979,37 @@ export function writeStarterConfig(
 		budget?.maxCostPerPr !== undefined
 			? `max_cost_per_pr = ${budget.maxCostPerPr}`
 			: "# max_cost_per_pr = 0.50",
+		budget?.maxCostPerRun !== undefined
+			? `max_cost_per_run = ${budget.maxCostPerRun}`
+			: "# max_cost_per_run = 1.00",
 		budget?.maxDailyCost !== undefined
 			? `max_daily_cost = ${budget.maxDailyCost}`
 			: "# max_daily_cost = 2.50",
 		budget?.maxSessionCost !== undefined
 			? `max_session_cost = ${budget.maxSessionCost}`
 			: "# max_session_cost = 5.00",
+	];
+	const hasSkillsCfg = Boolean(
+		current?.skillDirs?.length ||
+			current?.skillSources?.length ||
+			current?.enabledSkills?.length ||
+			current?.disabledSkills?.length,
+	);
+	const skillsLines = [
+		"# Optional: SKILL.md discovery & filtering for repo-level agents (bodies load lazily only when selected)",
+		hasSkillsCfg ? "[skills]" : "# [skills]",
+		current?.skillDirs?.length
+			? `dirs = ${formatStrArray(current.skillDirs)}`
+			: '# dirs = ["~/.config/pr-shepherd/skills"]',
+		current?.skillSources?.length
+			? `sources = ${formatStrArray(current.skillSources)}`
+			: '# sources = ["repo", "config", "user", "pi", "claude"]',
+		current?.enabledSkills?.length
+			? `enabled = ${formatStrArray(current.enabledSkills)}`
+			: "# enabled = []   # optional allowlist of skill names",
+		current?.disabledSkills?.length
+			? `disabled = ${formatStrArray(current.disabledSkills)}`
+			: "# disabled = []  # optional denylist of skill names",
 	];
 
 	const tomlText = [
@@ -947,6 +1046,8 @@ export function writeStarterConfig(
 		...filtersLines,
 		"",
 		...budgetLines,
+		"",
+		...skillsLines,
 		"",
 		"# Optional: define custom OpenAI/Anthropic/Gemini-compatible proxy providers directly here",
 		"# [providers.my-proxy]",
@@ -1109,6 +1210,7 @@ export function parseCliConfig(
 		typeof file.maxOpenPrs === "number" && file.maxOpenPrs > 0 ? Math.floor(file.maxOpenPrs) : 200,
 	);
 	let maxCostPerPr = parseOptionalPositiveFloat(env.PR_SHEPHERD_MAX_COST_PER_PR) ?? file.budget?.maxCostPerPr;
+	let maxCostPerRun = parseOptionalPositiveFloat(env.PR_SHEPHERD_MAX_COST_PER_RUN) ?? file.budget?.maxCostPerRun;
 	let maxDailyCost = parseOptionalPositiveFloat(env.PR_SHEPHERD_MAX_DAILY_COST) ?? file.budget?.maxDailyCost;
 	let maxSessionCost = parseOptionalPositiveFloat(env.PR_SHEPHERD_MAX_SESSION_COST) ?? file.budget?.maxSessionCost;
 	let autoReviewFilter: boolean | undefined = file.filters?.autoReview;
@@ -1192,6 +1294,10 @@ export function parseCliConfig(
 			const next = argv[++i];
 			const parsed = parseOptionalPositiveFloat(next);
 			if (parsed !== undefined) maxCostPerPr = parsed;
+		} else if (arg === "--max-cost-per-run") {
+			const next = argv[++i];
+			const parsed = parseOptionalPositiveFloat(next);
+			if (parsed !== undefined) maxCostPerRun = parsed;
 		} else if (arg === "--max-daily-cost") {
 			const next = argv[++i];
 			const parsed = parseOptionalPositiveFloat(next);
@@ -1240,9 +1346,13 @@ export function parseCliConfig(
 	}
 
 	const budget: BudgetConfig | undefined =
-		maxCostPerPr !== undefined || maxDailyCost !== undefined || maxSessionCost !== undefined
+		maxCostPerPr !== undefined ||
+		maxCostPerRun !== undefined ||
+		maxDailyCost !== undefined ||
+		maxSessionCost !== undefined
 			? {
 					...(maxCostPerPr !== undefined ? { maxCostPerPr } : {}),
+					...(maxCostPerRun !== undefined ? { maxCostPerRun } : {}),
 					...(maxDailyCost !== undefined ? { maxDailyCost } : {}),
 					...(maxSessionCost !== undefined ? { maxSessionCost } : {}),
 				}
@@ -1300,6 +1410,9 @@ export function parseCliConfig(
 		...new Set([...(file.enabledModels ?? []), ...(piConfig?.enabledModels ?? [])]),
 	];
 	const customProviders = piConfig?.configProviders;
+	const skillDirs = file.skillDirs
+		? [...new Set(file.skillDirs.map((d) => expandHomePath(d, fileDir)))]
+		: undefined;
 
 	return {
 		config: {
@@ -1333,6 +1446,10 @@ export function parseCliConfig(
 			...(reviewPrompt ? { reviewPrompt } : {}),
 			...(reviewPromptPath ? { reviewPromptPath } : {}),
 			initialRepos: repos,
+			...(skillDirs && skillDirs.length > 0 ? { skillDirs } : {}),
+			...(file.skillSources && file.skillSources.length > 0 ? { skillSources: file.skillSources } : {}),
+			...(file.enabledSkills && file.enabledSkills.length > 0 ? { enabledSkills: file.enabledSkills } : {}),
+			...(file.disabledSkills && file.disabledSkills.length > 0 ? { disabledSkills: file.disabledSkills } : {}),
 			piAgentDir,
 		},
 		detection,

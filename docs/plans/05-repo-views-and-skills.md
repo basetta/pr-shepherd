@@ -50,11 +50,11 @@ Users maintain reusable domain skills (`SKILL.md` files) across Pi, Claude, repo
 - `test/skills.test.ts` (new)
 
 ### Acceptance Criteria
-- [ ] `parseSkillFrontmatter` / `loadSkillContent` parse YAML frontmatter (`name`, `description`) and body cleanly across single-line, quoted, and folded/multiline descriptions; discovery does not load bodies into agent context automatically.
-- [ ] `discoverSkills` respects `skill_sources`, deduplicates by precedence (`repo > config > user > pi > claude`), applies `enabled_skills` / `disabled_skills` filtering, and marks per-repo `default_skills`.
-- [ ] `loadSelectedSkills` loads full `SKILL.md` contents only for explicitly chosen skill names and errors cleanly on unknown names.
-- [ ] `config.toml` parses `skill_dirs`, `skill_sources`, `enabled_skills`, `disabled_skills`, `[repo."owner/repo"].default_branch`, `[repo."owner/repo"].enabled_skills`, `[repo."owner/repo"].default_skills`, and `[budget].max_cost_per_run`.
-- [ ] `npm run check && npm run build` passes.
+- [x] `parseSkillFrontmatter` / `loadSkillContent` parse YAML frontmatter (`name`, `description`) and body cleanly across single-line, quoted, and folded/multiline descriptions; discovery does not load bodies into agent context automatically.
+- [x] `discoverSkills` respects `skill_sources`, deduplicates by precedence (`repo > config > user > pi > claude`), applies `enabled_skills` / `disabled_skills` filtering, and marks per-repo `default_skills`.
+- [x] `loadSelectedSkills` loads full `SKILL.md` contents only for explicitly chosen skill names and errors cleanly on unknown names.
+- [x] `config.toml` parses `skill_dirs`, `skill_sources`, `enabled_skills`, `disabled_skills`, `[repo."owner/repo"].default_branch`, `[repo."owner/repo"].enabled_skills`, `[repo."owner/repo"].default_skills`, and `[budget].max_cost_per_run`.
+- [x] `npm run check && npm run build` passes.
 
 ---
 
