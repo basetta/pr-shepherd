@@ -32,13 +32,16 @@ import {
 	type AgentsOverview,
 	type PendingApproval,
 	type PrSummaryRow,
+	type RepoRunSummaryRow,
 } from "../shepherd.ts";
+import type { DiscoveredSkill } from "../skills.ts";
 import {
 	ShepherdRegistryDoc,
 	type FindingStatus,
 	type MergeMethod,
 	type ReviewEvent,
 	type ShepherdRegistryState,
+	type WatchedRepo,
 } from "../state.ts";
 import {
 	BOLD,
@@ -80,6 +83,8 @@ import {
 	type EventLogEntry,
 	type FilterMode,
 	type InputPromptState,
+	type RepoDetailTab,
+	type RepoRunDetailSnapshot,
 	type RunTuiOptions,
 	type SortMode,
 	type StatusFilterMode,
@@ -98,6 +103,8 @@ import {
 	type HelpCategory,
 } from "./views/events.ts";
 import { renderModelPickerPane } from "./views/models.ts";
+import { renderRepoDetailPane, renderReposHub } from "./views/repos.ts";
+import { filterSkills, renderSkillPickerPane } from "./views/skills.ts";
 import {
 	filterPrRows,
 	getEffectivePrStatus,
@@ -175,6 +182,8 @@ export {
 	type TextModalOptions,
 } from "./views/events.ts";
 export { renderModelPickerPane } from "./views/models.ts";
+export { buildRepoHubStats, renderRepoDetailPane, renderReposHub } from "./views/repos.ts";
+export { filterSkills, formatSkillSourceBadge, renderSkillPickerPane } from "./views/skills.ts";
 export {
 	filterPrRows,
 	getEffectivePrStatus,
@@ -217,16 +226,37 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let pendingDiffJumpFile: string | undefined;
 	let textModal: TextModalState | undefined;
 	let modelPickerIndex = 0;
-	let modelPickerReturnMode: "table" | "detail" | "agents" = "table";
+	let modelPickerReturnMode: "table" | "detail" | "agents" | "repo-detail" = "table";
 	let modelPickerScope: "all" | "pr" = "all";
 	let modelPickerTargetPrKey: string | undefined;
+	let modelPickerTargetRunId: string | undefined;
 	let modelPickerQuery = "";
 	let agentsFilter: AgentsFilterMode = "running";
-	let agentsReturnMode: "table" | "detail" = "table";
+	let agentsReturnMode: "table" | "detail" | "repos" | "repo-detail" = "table";
 	let selectedAgentIndex = 0;
 	let agentsScrollOffset = 0;
-	let eventsReturnMode: "table" | "detail" | "agents" = "table";
+	let eventsReturnMode: "table" | "detail" | "agents" | "repos" | "repo-detail" = "table";
 	let eventsScrollOffset = 0;
+	let reposSelectedIndex = 0;
+	let reposScrollOffset = 0;
+	let repoDetailOwnerRepo: string | undefined;
+	let repoDetailTab: RepoDetailTab = "prs";
+	let repoDetailPrIndex = 0;
+	let repoDetailRunIndex = 0;
+	let repoDetailFindingIndex = 0;
+	let repoDetailSkillIndex = 0;
+	let repoDetailScrollOffset = 0;
+	let repoDetailReturnMode: "repos" | "agents" | "table" = "repos";
+	let prDetailReturnMode: "table" | "repo-detail" = "table";
+	let repoRunDetail: RepoRunDetailSnapshot | undefined;
+	let repoRunDetailSeq = 0;
+	const repoSkillsCache = new Map<string, readonly DiscoveredSkill[]>();
+	let skillPickerRepo: string | undefined;
+	let skillPickerSkills: readonly DiscoveredSkill[] = [];
+	let skillPickerQuery = "";
+	let skillPickerIndex = 0;
+	const skillPickerSelected = new Set<string>();
+	let skillPickerReturnMode: "repos" | "repo-detail" = "repos";
 	let notifyEnabled = Boolean(options.initialNotify);
 	const localEventLog: EventLogEntry[] = [...(options.getEventHistory?.() ?? [])];
 	let seenApprovalTaskIds = new Set<string>();
@@ -255,6 +285,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	};
 
 	let rows: PrSummaryRow[] = [];
+	let watchedRepos: WatchedRepo[] = [];
+	let repoRuns: RepoRunSummaryRow[] = [];
 	let repoCount = 0;
 	let watchedRepoNames: string[] = [];
 	let viewerLogin: string | undefined;
@@ -331,6 +363,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	};
 
 	const activeModelForPicker = (): ModelRef => {
+		if (modelPickerScope === "pr" && modelPickerTargetRunId) {
+			if (repoRunDetail?.runId === modelPickerTargetRunId && repoRunDetail.model) return repoRunDetail.model;
+			const foundRun = repoRuns.find((r) => r.ref.id === modelPickerTargetRunId);
+			if (foundRun?.model) return foundRun.model;
+		}
 		if (modelPickerScope === "pr" && modelPickerTargetPrKey) {
 			if (detail?.prKey === modelPickerTargetPrKey && detail.model) return detail.model;
 			const found = rows.find((r) => r.ref.key === modelPickerTargetPrKey);
@@ -349,7 +386,14 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	};
 
 	const openAgentsView = () => {
-		agentsReturnMode = mode === "detail" ? "detail" : "table";
+		agentsReturnMode =
+			mode === "detail"
+				? "detail"
+				: mode === "repos"
+					? "repos"
+					: mode === "repo-detail"
+						? "repo-detail"
+						: "table";
 		const stalled = agentsOverview.stalledCount ?? agentsOverview.agents.filter((a) => a.isStalled).length;
 		agentsFilter =
 			agentActivity.workingCount > 0
@@ -364,16 +408,186 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		void refreshData();
 	};
 
+	const runsForRepo = (ownerRepo: string | undefined): RepoRunSummaryRow[] =>
+		ownerRepo ? repoRuns.filter((r) => r.ref.ownerRepo === ownerRepo) : [];
+
+	const selectedWatchedRepo = (): WatchedRepo | undefined => {
+		if (watchedRepos.length === 0) return undefined;
+		reposSelectedIndex = Math.max(0, Math.min(reposSelectedIndex, watchedRepos.length - 1));
+		return watchedRepos[reposSelectedIndex];
+	};
+
+	const activeRepoForDetail = (): WatchedRepo | undefined => {
+		if (repoDetailOwnerRepo) {
+			const exact = watchedRepos.find((r) => r.ownerRepo === repoDetailOwnerRepo);
+			if (exact) return exact;
+		}
+		return selectedWatchedRepo();
+	};
+
+	const selectedRepoRun = (): RepoRunSummaryRow | undefined => {
+		const repo = activeRepoForDetail();
+		const list = runsForRepo(repo?.ownerRepo);
+		if (list.length === 0) return undefined;
+		repoDetailRunIndex = Math.max(0, Math.min(repoDetailRunIndex, list.length - 1));
+		return list[repoDetailRunIndex];
+	};
+
+	const loadSkillsForRepo = async (ownerRepo: string): Promise<readonly DiscoveredSkill[]> => {
+		if (typeof options.shepherd.listRepoSkills !== "function") return [];
+		try {
+			const res = await options.shepherd.listRepoSkills(ownerRepo, BACKGROUND_CONTEXT);
+			if (!closed) {
+				repoSkillsCache.set(ownerRepo, res.skills);
+				if (mode === "repos" || mode === "repo-detail" || (mode === "skills" && skillPickerRepo === ownerRepo)) {
+					if (mode === "skills" && skillPickerRepo === ownerRepo) {
+						skillPickerSkills = res.skills;
+					}
+					render();
+				}
+			}
+			return res.skills;
+		} catch {
+			return repoSkillsCache.get(ownerRepo) ?? [];
+		}
+	};
+
+	const refreshRepoRunDetail = async (explicitRunId?: string) => {
+		if (closed || typeof options.shepherd.getRepoRunDetails !== "function") return;
+		const runId = explicitRunId ?? selectedRepoRun()?.ref.id;
+		if (!runId) {
+			repoRunDetail = undefined;
+			return;
+		}
+		const seq = ++repoRunDetailSeq;
+		try {
+			const d = await options.shepherd.getRepoRunDetails(runId, BACKGROUND_CONTEXT, {
+				includeWorktreeChanges: true,
+				knownApprovals: pendingApprovals,
+			});
+			if (closed || seq !== repoRunDetailSeq) return;
+			repoRunDetail = {
+				runId: d.ref.id,
+				ownerRepo: d.ref.ownerRepo,
+				...(d.model ? { model: d.model } : {}),
+				usage: d.usage,
+				...(d.state ? { state: d.state } : {}),
+				...(d.pendingApproval ? { pendingApproval: d.pendingApproval } : {}),
+				recentMessages: d.recentMessages,
+				...(d.live ? { live: d.live } : {}),
+				...(d.agentChanges ? { agentChanges: d.agentChanges } : {}),
+			};
+			if (repoDetailFindingIndex >= (d.state?.findings.length ?? 0)) {
+				repoDetailFindingIndex = Math.max(0, (d.state?.findings.length ?? 0) - 1);
+			}
+			render();
+		} catch (error) {
+			if (!closed && seq === repoRunDetailSeq) {
+				statusMessage = `Repo run refresh error: ${error instanceof Error ? error.message : String(error)}`;
+				render();
+			}
+		}
+	};
+
+	const openReposHub = () => {
+		mode = "repos";
+		const focused = selectedWatchedRepo();
+		if (focused) {
+			void loadSkillsForRepo(focused.ownerRepo);
+		}
+		render();
+		void refreshData();
+	};
+
+	const openRepoDetail = (
+		ownerRepo: string,
+		opts?: {
+			readonly tab?: RepoDetailTab;
+			readonly runId?: string;
+			readonly returnMode?: "repos" | "agents" | "table";
+		},
+	) => {
+		repoDetailOwnerRepo = ownerRepo;
+		const repoIdx = watchedRepos.findIndex((r) => r.ownerRepo === ownerRepo);
+		if (repoIdx >= 0) reposSelectedIndex = repoIdx;
+		repoDetailReturnMode = opts?.returnMode ?? (mode === "agents" ? "agents" : mode === "table" ? "table" : "repos");
+		repoDetailTab = opts?.tab ?? "prs";
+		repoDetailPrIndex = 0;
+		repoDetailFindingIndex = 0;
+		repoDetailSkillIndex = 0;
+		repoDetailScrollOffset = 0;
+		const runs = runsForRepo(ownerRepo);
+		if (opts?.runId) {
+			const idx = runs.findIndex((r) => r.ref.id === opts.runId);
+			repoDetailRunIndex = Math.max(idx, 0);
+		} else {
+			repoDetailRunIndex = 0;
+		}
+		mode = "repo-detail";
+		void loadSkillsForRepo(ownerRepo);
+		void refreshRepoRunDetail(opts?.runId ?? runs[repoDetailRunIndex]?.ref.id);
+		render();
+	};
+
+	const openSkillPicker = (
+		ownerRepo: string,
+		returnMode: "repos" | "repo-detail",
+		preselected?: readonly string[],
+	) => {
+		skillPickerRepo = ownerRepo;
+		skillPickerReturnMode = returnMode;
+		skillPickerQuery = "";
+		skillPickerIndex = 0;
+		skillPickerSelected.clear();
+		const cached = repoSkillsCache.get(ownerRepo) ?? [];
+		skillPickerSkills = cached;
+		if (preselected && preselected.length > 0) {
+			for (const name of preselected) skillPickerSelected.add(name);
+		} else {
+			for (const sk of cached) {
+				if (sk.isDefault) skillPickerSelected.add(sk.name);
+			}
+		}
+		mode = "skills";
+		render();
+		void loadSkillsForRepo(ownerRepo).then((loaded) => {
+			if (closed || mode !== "skills" || skillPickerRepo !== ownerRepo) return;
+			skillPickerSkills = loaded;
+			if (!preselected && skillPickerSelected.size === 0) {
+				for (const sk of loaded) {
+					if (sk.isDefault) skillPickerSelected.add(sk.name);
+				}
+			}
+			render();
+		});
+	};
+
 	const openModelPicker = (scope: "all" | "pr") => {
-		modelPickerReturnMode = mode === "detail" ? "detail" : mode === "agents" ? "agents" : "table";
-		const targetPr =
-			mode === "agents"
-				? selectedAgent()?.prKey && rows.some((r) => r.ref.key === selectedAgent()?.prKey)
-					? selectedAgent()?.prKey
-					: undefined
-				: selectedRow()?.ref.key;
+		modelPickerReturnMode =
+			mode === "detail"
+				? "detail"
+				: mode === "agents"
+					? "agents"
+					: mode === "repo-detail"
+						? "repo-detail"
+						: "table";
+		let targetPr: string | undefined;
+		let targetRun: string | undefined;
+		if (mode === "repo-detail") {
+			targetRun = selectedRepoRun()?.ref.id;
+		} else if (mode === "agents") {
+			const ag = selectedAgent();
+			if (ag?.kind === "repo" && ag.runId) {
+				targetRun = ag.runId;
+			} else if (ag?.prKey && rows.some((r) => r.ref.key === ag.prKey)) {
+				targetPr = ag.prKey;
+			}
+		} else {
+			targetPr = selectedRow()?.ref.key;
+		}
 		modelPickerTargetPrKey = targetPr;
-		modelPickerScope = scope === "pr" && modelPickerTargetPrKey ? "pr" : "all";
+		modelPickerTargetRunId = targetRun;
+		modelPickerScope = scope === "pr" && (modelPickerTargetPrKey || modelPickerTargetRunId) ? "pr" : "all";
 		modelPickerQuery = "";
 		const cur = activeModelForPicker();
 		const list = filteredModels();
@@ -717,6 +931,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							return {
 								rows: r,
 								repos: rp,
+								repoRuns: [] as RepoRunSummaryRow[],
 								approvals: ap,
 								activity: ac,
 								overview: ov,
@@ -726,6 +941,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			const {
 				rows: nextRows,
 				repos,
+				repoRuns: nextRepoRuns,
 				approvals,
 				activity: nextActivity,
 				overview: nextOverview,
@@ -738,6 +954,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			const currentSelectedKey = selectedRow()?.ref.key;
 
 			rows = nextRows;
+			watchedRepos = repos;
+			repoRuns = nextRepoRuns ?? [];
 			if (selectedPrKeys.size > 0) {
 				const liveKeys = new Set(nextRows.map((r) => r.ref.key));
 				for (const key of selectedPrKeys) {
@@ -776,7 +994,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			if (initializedApprovals) {
 				for (const approval of approvals) {
 					if (!seenApprovalTaskIds.has(String(approval.taskId))) {
-						const kindLabel = approval.kind === "push" ? "Push approval" : `${approval.event} review approval`;
+						const kindLabel =
+							approval.kind === "push"
+								? "Push approval"
+								: approval.kind === "create_pr"
+									? "Create PR approval"
+									: `${approval.event} review approval`;
 						notifyIfEnabled("PR Shepherd — Approval Needed", `${kindLabel} on ${approval.prKey}: ${approval.prTitle}`);
 						break;
 					}
@@ -820,6 +1043,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			render();
 			if (mode === "detail") {
 				await refreshDetail(approvals);
+			} else if (mode === "repo-detail") {
+				await refreshRepoRunDetail();
 			}
 		} catch (error) {
 			statusMessage = `Refresh error: ${error instanceof Error ? error.message : String(error)}`;
@@ -955,9 +1180,13 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		);
 		lines.push(headerLine);
 
-		// 2. Live working-agents banner (visible across Table and Detail views whenever 1+ agents are running)
+		// 2. Live working-agents banner (visible across Table, Detail, and Repo views whenever 1+ agents are running)
 		const showActivityBanner =
-			mode !== "models" && mode !== "agents" && mode !== "events" && agentActivity.workingCount > 0;
+			mode !== "models" &&
+			mode !== "skills" &&
+			mode !== "agents" &&
+			mode !== "events" &&
+			agentActivity.workingCount > 0;
 		if (showActivityBanner) {
 			lines.push(renderWorkingAgentsBanner(agentActivity, rows, workingSince, spin, now, cols));
 		}
@@ -973,7 +1202,13 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					})()
 				: selectedRow();
 		const currentDetail = detailFor(currentRow);
-		const currentApproval = pendingApprovalFor(currentRow);
+		const currentApproval =
+			mode === "repo-detail"
+				? (repoRunDetail?.pendingApproval ??
+					pendingApprovals.find((a) => a.kind === "create_pr" && a.ownerRepo === activeRepoForDetail()?.ownerRepo))
+				: mode === "agents" && selectedAgent()?.kind === "repo"
+					? pendingApprovals.find((a) => a.conversationId === selectedAgent()?.conversationId)
+					: pendingApprovalFor(currentRow);
 
 		if (mode === "events") {
 			const innerW = Math.max(20, cols - 4);
@@ -991,6 +1226,118 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					focused: true,
 				}),
 			);
+		} else if (mode === "skills") {
+			const filtered = filterSkills(skillPickerSkills, skillPickerQuery);
+			skillPickerIndex = Math.max(0, Math.min(skillPickerIndex, Math.max(0, filtered.length - 1)));
+			const innerW = Math.max(20, cols - 4);
+			const innerH = Math.max(4, bodyHeight - 2);
+			const content = renderSkillPickerPane({
+				ownerRepo: skillPickerRepo ?? "(repo)",
+				skills: filtered,
+				totalCount: skillPickerSkills.length,
+				selectedIndex: skillPickerIndex,
+				selectedNames: skillPickerSelected,
+				query: skillPickerQuery,
+				cols: innerW,
+				height: innerH,
+			});
+			lines.push(
+				...renderPanel({
+					title: `Skill Picker · ${skillPickerRepo ?? ""}`,
+					rightTitle: `${skillPickerSelected.size} selected · Space:toggle · Enter:run`,
+					lines: content,
+					width: cols,
+					height: bodyHeight,
+					focused: true,
+				}),
+			);
+		} else if (mode === "repos") {
+			const focusedRepo = selectedWatchedRepo();
+			const focusedSkills = focusedRepo ? repoSkillsCache.get(focusedRepo.ownerRepo) : undefined;
+			const innerW = Math.max(20, cols - 4);
+			const innerH = Math.max(4, bodyHeight - 2);
+			const content = renderReposHub({
+				repos: watchedRepos,
+				prRows: rows,
+				repoRuns,
+				...(agentsOverview.usageByRepo ? { usageByRepo: agentsOverview.usageByRepo } : {}),
+				selectedIndex: reposSelectedIndex,
+				scrollOffset: reposScrollOffset,
+				...(focusedSkills ? { focusedSkills } : {}),
+				spin,
+				now,
+				cols: innerW,
+				height: innerH,
+				zoomed: zoomPane,
+				setScrollOffset: (nextOffset) => {
+					reposScrollOffset = nextOffset;
+				},
+			});
+			lines.push(
+				...renderPanel({
+					title: `Repos Hub (${watchedRepos.length})`,
+					rightTitle: "Enter:inspect · n:run agent · w:PRs",
+					lines: content,
+					width: cols,
+					height: bodyHeight,
+					focused: true,
+				}),
+			);
+		} else if (mode === "repo-detail") {
+			const activeRepo = activeRepoForDetail();
+			const innerW = Math.max(20, cols - 4);
+			const innerH = Math.max(4, bodyHeight - 2);
+			if (!activeRepo) {
+				lines.push(
+					...renderPanel({
+						title: "Repo Inspector",
+						rightTitle: "Esc:back",
+						lines: ["", `  ${DIM}No watched repository selected. Press Esc to return.${RESET}`],
+						width: cols,
+						height: bodyHeight,
+						focused: true,
+					}),
+				);
+			} else {
+				const rPrs = rows.filter((r) => r.ref.ownerRepo === activeRepo.ownerRepo);
+				const rRuns = runsForRepo(activeRepo.ownerRepo);
+				const rSkills = repoSkillsCache.get(activeRepo.ownerRepo) ?? [];
+				const activeRun = rRuns[Math.max(0, Math.min(repoDetailRunIndex, Math.max(0, rRuns.length - 1)))];
+				const detailForRun =
+					activeRun && repoRunDetail?.runId === activeRun.ref.id ? repoRunDetail : undefined;
+				const content = renderRepoDetailPane({
+					repo: activeRepo,
+					tab: repoDetailTab,
+					prRows: rPrs,
+					runs: rRuns,
+					skills: rSkills,
+					selectedPrIndex: repoDetailPrIndex,
+					selectedRunIndex: repoDetailRunIndex,
+					selectedFindingIndex: repoDetailFindingIndex,
+					selectedSkillIndex: repoDetailSkillIndex,
+					...(detailForRun ? { runDetail: detailForRun } : {}),
+					defaultModel: options.currentModel(),
+					diffLayout,
+					scrollOffset: repoDetailScrollOffset,
+					spin,
+					now,
+					cols: innerW,
+					height: innerH,
+					setScrollOffset: (nextOffset) => {
+						repoDetailScrollOffset = nextOffset;
+					},
+				});
+				lines.push(
+					...renderPanel({
+						title: `Repo Inspector · ${activeRepo.ownerRepo}`,
+						rightTitle: "1-6:tabs · n:new run · Esc:back",
+						lines: content,
+						width: cols,
+						height: bodyHeight,
+						focused: true,
+					}),
+				);
+			}
 		} else if (mode === "models") {
 			const filtered = filteredModels();
 			modelPickerIndex = Math.max(0, Math.min(modelPickerIndex, Math.max(0, filtered.length - 1)));
@@ -1001,7 +1348,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				modelPickerIndex,
 				activeModelForPicker(),
 				modelPickerScope,
-				modelPickerTargetPrKey,
+				modelPickerTargetRunId ? `run:${modelPickerTargetRunId}` : modelPickerTargetPrKey,
 				modelPickerQuery,
 				availableModels.length,
 				innerW,
@@ -1303,7 +1650,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				promptState.kind === "confirm-reset" ||
 				promptState.kind === "confirm-budget-override" ||
 				promptState.kind === "confirm-batch-abort" ||
-				promptState.kind === "confirm-batch-rebase";
+				promptState.kind === "confirm-batch-rebase" ||
+				promptState.kind === "confirm-abort-repo-run" ||
+				promptState.kind === "confirm-delete-repo-run" ||
+				promptState.kind === "confirm-repo-budget-override";
 			if (isConfirm) {
 				lines.push(truncateAnsi(` ${RED}${BOLD}${promptState.label}${RESET} ${YELLOW}[y/N]${RESET}`, cols));
 				lines.push(` ${FG_MUTED}y: confirm   n / Enter / Esc: cancel${RESET}`);
@@ -1327,6 +1677,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						Boolean(currentApproval),
 						cols,
 						mode === "table" ? selectedPrKeys.size : 0,
+						repoDetailTab,
 					),
 					cols,
 				),
@@ -1586,21 +1937,32 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		const editorCmd = process.env.VISUAL?.trim() || process.env.EDITOR?.trim() || "vi";
 		const tmpFile = path.join(os.tmpdir(), `pr-shepherd-approval-${pending.taskId}-${Date.now()}.md`);
 		const initialContent =
-			pending.kind === "push"
+			pending.kind === "create_pr"
 				? [
-						`# Edit commit message for push to origin/${pending.headRef ?? "(branch)"}`,
-						"# Lines starting with '#' are ignored. Save empty file to cancel.",
-						pending.commitMessage ?? "",
-						"",
-					].join("\n")
-				: [
-						`# Event: ${pending.event}`,
-						"# Allowed events: COMMENT | APPROVE | REQUEST_CHANGES",
-						"# Edit the review markdown below. Save an empty body to cancel.",
+						`# Title: ${pending.prTitle}`,
+						`# Branch: ${pending.branchName ?? ""}`,
+						`# Commit: ${pending.commitMessage ?? pending.prTitle}`,
+						`# Draft: ${pending.prDraft ? "true" : "false"}`,
+						"# Edit PR title, branch, commit message, draft flag, or Markdown body below.",
 						"",
 						pending.body,
 						"",
-					].join("\n");
+					].join("\n")
+				: pending.kind === "push"
+					? [
+							`# Edit commit message for push to origin/${pending.headRef ?? "(branch)"}`,
+							"# Lines starting with '#' are ignored. Save empty file to cancel.",
+							pending.commitMessage ?? "",
+							"",
+						].join("\n")
+					: [
+							`# Event: ${pending.event}`,
+							"# Allowed events: COMMENT | APPROVE | REQUEST_CHANGES",
+							"# Edit the review markdown below. Save an empty body to cancel.",
+							"",
+							pending.body,
+							"",
+						].join("\n");
 
 		fs.writeFileSync(tmpFile, initialContent, "utf8");
 
@@ -1640,6 +2002,60 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		if (edited === undefined) {
 			statusMessage = "Edit cancelled.";
 			render();
+			return;
+		}
+
+		if (pending.kind === "create_pr") {
+			let nextTitle = pending.prTitle;
+			let nextBranch = pending.branchName;
+			let nextCommit = pending.commitMessage;
+			let nextDraft = Boolean(pending.prDraft);
+			const bodyLines: string[] = [];
+			for (const line of edited.split(/\r?\n/)) {
+				const titleMatch = line.match(/^#\s*Title:\s*(.+)\s*$/i);
+				if (titleMatch) {
+					nextTitle = titleMatch[1]!.trim();
+					continue;
+				}
+				const branchMatch = line.match(/^#\s*Branch:\s*(.+)\s*$/i);
+				if (branchMatch) {
+					nextBranch = branchMatch[1]!.trim();
+					continue;
+				}
+				const commitMatch = line.match(/^#\s*Commit:\s*(.+)\s*$/i);
+				if (commitMatch) {
+					nextCommit = commitMatch[1]!.trim();
+					continue;
+				}
+				const draftMatch = line.match(/^#\s*Draft:\s*(true|false)\s*$/i);
+				if (draftMatch) {
+					nextDraft = draftMatch[1]!.toLowerCase() === "true";
+					continue;
+				}
+				if (line.startsWith("# Edit PR title")) continue;
+				bodyLines.push(line);
+			}
+			const nextBody = bodyLines.join("\n").trim();
+			if (!nextTitle) {
+				statusMessage = "PR creation edit cancelled (empty title).";
+				render();
+				return;
+			}
+			runAsyncAction(`Approving PR creation on ${pending.ownerRepo ?? pending.prKey}...`, async () => {
+				const res = await options.shepherd.decideApproval(
+					String(pending.taskId),
+					{
+						allow: true,
+						overrideTitle: nextTitle,
+						...(nextBranch ? { overrideBranchName: nextBranch } : {}),
+						...(nextCommit ? { overrideCommitMessage: nextCommit } : {}),
+						overrideBody: nextBody,
+						overrideDraft: nextDraft,
+					},
+					BACKGROUND_CONTEXT,
+				);
+				return `${GREEN}Approved PR creation for ${res.approval.prKey} (${res.result}).${RESET}`;
+			});
 			return;
 		}
 
@@ -1692,6 +2108,38 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				BACKGROUND_CONTEXT,
 			);
 			return `${GREEN}Approved edited ${nextEvent} review on ${res.approval.prKey} (${res.result}).${RESET}`;
+		});
+	};
+
+	const launchRepoRun = (
+		ownerRepo: string,
+		taskPrompt: string,
+		skills: readonly string[],
+		ignoreBudget = false,
+	) => {
+		runAsyncAction(`Starting repo agent on ${ownerRepo}...`, async () => {
+			try {
+				const started = await options.shepherd.startRepoRun(
+					ownerRepo,
+					{ prompt: taskPrompt, skills, ...(ignoreBudget ? { ignoreBudget: true } : {}) },
+					BACKGROUND_CONTEXT,
+				);
+				openRepoDetail(ownerRepo, { tab: "live", runId: started.ref.id, returnMode: "repos" });
+				return `${GREEN}Started repo run ${started.ref.id} on ${ownerRepo}${skills.length > 0 ? ` [${skills.join(", ")}]` : ""}.${RESET}`;
+			} catch (err) {
+				if (!ignoreBudget && isBudgetExceededError(err)) {
+					promptState = {
+						kind: "confirm-repo-budget-override",
+						label: `${err.check.reason ?? "Budget limit reached"}. Start repo run on ${ownerRepo} anyway?`,
+						targetOwnerRepo: ownerRepo,
+						targetPrompt: taskPrompt,
+						targetSkills: [...skills],
+						value: "",
+					};
+					return `${YELLOW}${err.check.reason ?? "Budget limit reached"} — confirm override [y/N].${RESET}`;
+				}
+				throw err;
+			}
 		});
 	};
 
@@ -2007,6 +2455,69 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				];
 				return `${errors.length > 0 ? YELLOW : GREEN}Batch rebase (${keys.length}): ${parts.join(", ") || "done"}.${RESET}`;
 			});
+		} else if (state.kind === "repo-run-prompt" && state.targetOwnerRepo) {
+			const ownerRepo = state.targetOwnerRepo;
+			const skills = state.targetSkills ?? [];
+			if (!text && skills.length === 0) {
+				statusMessage = "Repo run cancelled (provide a task prompt or select at least one skill).";
+				render();
+				return;
+			}
+			launchRepoRun(ownerRepo, text, skills, false);
+		} else if (state.kind === "confirm-repo-budget-override" && state.targetOwnerRepo) {
+			if (text.toLowerCase() !== "y") {
+				statusMessage = "Repo run cancelled (budget cap kept).";
+				render();
+				return;
+			}
+			launchRepoRun(state.targetOwnerRepo, state.targetPrompt ?? "", state.targetSkills ?? [], true);
+		} else if (state.kind === "steer-repo-run" && state.targetRunId) {
+			const runId = state.targetRunId;
+			if (!text) {
+				statusMessage = "Steer cancelled (empty prompt).";
+				render();
+				return;
+			}
+			runAsyncAction(`Steering repo run ${runId}...`, async () => {
+				const res = await options.shepherd.steerRepoRun(runId, text, BACKGROUND_CONTEXT);
+				return `${CYAN}Sent steer instruction to ${res.ref.id} (${res.mode}).${RESET}`;
+			});
+		} else if (state.kind === "answer-repo-finding" && state.targetRunId && state.targetFindingId) {
+			const runId = state.targetRunId;
+			const findingId = state.targetFindingId;
+			if (!text) {
+				statusMessage = "Finding reply cancelled (empty answer).";
+				render();
+				return;
+			}
+			runAsyncAction(`Submitting response to ${findingId} on ${runId}...`, async () => {
+				const res = await options.shepherd.answerRepoFinding(runId, findingId, text, BACKGROUND_CONTEXT);
+				return `${GREEN}Delivered reply to ${res.findingId} on ${res.ref.id} (${res.delivery}).${RESET}`;
+			});
+		} else if (state.kind === "confirm-abort-repo-run" && state.targetRunId) {
+			const runId = state.targetRunId;
+			if (text.toLowerCase() !== "y") {
+				statusMessage = "Abort cancelled.";
+				render();
+				return;
+			}
+			runAsyncAction(`Aborting repo run ${runId}...`, async () => {
+				await options.shepherd.abortRepoRun(runId, BACKGROUND_CONTEXT);
+				return `${YELLOW}Aborted repo run ${runId}.${RESET}`;
+			});
+		} else if (state.kind === "confirm-delete-repo-run" && state.targetRunId) {
+			const runId = state.targetRunId;
+			if (text.toLowerCase() !== "y") {
+				statusMessage = "Delete cancelled.";
+				render();
+				return;
+			}
+			runAsyncAction(`Deleting repo run ${runId} and its worktree...`, async () => {
+				await options.shepherd.deleteRepoRun(runId, BACKGROUND_CONTEXT);
+				repoRunDetail = undefined;
+				repoDetailRunIndex = Math.max(0, repoDetailRunIndex - 1);
+				return `${YELLOW}Deleted repo run ${runId} and cleaned up worktree.${RESET}`;
+			});
 		}
 	};
 
@@ -2047,7 +2558,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						promptState.kind === "confirm-reset" ||
 						promptState.kind === "confirm-budget-override" ||
 						promptState.kind === "confirm-batch-abort" ||
-						promptState.kind === "confirm-batch-rebase";
+						promptState.kind === "confirm-batch-rebase" ||
+						promptState.kind === "confirm-abort-repo-run" ||
+						promptState.kind === "confirm-delete-repo-run" ||
+						promptState.kind === "confirm-repo-budget-override";
 					if (isConfirmPrompt) {
 						if (str === "y" || str === "Y") {
 							const active = promptState;
@@ -2266,6 +2780,95 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					return;
 				}
 
+				// Skill picker overlay
+				if (mode === "skills") {
+					const list = filterSkills(skillPickerSkills, skillPickerQuery);
+					if (key.name === "escape") {
+						if (skillPickerQuery.length > 0) {
+							skillPickerQuery = "";
+							skillPickerIndex = 0;
+						} else {
+							mode = skillPickerReturnMode;
+						}
+						render();
+						return;
+					}
+					if (key.name === "up" || (key.ctrl && key.name === "p")) {
+						skillPickerIndex = Math.max(0, skillPickerIndex - 1);
+						render();
+						return;
+					}
+					if (key.name === "down" || (key.ctrl && key.name === "n")) {
+						skillPickerIndex = Math.min(Math.max(0, list.length - 1), skillPickerIndex + 1);
+						render();
+						return;
+					}
+					if (key.name === "home") {
+						skillPickerIndex = 0;
+						render();
+						return;
+					}
+					if (key.name === "end") {
+						skillPickerIndex = Math.max(0, list.length - 1);
+						render();
+						return;
+					}
+					if (key.ctrl && key.name === "u") {
+						skillPickerQuery = "";
+						skillPickerIndex = 0;
+						render();
+						return;
+					}
+					if (key.name === "backspace") {
+						skillPickerQuery = skillPickerQuery.slice(0, -1);
+						skillPickerIndex = 0;
+						render();
+						return;
+					}
+					if (str === " " || key.name === "space") {
+						const item = list[skillPickerIndex];
+						if (item) {
+							if (skillPickerSelected.has(item.name)) {
+								skillPickerSelected.delete(item.name);
+							} else {
+								skillPickerSelected.add(item.name);
+							}
+						}
+						render();
+						return;
+					}
+					if ((str === "c" && skillPickerQuery.length === 0) || (key.ctrl && key.name === "x")) {
+						skillPickerSelected.clear();
+						statusMessage = "Cleared selected skills.";
+						render();
+						return;
+					}
+					if (key.name === "return" || key.name === "enter") {
+						const targetRepo = skillPickerRepo;
+						const chosenSkills = [...skillPickerSelected];
+						mode = skillPickerReturnMode;
+						if (targetRepo) {
+							const skillTag =
+								chosenSkills.length > 0 ? ` [${chosenSkills.join(", ")}]` : " (no skills — ad-hoc)";
+							promptState = {
+								kind: "repo-run-prompt",
+								label: `Task for ${targetRepo}${skillTag}`,
+								targetOwnerRepo: targetRepo,
+								targetSkills: chosenSkills,
+								value: "",
+							};
+						}
+						render();
+						return;
+					}
+					if (str && !key.ctrl && !key.meta && str >= " ") {
+						skillPickerQuery += str;
+						skillPickerIndex = 0;
+						render();
+					}
+					return;
+				}
+
 				// Model picker overlay
 				if (mode === "models") {
 					const list = filteredModels();
@@ -2279,7 +2882,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						render();
 						return;
 					}
-					if (key.name === "tab" && modelPickerTargetPrKey) {
+					if (key.name === "tab" && (modelPickerTargetPrKey || modelPickerTargetRunId)) {
 						modelPickerScope = modelPickerScope === "all" ? "pr" : "all";
 						const cur = activeModelForPicker();
 						const idx = list.findIndex((m) => m.provider === cur.provider && m.modelId === cur.modelId);
@@ -2323,10 +2926,16 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						const chosen = list[modelPickerIndex];
 						const scope = modelPickerScope;
 						const targetPr = modelPickerTargetPrKey;
+						const targetRun = modelPickerTargetRunId;
 						mode = modelPickerReturnMode;
 						if (chosen) {
 							const ref: ModelRef = { provider: chosen.provider, modelId: chosen.modelId };
-							if (scope === "pr" && targetPr) {
+							if (scope === "pr" && targetRun) {
+								runAsyncAction(`Setting model for repo run ${targetRun} to ${ref.provider}/${ref.modelId}...`, async () => {
+									await options.shepherd.setRepoRunModel(targetRun, ref, BACKGROUND_CONTEXT);
+									return `${GREEN}Model for repo run ${targetRun} set to ${ref.provider}/${ref.modelId}.${RESET}`;
+								});
+							} else if (scope === "pr" && targetPr) {
 								runAsyncAction(`Setting model for ${targetPr} to ${ref.provider}/${ref.modelId}...`, async () => {
 									await options.shepherd.setPrModel(targetPr, ref, BACKGROUND_CONTEXT);
 									return `${GREEN}Model for ${targetPr} set to ${ref.provider}/${ref.modelId}.${RESET}`;
@@ -2360,7 +2969,16 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					if (mode === "events") {
 						mode = eventsReturnMode;
 					} else {
-						eventsReturnMode = mode === "detail" ? "detail" : mode === "agents" ? "agents" : "table";
+						eventsReturnMode =
+							mode === "detail"
+								? "detail"
+								: mode === "agents"
+									? "agents"
+									: mode === "repos"
+										? "repos"
+										: mode === "repo-detail"
+											? "repo-detail"
+											: "table";
 						eventsScrollOffset = 0;
 						mode = "events";
 					}
@@ -2484,12 +3102,21 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					}
 					return;
 				}
-				if (str === "z" && (mode === "table" || mode === "detail")) {
+				if (str === "z" && (mode === "table" || mode === "detail" || mode === "repos")) {
 					zoomPane = !zoomPane;
 					statusMessage = zoomPane
 						? `${CYAN}Full-width zoom enabled${RESET} ${DIM}(press 'z' to restore split-pane layout)${RESET}`
 						: `${CYAN}Split-pane layout enabled${RESET} ${DIM}(press 'z' to zoom)${RESET}`;
 					render();
+					return;
+				}
+				if (str === "w" && (mode === "table" || mode === "repos")) {
+					if (mode === "repos") {
+						mode = "table";
+						render();
+					} else {
+						openReposHub();
+					}
 					return;
 				}
 
@@ -2567,6 +3194,16 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					if (key.name === "return" || key.name === "enter" || key.name === "right" || str === "l") {
 						const isEnterKey = key.name === "return" || key.name === "enter";
 						const ag = selectedAgent();
+						if (ag?.kind === "repo" && ag.ownerRepo) {
+							const targetTab: RepoDetailTab =
+								ag.status === "approval" ? "approval" : ag.status === "working" ? "live" : "runs";
+							openRepoDetail(ag.ownerRepo, {
+								tab: targetTab,
+								...(ag.runId ? { runId: ag.runId } : {}),
+								returnMode: "agents",
+							});
+							return;
+						}
 						if (ag?.prKey) {
 							const prIdx = filteredRows().findIndex((r) => r.ref.key === ag.prKey);
 							if (prIdx >= 0) {
@@ -2577,6 +3214,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 								if (allIdx >= 0) selectedPrIndex = allIdx;
 							}
 							const shouldStartReview = isEnterKey && Boolean(ag.isStalled);
+							prDetailReturnMode = "table";
 							mode = "detail";
 							activeDetailPrKey = ag.prKey;
 							detailTab =
@@ -2601,6 +3239,389 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						}
 						return;
 					}
+					const agRepo = selectedAgent();
+					if (agRepo?.kind === "repo" && agRepo.runId) {
+						const runId = agRepo.runId;
+						if (str === "s") {
+							promptState = {
+								kind: "steer-repo-run",
+								label: `Steer repo run ${runId}`,
+								targetRunId: runId,
+								value: "",
+							};
+							render();
+							return;
+						}
+						if (str === "K") {
+							promptState = {
+								kind: "confirm-abort-repo-run",
+								label: `Abort repo run ${runId}?`,
+								targetRunId: runId,
+								value: "",
+							};
+							render();
+							return;
+						}
+						if (str === "a") {
+							const pending = pendingApprovals.find((p) => p.conversationId === agRepo.conversationId);
+							if (pending) {
+								runAsyncAction(`Approving PR creation for ${runId}...`, async () => {
+									const res = await options.shepherd.decideApproval(
+										String(pending.taskId),
+										{ allow: true },
+										BACKGROUND_CONTEXT,
+									);
+									return `${GREEN}Approved PR creation for ${res.approval.prKey} (${res.result}).${RESET}`;
+								});
+								return;
+							}
+						}
+						if (str === "x") {
+							const pending = pendingApprovals.find((p) => p.conversationId === agRepo.conversationId);
+							if (pending) {
+								promptState = {
+									kind: "reject",
+									label: `Reject PR creation for ${runId} (optional feedback)`,
+									targetTaskId: String(pending.taskId),
+									value: "",
+								};
+								render();
+								return;
+							}
+						}
+					}
+				} else if (mode === "repos") {
+					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b" || str === "q") {
+						mode = "table";
+						render();
+						return;
+					}
+					if (key.name === "up" || str === "k") {
+						if (watchedRepos.length > 0) {
+							reposSelectedIndex = Math.max(0, reposSelectedIndex - 1);
+							const focused = selectedWatchedRepo();
+							if (focused && !repoSkillsCache.has(focused.ownerRepo)) {
+								void loadSkillsForRepo(focused.ownerRepo);
+							}
+							render();
+						}
+						return;
+					}
+					if (key.name === "down" || str === "j") {
+						if (watchedRepos.length > 0) {
+							reposSelectedIndex = Math.min(watchedRepos.length - 1, reposSelectedIndex + 1);
+							const focused = selectedWatchedRepo();
+							if (focused && !repoSkillsCache.has(focused.ownerRepo)) {
+								void loadSkillsForRepo(focused.ownerRepo);
+							}
+							render();
+						}
+						return;
+					}
+					if (key.name === "home") {
+						reposSelectedIndex = 0;
+						render();
+						return;
+					}
+					if (key.name === "end") {
+						reposSelectedIndex = Math.max(0, watchedRepos.length - 1);
+						render();
+						return;
+					}
+					if (str === "n") {
+						const focused = selectedWatchedRepo();
+						if (focused) {
+							openSkillPicker(focused.ownerRepo, "repos");
+						} else {
+							statusMessage = `${YELLOW}No watched repository selected. Press '+' to add one.${RESET}`;
+							render();
+						}
+						return;
+					}
+					if (key.name === "return" || key.name === "enter" || key.name === "right" || str === "l") {
+						const focused = selectedWatchedRepo();
+						if (focused) {
+							openRepoDetail(focused.ownerRepo, { tab: "prs", returnMode: "repos" });
+						}
+						return;
+					}
+					return;
+				} else if (mode === "repo-detail") {
+					const activeRepo = activeRepoForDetail();
+					const rPrs = activeRepo ? rows.filter((r) => r.ref.ownerRepo === activeRepo.ownerRepo) : [];
+					const rRuns = runsForRepo(activeRepo?.ownerRepo);
+					const rSkills = activeRepo ? (repoSkillsCache.get(activeRepo.ownerRepo) ?? []) : [];
+					const activeRun = selectedRepoRun();
+					const activeDetail = activeRun && repoRunDetail?.runId === activeRun.ref.id ? repoRunDetail : undefined;
+
+					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b" || str === "q") {
+						mode = repoDetailReturnMode;
+						render();
+						return;
+					}
+					const repoTabOrder: readonly RepoDetailTab[] = ["prs", "runs", "approval", "live", "changes", "skills"];
+					if (key.name === "tab") {
+						const delta = key.shift ? -1 : 1;
+						repoDetailTab =
+							repoTabOrder[(repoTabOrder.indexOf(repoDetailTab) + delta + repoTabOrder.length) % repoTabOrder.length]!;
+						repoDetailScrollOffset = 0;
+						render();
+						if (repoDetailTab === "runs" || repoDetailTab === "approval" || repoDetailTab === "live" || repoDetailTab === "changes") {
+							void refreshRepoRunDetail();
+						}
+						return;
+					}
+					if (str >= "1" && str <= "6") {
+						repoDetailTab = repoTabOrder[Number(str) - 1]!;
+						repoDetailScrollOffset = 0;
+						render();
+						if (repoDetailTab === "runs" || repoDetailTab === "approval" || repoDetailTab === "live" || repoDetailTab === "changes") {
+							void refreshRepoRunDetail();
+						} else if (repoDetailTab === "skills" && activeRepo) {
+							void loadSkillsForRepo(activeRepo.ownerRepo);
+						}
+						return;
+					}
+					if (str === "n" && activeRepo) {
+						openSkillPicker(activeRepo.ownerRepo, "repo-detail");
+						return;
+					}
+					if ((str === "[" || str === "]") && rRuns.length > 1) {
+						const delta = str === "[" ? -1 : 1;
+						repoDetailRunIndex = (repoDetailRunIndex + delta + rRuns.length) % rRuns.length;
+						repoDetailFindingIndex = 0;
+						repoDetailScrollOffset = 0;
+						const nextRun = rRuns[repoDetailRunIndex];
+						statusMessage = nextRun ? `${CYAN}Switched to repo run ${nextRun.ref.id}.${RESET}` : statusMessage;
+						render();
+						void refreshRepoRunDetail(nextRun?.ref.id);
+						return;
+					}
+					if (repoDetailTab === "prs") {
+						if (key.name === "up" || str === "k") {
+							repoDetailPrIndex = Math.max(0, repoDetailPrIndex - 1);
+							render();
+							return;
+						}
+						if (key.name === "down" || str === "j") {
+							repoDetailPrIndex = Math.min(Math.max(0, rPrs.length - 1), repoDetailPrIndex + 1);
+							render();
+							return;
+						}
+						if (key.name === "return" || key.name === "enter" || key.name === "right" || str === "l") {
+							const chosenPr = rPrs[Math.max(0, Math.min(repoDetailPrIndex, rPrs.length - 1))];
+							if (chosenPr) {
+								const prIdx = filteredRows().findIndex((r) => r.ref.key === chosenPr.ref.key);
+								if (prIdx >= 0) {
+									selectedPrIndex = prIdx;
+								} else {
+									filterMode = "all";
+									statusFilter = "all";
+									repoFilter = undefined;
+									const allIdx = rows.findIndex((r) => r.ref.key === chosenPr.ref.key);
+									if (allIdx >= 0) selectedPrIndex = allIdx;
+								}
+								prDetailReturnMode = "repo-detail";
+								mode = "detail";
+								activeDetailPrKey = chosenPr.ref.key;
+								detailTab = "findings";
+								selectedFindingIndex = 0;
+								findingScrollOffset = 0;
+								textScrollOffset = 0;
+								void ensurePrWatch(chosenPr.ref.key);
+								render();
+								void refreshDetail();
+							}
+							return;
+						}
+						return;
+					}
+					if (repoDetailTab === "skills") {
+						if (key.name === "up" || str === "k") {
+							repoDetailSkillIndex = Math.max(0, repoDetailSkillIndex - 1);
+							render();
+							return;
+						}
+						if (key.name === "down" || str === "j") {
+							repoDetailSkillIndex = Math.min(Math.max(0, rSkills.length - 1), repoDetailSkillIndex + 1);
+							render();
+							return;
+						}
+						if ((key.name === "return" || key.name === "enter") && activeRepo) {
+							const chosenSkill = rSkills[Math.max(0, Math.min(repoDetailSkillIndex, rSkills.length - 1))];
+							if (chosenSkill) {
+								promptState = {
+									kind: "repo-run-prompt",
+									label: `Task for ${activeRepo.ownerRepo} [${chosenSkill.name}]`,
+									targetOwnerRepo: activeRepo.ownerRepo,
+									targetSkills: [chosenSkill.name],
+									value: "",
+								};
+								render();
+							}
+							return;
+						}
+						return;
+					}
+					// Scrolling & finding navigation for runs/approval/live/changes
+					if (key.name === "up" || str === "k") {
+						if (repoDetailTab === "runs" && (activeDetail?.state?.findings.length ?? 0) > 0 && repoDetailScrollOffset === 0) {
+							repoDetailFindingIndex = Math.max(0, repoDetailFindingIndex - 1);
+						} else {
+							repoDetailScrollOffset = Math.max(0, repoDetailScrollOffset - 1);
+						}
+						render();
+						return;
+					}
+					if (key.name === "down" || str === "j") {
+						const findingsLen = activeDetail?.state?.findings.length ?? 0;
+						if (repoDetailTab === "runs" && findingsLen > 0 && repoDetailFindingIndex < findingsLen - 1) {
+							repoDetailFindingIndex += 1;
+						} else {
+							repoDetailScrollOffset += 1;
+						}
+						render();
+						return;
+					}
+					if (key.name === "pageup" || (key.ctrl && key.name === "u")) {
+						repoDetailScrollOffset = Math.max(0, repoDetailScrollOffset - 12);
+						render();
+						return;
+					}
+					if (key.name === "pagedown" || (key.ctrl && key.name === "d")) {
+						repoDetailScrollOffset += 12;
+						render();
+						return;
+					}
+					if (key.name === "home") {
+						repoDetailScrollOffset = 0;
+						repoDetailFindingIndex = 0;
+						render();
+						return;
+					}
+					if (repoDetailTab === "runs" && activeRun && (key.name === "return" || key.name === "enter" || str === "w")) {
+						const findings = activeDetail?.state?.findings ?? [];
+						const target = findings[Math.max(0, Math.min(repoDetailFindingIndex, findings.length - 1))];
+						if (target) {
+							promptState = {
+								kind: "answer-repo-finding",
+								label: `Reply to ${target.id} (${truncatePlain(target.title, 40)})`,
+								targetRunId: activeRun.ref.id,
+								targetFindingId: target.id,
+								value: "",
+							};
+							render();
+						}
+						return;
+					}
+					if (repoDetailTab === "changes" && str === "w") {
+						diffLayout = diffLayout === "unified" ? "side-by-side" : "unified";
+						statusMessage =
+							diffLayout === "side-by-side"
+								? `${CYAN}Diff layout: Side-by-Side${RESET}`
+								: `${CYAN}Diff layout: Unified${RESET}`;
+						render();
+						return;
+					}
+					if (str === "!" && activeRun) {
+						if (!activeRun.ref.worktreePath || !fs.existsSync(activeRun.ref.worktreePath)) {
+							statusMessage = `${YELLOW}Worktree not found for ${activeRun.ref.id}.${RESET}`;
+							render();
+							return;
+						}
+						openWorktreeShell(activeRun.ref.worktreePath, `${activeRun.ref.ownerRepo}#${activeRun.ref.id}`);
+						return;
+					}
+					if (str === "s" && activeRun) {
+						promptState = {
+							kind: "steer-repo-run",
+							label: `Steer repo run ${activeRun.ref.id}`,
+							targetRunId: activeRun.ref.id,
+							value: "",
+						};
+						render();
+						return;
+					}
+					if (str === "K" && activeRun) {
+						promptState = {
+							kind: "confirm-abort-repo-run",
+							label: `Abort repo run ${activeRun.ref.id}?`,
+							targetRunId: activeRun.ref.id,
+							value: "",
+						};
+						render();
+						return;
+					}
+					if (str === "X" && activeRun) {
+						promptState = {
+							kind: "confirm-delete-repo-run",
+							label: `Delete repo run ${activeRun.ref.id} and remove its worktree?`,
+							targetRunId: activeRun.ref.id,
+							value: "",
+						};
+						render();
+						return;
+					}
+					if ((str === "y" || str === "Y") && activeRun) {
+						runAsyncAction(`Exporting Markdown for ${activeRun.ref.id}...`, async () => {
+							const { markdown } = await options.shepherd.exportRepoRunMarkdown(activeRun.ref.id, BACKGROUND_CONTEXT);
+							const clip = copyToClipboard(markdown);
+							return clip.ok
+								? `${GREEN}Copied repo run ${activeRun.ref.id} Markdown (${markdown.length} chars) to clipboard.${RESET}`
+								: `${RED}${clip.error ?? "Clipboard copy failed."}${RESET}`;
+						});
+						return;
+					}
+					if (str === "a" && activeRun) {
+						const pending =
+							activeDetail?.pendingApproval ??
+							pendingApprovals.find((p) => p.conversationId === activeRun.ref.conversationId);
+						if (pending) {
+							runAsyncAction(`Approving PR creation for ${activeRun.ref.id}...`, async () => {
+								const res = await options.shepherd.decideApproval(
+									String(pending.taskId),
+									{ allow: true },
+									BACKGROUND_CONTEXT,
+								);
+								return `${GREEN}Approved PR creation for ${res.approval.prKey} (${res.result}).${RESET}`;
+							});
+						} else {
+							statusMessage = `${DIM}No pending PR creation approval for ${activeRun.ref.id}.${RESET}`;
+							render();
+						}
+						return;
+					}
+					if (str === "e" && activeRun) {
+						const pending =
+							activeDetail?.pendingApproval ??
+							pendingApprovals.find((p) => p.conversationId === activeRun.ref.conversationId);
+						if (pending) {
+							editPendingApprovalInEditor(pending);
+						} else {
+							statusMessage = `${DIM}No pending PR creation approval to edit for ${activeRun.ref.id}.${RESET}`;
+							render();
+						}
+						return;
+					}
+					if (str === "x" && activeRun) {
+						const pending =
+							activeDetail?.pendingApproval ??
+							pendingApprovals.find((p) => p.conversationId === activeRun.ref.conversationId);
+						if (pending) {
+							promptState = {
+								kind: "reject",
+								label: `Reject PR creation for ${activeRun.ref.id} (optional feedback)`,
+								targetTaskId: String(pending.taskId),
+								value: "",
+							};
+							render();
+						} else {
+							statusMessage = `${DIM}No pending PR creation approval to reject for ${activeRun.ref.id}.${RESET}`;
+							render();
+						}
+						return;
+					}
+					return;
 				} else if (mode === "table") {
 					const list = filteredRows();
 					if (key.name === "up" || str === "k") {
@@ -2812,6 +3833,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					if ((key.name === "return" || key.name === "enter" || key.name === "right" || str === "l") && current) {
 						const isEnterKey = key.name === "return" || key.name === "enter";
 						const shouldStartReview = isEnterKey && getEffectivePrStatus(current) === "reviewing";
+						prDetailReturnMode = "table";
 						mode = "detail";
 						activeDetailPrKey = current.ref.key;
 						const curDetail = detailFor(current);
@@ -2855,7 +3877,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						return;
 					}
 					if (key.name === "escape" || key.name === "left" || str === "h" || str === "b" || str === "q") {
-						mode = "table";
+						mode = prDetailReturnMode;
+						prDetailReturnMode = "table";
 						activeDetailPrKey = undefined;
 						detailSearchQuery = "";
 						detailSearchMatchIdx = 0;

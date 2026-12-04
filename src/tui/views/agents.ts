@@ -34,6 +34,11 @@ export function filterAgentRows(
 }
 
 function formatAgentLabel(agent: AgentRunRow): string {
+	if (agent.kind === "repo") {
+		const repo = agent.repoShort ?? agent.ownerRepo ?? "repo";
+		const skillPart = agent.skills && agent.skills.length > 0 ? ` [${agent.skills[0]}]` : "";
+		return `[REPO] ${repo}${skillPart}`;
+	}
 	if (agent.repoShort && agent.prNumber !== undefined) {
 		return `${agent.repoShort}#${agent.prNumber}`;
 	}
@@ -84,6 +89,7 @@ export function renderAgentsPane(
 	const sessCap = budget?.maxSessionCost;
 	const dailyCap = budget?.maxDailyCost;
 	const prCap = budget?.maxCostPerPr;
+	const runCap = budget?.maxCostPerRun;
 	const dailyCost = overview.dailyCostUsd ?? 0;
 	const sessColor =
 		sessCap && sess.totalCost >= sessCap
@@ -102,9 +108,10 @@ export function renderAgentsPane(
 		? ` ${DIM}·${RESET} ${dailyColor}Today:${formatCost(dailyCost)}/${formatCost(dailyCap)}${RESET}`
 		: "";
 	const prCapPart = prCap ? ` ${DIM}· cap ${formatCost(prCap)}/PR${RESET}` : "";
+	const runCapPart = runCap ? ` ${DIM}· ${formatCost(runCap)}/run${RESET}` : "";
 	lines.push(
 		truncateAnsi(
-			` ${BOLD}Agents & Cost${RESET}   ${filterChip}   ${slotSummaryParts.join(` ${DIM}·${RESET} `)}   ${sessColor}${BOLD}Total: ${formatCost(sess.totalCost)}${sessCapPart}${RESET}${dailyPart}${prCapPart} ${DIM}(${formatTokens(sess.totalTokens)} tok: in ${formatTokens(sess.inputTokens)} / out ${formatTokens(sess.outputTokens)}${sess.cacheReadTokens > 0 ? ` / cache ${formatTokens(sess.cacheReadTokens)}` : ""})${RESET}`,
+			` ${BOLD}Agents & Cost${RESET}   ${filterChip}   ${slotSummaryParts.join(` ${DIM}·${RESET} `)}   ${sessColor}${BOLD}Total: ${formatCost(sess.totalCost)}${sessCapPart}${RESET}${dailyPart}${prCapPart}${runCapPart} ${DIM}(${formatTokens(sess.totalTokens)} tok: in ${formatTokens(sess.inputTokens)} / out ${formatTokens(sess.outputTokens)}${sess.cacheReadTokens > 0 ? ` / cache ${formatTokens(sess.cacheReadTokens)}` : ""})${RESET}`,
 			cols,
 		),
 	);
@@ -186,14 +193,18 @@ export function renderAgentsPane(
 					: agent.status === "approval"
 						? agent.approvalKind === "push"
 							? "PUSH APPR"
-							: "APPROVAL"
+							: agent.approvalKind === "create_pr"
+								? "CREATE PR"
+								: "APPROVAL"
 						: agent.isStalled
 							? "STALLED"
-							: agent.prStatus === "reviewed"
-								? "REVIEWED"
-								: agent.prStatus === "queued"
-									? "QUEUED"
-									: "IDLE";
+							: agent.kind === "repo"
+								? (agent.repoRunStatus ?? "idle").toUpperCase()
+								: agent.prStatus === "reviewed"
+									? "REVIEWED"
+									: agent.prStatus === "queued"
+										? "QUEUED"
+										: "IDLE";
 			const stateCol =
 				agent.status === "working" && agent.retrying
 					? `${RED}${BOLD}${padRight(stateRaw, colState)}${RESET}`
@@ -203,9 +214,11 @@ export function renderAgentsPane(
 							? `${YELLOW}${BOLD}${padRight(stateRaw, colState)}${RESET}`
 							: agent.isStalled
 								? `${MAGENTA}${BOLD}${padRight(stateRaw, colState)}${RESET}`
-								: agent.prStatus === "reviewed"
+								: agent.prStatus === "reviewed" || agent.repoRunStatus === "completed"
 									? `${GREEN}${padRight(stateRaw, colState)}${RESET}`
-									: `${FG_MUTED}${padRight(stateRaw, colState)}${RESET}`;
+									: agent.repoRunStatus === "aborted" || agent.repoRunStatus === "failed"
+										? `${RED}${padRight(stateRaw, colState)}${RESET}`
+										: `${FG_MUTED}${padRight(stateRaw, colState)}${RESET}`;
 
 			const modelRef = agent.model ?? defaultModel;
 			const modelLabel = `${modelRef.provider}/${modelRef.modelId}`;
@@ -332,9 +345,15 @@ export function renderAgentsPane(
 					),
 				);
 			} else if (active.status === "approval" && lines.length < detailLimit) {
+				const kindLabel =
+					active.approvalKind === "push"
+						? "push"
+						: active.approvalKind === "create_pr"
+							? "create PR"
+							: "review";
 				lines.push(
 					truncateAnsi(
-						` ${YELLOW}${BOLD}⏳ Pending ${active.approvalKind === "push" ? "push" : "review"} approval:${RESET} ${active.activity}  ${DIM}(a: approve · x: reject · Enter: inspect)${RESET}`,
+						` ${YELLOW}${BOLD}⏳ Pending ${kindLabel} approval:${RESET} ${active.activity}  ${DIM}(a: approve · x: reject · Enter: inspect)${RESET}`,
 						cols,
 					),
 				);

@@ -29,7 +29,7 @@ import {
 	renderKeycaps,
 	type KeycapItem,
 } from "../theme.ts";
-import type { DetailTab, EventLogEntry, ViewMode } from "../types.ts";
+import type { DetailTab, EventLogEntry, RepoDetailTab, ViewMode } from "../types.ts";
 
 export function renderEventsPane(
 	events: readonly EventLogEntry[],
@@ -117,6 +117,7 @@ const LEFT_HELP_SECTIONS: readonly HelpSection[] = [
 			{ key: "→ / l", desc: "Inspect PR (read-only)" },
 			{ key: "Esc/←/b/q", desc: "Back to previous view" },
 			{ key: "PgUp/Dn ^U/^D", desc: "Fast-scroll (Space/u, Home/End)" },
+			{ key: "w / n", desc: "Repos Hub / Fuzzy Skill Picker + repo run", accent: "cyan" },
 			{ key: "g / L / z", desc: "Agents / Event log / Zoom split pane" },
 			{ key: ": / Ctrl+C", desc: "Command REPL / Quit (2x if working)" },
 		],
@@ -183,10 +184,11 @@ const RIGHT_HELP_SECTIONS: readonly HelpSection[] = [
 		id: "settings",
 		title: "SETTINGS & REPOS",
 		entries: [
-			{ key: "m / M", desc: "Model picker (m: global, M: this PR)" },
+			{ key: "m / M", desc: "Model picker (m: global, M: this PR/run)" },
 			{ key: "T / B", desc: "Cycle thinking level / Live budget limits" },
 			{ key: "C / N", desc: "Toggle GH comments / Desktop & bell" },
 			{ key: "p / + / -", desc: "Poll GitHub now / Add or remove repo" },
+			{ key: "w / n  1–6", desc: "Repos Hub / Skill Picker / Repo Inspector tabs", accent: "cyan" },
 		],
 	},
 ];
@@ -261,6 +263,12 @@ function formatModeLabel(mode: ViewMode | undefined): string {
 			return "PR Table";
 		case "detail":
 			return "PR Inspector";
+		case "repos":
+			return "Repos Hub";
+		case "repo-detail":
+			return "Repo Inspector";
+		case "skills":
+			return "Skill Picker";
 		case "agents":
 			return "Agents & Cost";
 		case "events":
@@ -590,6 +598,7 @@ export function renderKeyLegend(
 	hasApproval: boolean,
 	cols = 120,
 	selectedCount = 0,
+	repoTab: RepoDetailTab = "prs",
 ): string {
 	let items: KeycapItem[];
 	if (mode === "models") {
@@ -600,6 +609,71 @@ export function renderKeyLegend(
 			{ key: "Enter", label: "apply", accent: GREEN },
 			{ key: "Ctrl+U", label: "clear" },
 			{ key: "Esc", label: "cancel" },
+		];
+	} else if (mode === "skills") {
+		items = [
+			{ key: "type", label: "filter" },
+			{ key: "↑/↓", label: "move" },
+			{ key: "Space", label: "toggle", accent: CYAN },
+			{ key: "c", label: "clear" },
+			{ key: "Enter", label: "confirm & prompt", accent: GREEN },
+			{ key: "Esc", label: "cancel" },
+		];
+	} else if (mode === "repos") {
+		items = [
+			{ key: "Enter", label: "inspect", accent: GREEN },
+			{ key: "n", label: "run agent", accent: CYAN },
+			{ key: "+/-", label: "add/rm repo" },
+			{ key: "p", label: "poll" },
+			{ key: "g", label: "agents" },
+			{ key: "z", label: "zoom" },
+			{ key: "Esc/w", label: "PRs" },
+			{ key: "?", label: "help" },
+		];
+	} else if (mode === "repo-detail") {
+		const tabSpecific: KeycapItem[] =
+			repoTab === "prs"
+				? [
+						{ key: "Enter", label: "open PR", accent: GREEN },
+						{ key: "n", label: "new run", accent: CYAN },
+					]
+				: repoTab === "runs"
+					? [
+							{ key: "n", label: "new run", accent: GREEN },
+							{ key: "Enter/w", label: "reply finding", accent: CYAN },
+							{ key: "[/]", label: "run" },
+							{ key: "y", label: "copy MD" },
+							{ key: "s", label: "steer" },
+							{ key: "X", label: "delete", accent: RED },
+						]
+					: repoTab === "approval"
+						? [
+								{ key: "a", label: "approve PR", accent: GREEN },
+								{ key: "e", label: "edit($EDITOR)" },
+								{ key: "x", label: "reject", accent: RED },
+							]
+						: repoTab === "live"
+							? [
+									{ key: "s", label: "steer", accent: CYAN },
+									{ key: "K", label: "abort", accent: RED },
+									{ key: "M", label: "model" },
+									{ key: "[/]", label: "run" },
+								]
+							: repoTab === "changes"
+								? [
+										{ key: "w", label: "split diff", accent: CYAN },
+										{ key: "!", label: "shell" },
+										{ key: "[/]", label: "run" },
+									]
+								: [
+										{ key: "Enter", label: "run skill", accent: GREEN },
+										{ key: "n", label: "multi-select", accent: CYAN },
+									];
+		items = [
+			{ key: "Esc", label: "back" },
+			{ key: "1-6", label: "tabs" },
+			...tabSpecific,
+			{ key: "?", label: "help" },
 		];
 	} else if (mode === "events") {
 		items = [
@@ -645,6 +719,7 @@ export function renderKeyLegend(
 						{ key: "a", label: "approve", accent: GREEN },
 						...(hasApproval ? [{ key: "x", label: "reject", accent: RED }] : []),
 						{ key: "i", label: "CI" },
+						{ key: "w", label: "repos", accent: CYAN },
 						{ key: "g", label: "agents" },
 						{ key: "z", label: "zoom" },
 						{ key: "L", label: "log" },

@@ -3,11 +3,12 @@ import type { LiveState, ModelRef } from "@earendil-works/pi-durable";
 import type { PrDiffResult, WorktreeChangesResult } from "../git.ts";
 import type { LoadedPiConfig } from "../pi-models.ts";
 import type { PendingApproval, PrShepherd, TranscriptMessage, UsageSummary } from "../shepherd.ts";
-import type { PrCiStatus, PrCommentsSnapshot, PrFinding } from "../state.ts";
+import type { PrCiStatus, PrCommentsSnapshot, PrFinding, RepoRunState } from "../state.ts";
 import type { UpdateCheckResult } from "../update-check.ts";
 
-export type ViewMode = "table" | "detail" | "models" | "agents" | "events";
+export type ViewMode = "table" | "detail" | "repos" | "repo-detail" | "skills" | "models" | "agents" | "events";
 export type DetailTab = "findings" | "draft" | "transcript" | "changes" | "ci" | "comments";
+export type RepoDetailTab = "prs" | "runs" | "approval" | "live" | "changes" | "skills";
 export type ChangesSubMode = "pr-diff" | "agent-edits";
 export type DiffLayoutMode = "unified" | "side-by-side";
 export type FilterMode = "all" | "attention" | "active" | "ci-fail" | "ready" | "human" | "bots" | "mine" | "requested";
@@ -60,10 +61,20 @@ export interface InputPromptState {
 		| "batch-steer"
 		| "batch-approve-pr"
 		| "confirm-batch-abort"
-		| "confirm-batch-rebase";
+		| "confirm-batch-rebase"
+		| "repo-run-prompt"
+		| "steer-repo-run"
+		| "answer-repo-finding"
+		| "confirm-abort-repo-run"
+		| "confirm-delete-repo-run"
+		| "confirm-repo-budget-override";
 	readonly label: string;
 	readonly targetPrKey?: string;
 	readonly targetPrKeys?: readonly string[];
+	readonly targetOwnerRepo?: string;
+	readonly targetRunId?: string;
+	readonly targetSkills?: readonly string[];
+	readonly targetPrompt?: string;
 	readonly targetTaskId?: string;
 	readonly targetFindingId?: string;
 	readonly targetCommentId?: string;
@@ -111,6 +122,18 @@ export interface DetailSnapshot {
 	readonly prDiff?: PrDiffResult;
 	readonly ciStatus?: PrCiStatus;
 	readonly commentsSnapshot?: PrCommentsSnapshot;
+}
+
+export interface RepoRunDetailSnapshot {
+	readonly runId: string;
+	readonly ownerRepo: string;
+	readonly model?: ModelRef;
+	readonly usage?: UsageSummary;
+	readonly state?: RepoRunState;
+	readonly pendingApproval?: PendingApproval;
+	readonly recentMessages: readonly TranscriptMessage[];
+	readonly live?: LiveState;
+	readonly agentChanges?: WorktreeChangesResult;
 }
 
 export interface RunTuiOptions {

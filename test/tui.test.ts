@@ -6,14 +6,24 @@ import type { ConversationId, ModelRef, TaskId } from "@earendil-works/pi-durabl
 import type { BudgetConfig } from "../src/config.ts";
 import { BudgetExceededError } from "../src/extension.ts";
 import type { LoadedPiConfig } from "../src/pi-models.ts";
-import type { AgentActivity, AgentRunRow, AgentsOverview, PendingApproval, PrShepherd, PrSummaryRow } from "../src/shepherd.ts";
-import type { PrFinding, PrState, TrackedPrRef } from "../src/state.ts";
+import type {
+	AgentActivity,
+	AgentRunRow,
+	AgentsOverview,
+	PendingApproval,
+	PrShepherd,
+	PrSummaryRow,
+	RepoRunSummaryRow,
+} from "../src/shepherd.ts";
+import type { DiscoveredSkill } from "../src/skills.ts";
+import type { PrFinding, PrState, TrackedPrRef, WatchedRepo } from "../src/state.ts";
 import {
 	applyPromptKey,
 	applySelectedRowBg,
 	compositeFloatingBox,
 	filterAgentRows,
 	filterPrRows,
+	filterSkills,
 	formatAge,
 	formatCompactModel,
 	formatCost,
@@ -38,7 +48,10 @@ import {
 	renderPrFilterBar,
 	renderPrSidebar,
 	renderPrTable,
+	renderRepoDetailPane,
+	renderReposHub,
 	renderSideBySideDiffLines,
+	renderSkillPickerPane,
 	renderTablePreviewPane,
 	renderTextModal,
 	renderWorkingAgentsBanner,
@@ -3076,6 +3089,452 @@ test("TUI live budget override (r -> y), B live budget editor, Today daily cap, 
 	await new Promise((r) => setTimeout(r, 80));
 	assert.deepEqual(rerunKeys, [r1.ref.key]);
 	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Re-ran 1 failed GitHub Actions workflow run/);
+
+	fakeInput.write("\x03");
+	await tuiPromise;
+});
+
+test("Repos Hub, Skill Picker, 6-Tab Repo Inspector, and Agents [REPO] rows render accurately", () => {
+	const now = Date.now();
+	const repo: WatchedRepo = { ownerRepo: "acme/web", localPath: "/repos/web", addedAt: now - 60_000 };
+	const prRow = makePrRow({ number: 51, ownerRepo: "acme/web", title: "Add rate limiting", ciOverall: "pass" });
+	const runRow: RepoRunSummaryRow = {
+		ref: {
+			id: "run-a1b2c3",
+			ownerRepo: "acme/web",
+			localRepoPath: "/repos/web",
+			conversationId: 77 as ConversationId,
+			baseBranch: "main",
+			baseSha: "abcdef1234567890",
+			worktreePath: "/tmp/wt/acme-web-run-a1b2c3",
+			skills: ["security-audit"],
+			prompt: "Audit authentication middleware",
+			createdAt: now - 120_000,
+			updatedAt: now - 30_000,
+			status: "completed",
+		},
+		state: {
+			id: "run-a1b2c3",
+			ownerRepo: "acme/web",
+			localRepoPath: "/repos/web",
+			baseBranch: "main",
+			baseSha: "abcdef1234567890",
+			worktreePath: "/tmp/wt/acme-web-run-a1b2c3",
+			skills: ["security-audit"],
+			taskPrompt: "Audit authentication middleware",
+			createdAt: now - 120_000,
+			updatedAt: now - 30_000,
+			status: "completed",
+			summary: "Found 1 critical auth bypass.",
+			reportMarkdown: "## Audit Summary\n\nCheck `src/auth.ts`.",
+			findings: [
+				{
+					id: "sec-1",
+					severity: "critical",
+					file: "src/auth.ts",
+					line: 18,
+					title: "Debug bypass in middleware",
+					details: "Allows unauthenticated access when X-Debug header is set.",
+					status: "open",
+				},
+			],
+		},
+		usage: { inputTokens: 2000, outputTokens: 500, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 2500, totalCost: 0.042, byModel: [] },
+		busy: false,
+		awaitingApproval: true,
+		approvalKind: "create_pr",
+	};
+	const skills: DiscoveredSkill[] = [
+		{
+			name: "security-audit",
+			description: "Inspect authentication and authorization boundaries",
+			filePath: "/repos/web/.agents/skills/security-audit/SKILL.md",
+			baseDir: "/repos/web/.agents/skills/security-audit",
+			source: "repo",
+			isDefault: true,
+		},
+		{
+			name: "dep-upgrade",
+			description: "Upgrade outdated npm dependencies cleanly",
+			filePath: "/home/.claude/skills/dep-upgrade/SKILL.md",
+			baseDir: "/home/.claude/skills/dep-upgrade",
+			source: "claude",
+		},
+	];
+
+	// 1. Repos Hub (wide split layout)
+	const hubLines = renderReposHub({
+		repos: [repo],
+		prRows: [prRow],
+		repoRuns: [runRow],
+		usageByRepo: [{ ownerRepo: "acme/web", repoShort: "web", prCount: 1, totalTokens: 2500, totalCost: 0.042 }],
+		selectedIndex: 0,
+		scrollOffset: 0,
+		focusedSkills: skills,
+		spin: "⠋",
+		now,
+		cols: 130,
+		height: 22,
+		setScrollOffset: () => {},
+	});
+	const hubPlain = stripAnsi(hubLines.join("\n"));
+	assert.match(hubPlain, /Repos Hub/);
+	assert.match(hubPlain, /acme\/web/);
+	assert.match(hubPlain, /Repo Preview/);
+	assert.match(hubPlain, /run-a1b2c3/);
+	assert.match(hubPlain, /security-audit/);
+
+	// 2. Fuzzy Skill Picker + filtering
+	const filtered = filterSkills(skills, "auth repo");
+	assert.deepEqual(
+		filtered.map((s) => s.name),
+		["security-audit"],
+	);
+	const pickerPlain = stripAnsi(
+		renderSkillPickerPane({
+			ownerRepo: "acme/web",
+			skills,
+			totalCount: skills.length,
+			selectedIndex: 0,
+			selectedNames: new Set(["security-audit"]),
+			query: "",
+			cols: 100,
+			height: 16,
+		}).join("\n"),
+	);
+	assert.match(pickerPlain, /\[x\] security-audit/);
+	assert.match(pickerPlain, /\[repo\]/);
+	assert.match(pickerPlain, /\[ \] dep-upgrade/);
+	assert.match(pickerPlain, /\[claude\]/);
+
+	// 3. 6-Tab Repo Inspector
+	const pendingApproval: PendingApproval = {
+		kind: "create_pr",
+		taskId: 901 as TaskId,
+		conversationId: 77 as ConversationId,
+		prKey: "acme/web#run-a1b2c3",
+		runId: "run-a1b2c3",
+		ownerRepo: "acme/web",
+		prNumber: 0,
+		prTitle: "fix(auth): remove debug header bypass",
+		signalKey: "sig-create-pr",
+		event: "CREATE_PR",
+		body: "Removes X-Debug header bypass.",
+		commitMessage: "fix(auth): remove debug header bypass",
+		branchName: "shepherd/fix-auth-bypass",
+		baseBranch: "main",
+		prDraft: true,
+	};
+	const runDetail = {
+		runId: "run-a1b2c3",
+		ownerRepo: "acme/web",
+		model: DEFAULT_MODEL,
+		usage: runRow.usage,
+		state: runRow.state,
+		pendingApproval,
+		recentMessages: [{ role: "assistant" as const, text: "Investigated src/auth.ts and drafted fix." }],
+		agentChanges: {
+			worktreePath: runRow.ref.worktreePath,
+			baseHeadSha: runRow.ref.baseSha,
+			currentHeadSha: runRow.ref.baseSha,
+			hasChanges: true,
+			localCommits: [],
+			statusShort: " M src/auth.ts",
+			diffStat: "1 file changed",
+			diff: "diff --git a/src/auth.ts b/src/auth.ts\n@@ -1,2 +1,1 @@\n-if (debug) return true;\n+return false;",
+			untrackedFiles: [],
+			truncated: false,
+			source: "worktree" as const,
+		},
+	};
+	for (const [tab, expected] of [
+		["prs", /#51\s+.*Add rate limiting/],
+		["runs", /Debug bypass in middleware/],
+		["approval", /shepherd\/fix-auth-bypass/],
+		["live", /Investigated src\/auth\.ts/],
+		["changes", /src\/auth\.ts/],
+		["skills", /dep-upgrade/],
+	] as const) {
+		const rendered = stripAnsi(
+			renderRepoDetailPane({
+				repo,
+				tab,
+				prRows: [prRow],
+				runs: [runRow],
+				skills,
+				selectedPrIndex: 0,
+				selectedRunIndex: 0,
+				selectedFindingIndex: 0,
+				selectedSkillIndex: 0,
+				runDetail,
+				defaultModel: DEFAULT_MODEL,
+				diffLayout: "unified",
+				scrollOffset: 0,
+				spin: "⠋",
+				now,
+				cols: 110,
+				height: 24,
+				setScrollOffset: () => {},
+			}).join("\n"),
+		);
+		assert.match(rendered, expected, `Repo Inspector tab '${tab}' should render expected content`);
+	}
+
+	// 4. Agents view shows [REPO] badge, CREATE PR state, and maxCostPerRun cap
+	const repoAgent: AgentRunRow = {
+		kind: "repo",
+		conversationId: 77 as ConversationId,
+		runId: "run-a1b2c3",
+		ownerRepo: "acme/web",
+		repoShort: "web",
+		skills: ["security-audit"],
+		label: "[REPO] web",
+		title: "Audit authentication middleware",
+		status: "approval",
+		approvalKind: "create_pr",
+		repoRunStatus: "completed",
+		model: DEFAULT_MODEL,
+		activity: "awaiting create PR approval (shepherd/fix-auth-bypass)",
+		usage: runRow.usage!,
+	};
+	const agentsOverview: AgentsOverview = {
+		agents: [repoAgent],
+		sessionUsage: runRow.usage!,
+		workingCount: 0,
+		awaitingApprovalCount: 1,
+		polling: false,
+		budget: { maxCostPerRun: 1.25 },
+	};
+	const agentsPlain = stripAnsi(
+		renderAgentsPane(
+			agentsOverview,
+			[repoAgent],
+			0,
+			0,
+			"all",
+			DEFAULT_MODEL,
+			new Map(),
+			"⠋",
+			now,
+			120,
+			18,
+			() => {},
+		).join("\n"),
+	);
+	assert.match(agentsPlain, /\[REPO\] web \[security-audi/);
+	assert.match(agentsPlain, /CREATE PR/);
+	assert.match(agentsPlain, /\$1\.25/);
+});
+
+test("runInteractiveTui: w opens Repos Hub, n opens Skill Picker -> budget override -> Repo Inspector -> Agents jump", async () => {
+	const fakeInput = new PassThrough() as PassThrough & { isTTY: boolean; setRawMode: (raw: boolean) => void };
+	fakeInput.isTTY = true;
+	fakeInput.setRawMode = () => {};
+
+	const frames: string[] = [];
+	const fakeOutput = new PassThrough() as PassThrough & { isTTY?: boolean; columns?: number; rows?: number };
+	fakeOutput.isTTY = true;
+	fakeOutput.columns = 132;
+	fakeOutput.rows = 34;
+	fakeOutput.on("data", (chunk) => frames.push(chunk.toString("utf8")));
+	const inertWatch = () => ({ value: { docs: {}, tasks: {} }, start() {}, async stop() {} });
+
+	const now = Date.now();
+	const repo: WatchedRepo = { ownerRepo: "acme/web", localPath: "/repos/web", addedAt: now - 5000 };
+	const prRow = makePrRow({ number: 88, ownerRepo: "acme/web", title: "Refactor cache" });
+	const skills: DiscoveredSkill[] = [
+		{
+			name: "security-audit",
+			description: "Check auth flows",
+			filePath: "/repos/web/.agents/skills/security-audit/SKILL.md",
+			baseDir: "/repos/web/.agents/skills/security-audit",
+			source: "repo",
+		},
+		{
+			name: "perf-check",
+			description: "Find hot loops",
+			filePath: "/repos/web/.agents/skills/perf-check/SKILL.md",
+			baseDir: "/repos/web/.agents/skills/perf-check",
+			source: "config",
+		},
+	];
+
+	const startCalls: Array<{ repo: string; prompt: string; skills: readonly string[]; ignoreBudget: boolean }> = [];
+	const runs: RepoRunSummaryRow[] = [];
+
+	const fakeShepherd = {
+		harness: { watchDoc: async () => inertWatch(), watchTaskGraph: async () => inertWatch() },
+		getDefaultModel: () => DEFAULT_MODEL,
+		getPostComments: () => false,
+		getThinkingLevel: () => undefined,
+		setThinkingLevel: async () => {},
+		getBudget: () => undefined,
+		getTuiSnapshot: async () => ({
+			rows: [prRow],
+			repos: [repo],
+			repoRuns: [...runs],
+			approvals: [],
+			activity: {
+				workingCount: 0,
+				awaitingApprovalCount: 0,
+				polling: false,
+				workingConversationIds: new Set<ConversationId>(),
+				workingAgents: [],
+			},
+			overview: {
+				agents: runs.map((r) => ({
+					kind: "repo" as const,
+					conversationId: r.ref.conversationId,
+					runId: r.ref.id,
+					ownerRepo: r.ref.ownerRepo,
+					repoShort: "web",
+					skills: r.ref.skills,
+					label: "[REPO] web",
+					title: r.ref.prompt,
+					status: "idle" as const,
+					repoRunStatus: r.ref.status,
+					activity: r.ref.status,
+					usage: r.usage!,
+				})),
+				sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+				workingCount: 0,
+				awaitingApprovalCount: 0,
+				polling: false,
+			},
+		}),
+		listRepoSkills: async () => ({ repo, skills }),
+		startRepoRun: async (
+			repoId: string,
+			opts: { readonly prompt?: string; readonly skills?: readonly string[]; readonly ignoreBudget?: boolean },
+		) => {
+			startCalls.push({
+				repo: repoId,
+				prompt: opts.prompt ?? "",
+				skills: opts.skills ?? [],
+				ignoreBudget: Boolean(opts.ignoreBudget),
+			});
+			if (!opts.ignoreBudget) {
+				throw new BudgetExceededError({
+					exceeded: true,
+					scope: "daily",
+					currentUsd: 5.0,
+					limitUsd: 5.0,
+					reason: "Daily budget reached ($5.00 / $5.00 max_daily_cost)",
+				});
+			}
+			const created: RepoRunSummaryRow = {
+				ref: {
+					id: "run-999111",
+					ownerRepo: repoId,
+					localRepoPath: repo.localPath,
+					conversationId: 88 as ConversationId,
+					baseBranch: "main",
+					baseSha: "1111222233334444",
+					worktreePath: "/tmp/wt/acme-web-run-999111",
+					skills: [...(opts.skills ?? [])],
+					prompt: opts.prompt ?? "",
+					createdAt: Date.now(),
+					updatedAt: Date.now(),
+					status: "running",
+				},
+				state: {
+					id: "run-999111",
+					ownerRepo: repoId,
+					localRepoPath: repo.localPath,
+					baseBranch: "main",
+					baseSha: "1111222233334444",
+					worktreePath: "/tmp/wt/acme-web-run-999111",
+					skills: [...(opts.skills ?? [])],
+					taskPrompt: opts.prompt ?? "",
+					createdAt: Date.now(),
+					updatedAt: Date.now(),
+					status: "running",
+					summary: "Running security audit",
+					findings: [],
+				},
+				usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+				busy: false,
+				awaitingApproval: false,
+			};
+			runs.unshift(created);
+			return { ref: created.ref, state: created.state! };
+		},
+		getRepoRunDetails: async (runId: string) => {
+			const r = runs.find((x) => x.ref.id === runId)!;
+			return {
+				ref: r.ref,
+				state: r.state,
+				usage: r.usage!,
+				recentMessages: [{ role: "assistant" as const, text: "Auditing repository..." }],
+			};
+		},
+		getPrDetails: async () => ({
+			ref: prRow.ref,
+			state: prRow.state,
+			findings: [],
+			recentMessages: [],
+		}),
+	} as unknown as PrShepherd;
+
+	const tuiPromise = runInteractiveTui({
+		shepherd: fakeShepherd,
+		models: { getModels: () => [], getModel: () => undefined, getAvailable: async () => [] } as unknown as Models,
+		piConfig: { agentDir: "/tmp", loadedProviders: [], authProviders: [], enabledModels: [] } as LoadedPiConfig,
+		currentModel: () => DEFAULT_MODEL,
+		onModelChanged: () => {},
+		input: fakeInput as unknown as NodeJS.ReadStream,
+		output: fakeOutput as unknown as NodeJS.WriteStream,
+	});
+
+	await new Promise((r) => setTimeout(r, 60));
+
+	// 1. Press 'w' to open Repos Hub
+	fakeInput.write("w");
+	await new Promise((r) => setTimeout(r, 60));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Repos Hub \(1\)/);
+
+	// 2. Press 'n' to open fuzzy Skill Picker, filter to 'security', toggle with Space, press Enter
+	fakeInput.write("n");
+	await new Promise((r) => setTimeout(r, 60));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Skill Picker · acme\/web/);
+	fakeInput.write("security");
+	await new Promise((r) => setTimeout(r, 30));
+	fakeInput.write(" ");
+	await new Promise((r) => setTimeout(r, 30));
+	fakeInput.write("\r");
+	await new Promise((r) => setTimeout(r, 40));
+
+	// 3. Enter task prompt -> hits BudgetExceededError -> confirm with 'y' -> opens Repo Inspector Live tab
+	fakeInput.write("Check auth tokens\r");
+	await new Promise((r) => setTimeout(r, 60));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Start repo run on acme\/web anyway\?/);
+	fakeInput.write("y");
+	await new Promise((r) => setTimeout(r, 80));
+
+	assert.deepEqual(startCalls, [
+		{ repo: "acme/web", prompt: "Check auth tokens", skills: ["security-audit"], ignoreBudget: false },
+		{ repo: "acme/web", prompt: "Check auth tokens", skills: ["security-audit"], ignoreBudget: true },
+	]);
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Repo Inspector · acme\/web/);
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /run-999111/);
+
+	// 4. Switch to 1:PRs, press Enter to inspect PR #88, press 'b' (back) to return to Repo Inspector
+	fakeInput.write("1");
+	await new Promise((r) => setTimeout(r, 40));
+	fakeInput.write("\r");
+	await new Promise((r) => setTimeout(r, 60));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Refactor cache/);
+	fakeInput.write("b");
+	await new Promise((r) => setTimeout(r, 40));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Repo Inspector · acme\/web/);
+
+	// 5. Open Agents view ('g'), press Enter on [REPO] row -> jumps directly into Repo Inspector
+	fakeInput.write("g");
+	await new Promise((r) => setTimeout(r, 60));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /\[REPO\] web/);
+	fakeInput.write("\r");
+	await new Promise((r) => setTimeout(r, 60));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Repo Inspector · acme\/web/);
 
 	fakeInput.write("\x03");
 	await tuiPromise;

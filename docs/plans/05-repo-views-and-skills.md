@@ -146,11 +146,11 @@ Users currently navigate PRs globally with an `R` repo filter cycle, with no ded
 - `test/tui.test.ts`
 
 ### Acceptance Criteria
-- [ ] Pressing `w` opens the Repos Hub showing watched repos, PR counts, CI health, active runs, and spend; `Enter` opens the 6-tab Repo Inspector.
-- [ ] Fuzzy Skill Picker filters skills by name/description/source, supports `Space` multi-select + `Enter` prompt, and starts a durable repo run.
-- [ ] Repo Inspector `2:Runs & Report`, `3:Approval`, `4:Live`, `5:Changes`, and `6:Skills` render accurately and handle interactive actions (including budget override confirmation).
-- [ ] Interactive TUI tests in `test/tui.test.ts` cover Repos Hub, Skill Picker, Repo Inspector tabs, and Agents view `[REPO]` rows.
-- [ ] `npm run check && npm run build` passes.
+- [x] Pressing `w` opens the Repos Hub showing watched repos, PR counts, CI health, active runs, and spend; `Enter` opens the 6-tab Repo Inspector.
+- [x] Fuzzy Skill Picker filters skills by name/description/source, supports `Space` multi-select + `Enter` prompt, and starts a durable repo run.
+- [x] Repo Inspector `2:Runs & Report`, `3:Approval`, `4:Live`, `5:Changes`, and `6:Skills` render accurately and handle interactive actions (including budget override confirmation).
+- [x] Interactive TUI tests in `test/tui.test.ts` cover Repos Hub, Skill Picker, Repo Inspector tabs, and Agents view `[REPO]` rows.
+- [x] `npm run check && npm run build` passes.
 
 ---
 
