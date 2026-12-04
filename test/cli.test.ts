@@ -7,7 +7,9 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
+import { executeRepoReplCommand, parseRunCommandArgs } from "../src/cli.ts";
 import { formatApprovalMarkdown, formatFindingMarkdown, formatPrReviewMarkdown } from "../src/export.ts";
+import type { GitHubAdapter } from "../src/git.ts";
 import { checkForUpdate, compareSemver, detectInstallMethod } from "../src/update-check.ts";
 import { bumpSemver, classifyCommit, computeNextVersion, parseGitLogOutput } from "../tools/compute-next-version.ts";
 import { renderHomebrewFormula } from "../tools/render-homebrew-formula.ts";
@@ -18,7 +20,6 @@ import {
 	renderVersionSection,
 	upsertChangelog,
 } from "../tools/update-changelog.ts";
-import type { GitHubAdapter } from "../src/git.ts";
 import { formatPreflightReport, parseGitRemoteUrl, runStartupPreflight, type PreflightCmdRunner } from "../src/preflight.ts";
 import { PrShepherd } from "../src/shepherd.ts";
 import type { PrState, TrackedPrRef } from "../src/state.ts";
@@ -655,4 +656,299 @@ test("update-changelog parses Conventional Commits, renders sections, and idempo
 		clearUnreleased: true,
 	});
 	assert.equal(idempotent.content, released.content);
+});
+
+test("CLI one-shot and REPL repo commands: skills, run, runs, show-run, export-run, delete-run", async () => {
+	// 1) Unit-test parseRunCommandArgs
+	assert.deepEqual(parseRunCommandArgs([]), { ignoreBudget: false, prompt: "" });
+	assert.deepEqual(
+		parseRunCommandArgs(["acme/demo", "--skill", "sec-audit", "-s", "perf", "--base=main", "Check", "auth"]),
+		{
+			repo: "acme/demo",
+			skills: ["sec-audit", "perf"],
+			baseBranch: "main",
+			ignoreBudget: false,
+			prompt: "Check auth",
+		},
+	);
+	assert.deepEqual(parseRunCommandArgs(["acme/demo", "--no-skills", "--force-budget", "Plain", "task"]), {
+		repo: "acme/demo",
+		skills: [],
+		ignoreBudget: true,
+		prompt: "Plain task",
+	});
+	assert.throws(() => parseRunCommandArgs(["acme/demo", "--skill"]), /Missing skill name/);
+
+	// 2) Integration test with real git repo, repo-local SKILL.md, REPL commands & CLI binary
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-cli-repo-runs-"));
+	try {
+		const { repoPath, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+		await fs.mkdir(worktreesDir, { recursive: true });
+
+		// Create a repo-local SKILL.md
+		const skillDir = path.join(repoPath, ".agents", "skills", "sec-audit");
+		await fs.mkdir(skillDir, { recursive: true });
+		await fs.writeFile(
+			path.join(skillDir, "SKILL.md"),
+			[
+				"---",
+				"name: sec-audit",
+				"description: Audit authentication and authorization boundaries",
+				"---",
+				"",
+				"# Security Audit Skill",
+				"Inspect every auth route and report findings.",
+			].join("\n"),
+			"utf8",
+		);
+
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return [];
+			},
+			async ensureWorktree() {
+				return repoPath;
+			},
+			async resolveDefaultBranch() {
+				return "main";
+			},
+			async ensureRepoWorktree({ ownerRepo, runId: rid, worktreesDir: wtDir }) {
+				const wtPath = path.join(wtDir, `${ownerRepo.replace("/", "-")}-${rid}`);
+				await fs.mkdir(wtDir, { recursive: true });
+				await execFileAsync("git", ["worktree", "add", "--detach", wtPath, prSha], { cwd: repoPath });
+				return { worktreePath: wtPath, baseSha: prSha };
+			},
+			async removeWorktree({ localRepoPath, worktreePath: wtPath }) {
+				await execFileAsync("git", ["worktree", "remove", "--force", wtPath], { cwd: localRepoPath }).catch(() =>
+					fs.rm(wtPath, { recursive: true, force: true }),
+				);
+			},
+			async getPrDiff() {
+				return { mode: "full", range: "a..b", changedFiles: "", diff: "", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "green";
+			},
+			async postReview() {
+				return "posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "m1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"record_repo_report",
+						{
+							summary: "Found one hardcoded admin check in auth.ts.",
+							reportMarkdown: "# Security Audit Report\n\nRemove the debug backdoor.",
+							findings: [
+								{
+									id: "f-1",
+									severity: "critical",
+									file: "auth.ts",
+									line: 1,
+									title: "Hardcoded admin check",
+									details: "Verify proper RBAC instead of hardcoded string.",
+									status: "open",
+								},
+							],
+						},
+						{ id: "call-report" },
+					),
+					fauxToolCall(
+						"create_github_pr",
+						{
+							branchName: "fix/sec-audit",
+							commitMessage: "fix: harden auth check",
+							title: "fix: harden auth check",
+							body: "Removes hardcoded debug role.",
+							draft: true,
+						},
+						{ id: "call-create-pr" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+		]);
+
+		let runId = "";
+		let worktreePath = "";
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					postComments: false,
+					skillSources: ["repo"],
+					model: { provider: "faux", modelId: "m1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			// REPL: skills
+			const skillsLines: string[] = [];
+			await executeRepoReplCommand("skills", ["acme/demo"], shepherd, (l) => skillsLines.push(l));
+			assert.match(skillsLines.join("\n"), /sec-audit/);
+			assert.match(skillsLines.join("\n"), /\[repo\]/);
+			assert.match(skillsLines.join("\n"), /Audit authentication/);
+
+			// REPL: run
+			const runLines: string[] = [];
+			await executeRepoReplCommand(
+				"run",
+				["acme/demo", "--skill", "sec-audit", "Audit", "auth.ts"],
+				shepherd,
+				(l) => runLines.push(l),
+			);
+			assert.match(runLines.join("\n"), /Started repo run/);
+			const runsNow = await shepherd.listRepoRuns("acme/demo", BACKGROUND_CONTEXT);
+			assert.equal(runsNow.length, 1);
+			runId = runsNow[0]!.ref.id;
+			worktreePath = runsNow[0]!.ref.worktreePath;
+
+			await waitUntil(async () => (await shepherd.listPendingApprovals(BACKGROUND_CONTEXT)).length === 1);
+
+			// REPL: runs
+			const runsLines: string[] = [];
+			await executeRepoReplCommand("runs", ["acme/demo"], shepherd, (l) => runsLines.push(l));
+			const runsOut = runsLines.join("\n");
+			assert.match(runsOut, new RegExp(runId));
+			assert.match(runsOut, /sec-audit/);
+			assert.match(runsOut, /AWAITING CREATE PR APPROVAL/);
+			assert.match(runsOut, /findings:1\/1/);
+
+			// REPL: show-run
+			const showLines: string[] = [];
+			await executeRepoReplCommand("show-run", [runId], shepherd, (l) => showLines.push(l));
+			const showOut = showLines.join("\n");
+			assert.match(showOut, /Found one hardcoded admin check/);
+			assert.match(showOut, /Hardcoded admin check/);
+			assert.match(showOut, /Pending PR Creation Approval/);
+			assert.match(showOut, /fix\/sec-audit/);
+
+			// REPL: export-run (to stdout and file)
+			const exportLines: string[] = [];
+			await executeRepoReplCommand("export-run", [runId], shepherd, (l) => exportLines.push(l));
+			assert.match(exportLines.join("\n"), new RegExp(`# Repo Run ${runId} — acme/demo`));
+			assert.match(exportLines.join("\n"), /Hardcoded admin check/);
+
+			const replExportFile = path.join(tmpDir, "repl-run.md");
+			await executeRepoReplCommand("export-run", [runId, replExportFile], shepherd, () => {});
+			const replExported = await fs.readFile(replExportFile, "utf8");
+			assert.match(replExported, /Security Audit Report/);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+
+		// 3) One-shot CLI subcommands against the persisted SQLite DB
+		const cliPath = path.resolve(import.meta.dirname, "../src/cli.ts");
+		const cfgPath = path.join(tmpDir, "config.toml");
+		await fs.writeFile(cfgPath, '[skills]\nskill_sources = ["repo"]\n', "utf8");
+		const env = { ...process.env, XDG_CONFIG_HOME: path.join(tmpDir, "empty-xdg") };
+
+		const helpRes = await execFileAsync(cliPath, ["--help"], { env });
+		assert.match(helpRes.stdout, /skills \[repo\] \[--json\]/);
+		assert.match(helpRes.stdout, /runs \[repo\] \[--json\]/);
+		assert.match(helpRes.stdout, /export-run <runId>/);
+		assert.match(helpRes.stdout, /--max-cost-per-run <usd>/);
+
+		const cliSkillsRes = await execFileAsync(
+			cliPath,
+			["skills", "acme/demo", "--json", "--config", cfgPath, "--db", dbPath, "--worktrees", worktreesDir],
+			{ env },
+		);
+		const cliSkillsJson = JSON.parse(cliSkillsRes.stdout) as {
+			repo: string | null;
+			skills: Array<{ name: string; source: string }>;
+		};
+		assert.equal(cliSkillsJson.repo, "acme/demo");
+		assert.equal(cliSkillsJson.skills.length, 1);
+		assert.equal(cliSkillsJson.skills[0]?.name, "sec-audit");
+		assert.equal(cliSkillsJson.skills[0]?.source, "repo");
+
+		const cliRunsRes = await execFileAsync(
+			cliPath,
+			["runs", "--json", "--config", cfgPath, "--db", dbPath, "--worktrees", worktreesDir],
+			{ env },
+		);
+		const cliRunsJson = JSON.parse(cliRunsRes.stdout) as Array<{
+			id: string;
+			ownerRepo: string;
+			skills: string[];
+			openFindings: number;
+			awaitingApproval: boolean;
+		}>;
+		assert.equal(cliRunsJson.length, 1);
+		assert.equal(cliRunsJson[0]?.id, runId);
+		assert.equal(cliRunsJson[0]?.ownerRepo, "acme/demo");
+		assert.deepEqual(cliRunsJson[0]?.skills, ["sec-audit"]);
+		assert.equal(cliRunsJson[0]?.openFindings, 1);
+		assert.equal(cliRunsJson[0]?.awaitingApproval, true);
+
+		const cliExportRes = await execFileAsync(
+			cliPath,
+			["export-run", runId, "--config", cfgPath, "--db", dbPath, "--worktrees", worktreesDir],
+			{ env },
+		);
+		assert.match(cliExportRes.stdout, /Hardcoded admin check/);
+
+		const cliApprovalsRes = await execFileAsync(
+			cliPath,
+			["approvals", "--config", cfgPath, "--db", dbPath, "--worktrees", worktreesDir],
+			{ env },
+		);
+		assert.match(cliApprovalsRes.stdout, /\[CREATE_PR\] acme\/demo/);
+
+		// 4) Re-open shepherd and test REPL delete-run removes run & worktree
+		const shepherd2 = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					postComments: false,
+					model: { provider: "faux", modelId: "m1" },
+					initialRepos: [],
+				},
+				models,
+				adapter,
+				startPoller: false,
+				resumeTasks: false,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			const delLines: string[] = [];
+			await executeRepoReplCommand("delete-run", [runId], shepherd2, (l) => delLines.push(l));
+			assert.match(delLines.join("\n"), new RegExp(`Deleted repo run ${runId}`));
+			const remaining = await shepherd2.listRepoRuns(undefined, BACKGROUND_CONTEXT);
+			assert.equal(remaining.length, 0);
+			await assert.rejects(() => fs.stat(worktreePath));
+		} finally {
+			await shepherd2.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
 });

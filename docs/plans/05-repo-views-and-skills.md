@@ -176,6 +176,6 @@ Repo runs and skill discovery should also be scriptable and accessible from the 
 - `test/cli-extras.test.ts`
 
 ### Acceptance Criteria
-- [ ] REPL commands (`skills`, `run`, `runs`, `show-run`, `export-run`, `delete-run`) and CLI `--help` are wired and tested.
-- [ ] `README.md` documents skill discovery, Repos Hub, Repo Inspector, and approval-gated PR creation.
-- [ ] `npm run check && npm run build` passes with 0 warnings and all tests green.
+- [x] REPL commands (`skills`, `run`, `runs`, `show-run`, `export-run`, `delete-run`) and CLI `--help` are wired and tested.
+- [x] `README.md` documents skill discovery, Repos Hub, Repo Inspector, and approval-gated PR creation.
+- [x] `npm run check && npm run build` passes with 0 warnings and all tests green.

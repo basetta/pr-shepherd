@@ -14,6 +14,7 @@ Each open pull request gets its own persistent conversation thread and isolated 
   - [Simple Configuration](#simple-configuration)
   - [Custom Review Prompts](#custom-review-prompts)
   - [Advanced Configuration](#advanced-configuration)
+- [Repo Views & Skills](#repo-views--skills)
 - [Interactive TUI](#interactive-tui)
   - [Keybindings](#keybindings)
   - [More Screenshots](#more-screenshots)
@@ -22,8 +23,9 @@ Each open pull request gets its own persistent conversation thread and isolated 
 
 ## Highlights
 
-- **Local-only by default, human-gated actions**: Reviews stay local in `1:Findings` (`post_comments = false`). When posting a review (`P` on demand, or `post_comments = true`) or pushing fixes/rebases (`push_pr_changes`), the agent always parks on a durable approval gate so you can approve (`a`), edit in `$EDITOR` (`e`), or reject with feedback (`x`). Direct `git push`, `git commit --amend`, raw `git rebase`, `git reset --hard`, `git clean -f`, `git checkout --`, and mutating `gh` commands are blocked.
+- **Local-only by default, human-gated actions**: Reviews stay local in `1:Findings` (`post_comments = false`). When posting a review (`P` on demand, or `post_comments = true`), pushing fixes/rebases (`push_pr_changes`), or opening a new PR from a repo run (`create_github_pr`), the agent always parks on a durable approval gate so you can approve (`a`), edit in `$EDITOR` (`e`), or reject with feedback (`x`). Direct `git push`, `git commit --amend`, raw `git rebase`, `git reset --hard`, `git clean -f`, `git checkout --`, and mutating `gh` commands are blocked.
 - **Durable per-PR conversations & worktrees**: Each PR runs in an isolated git worktree, reviews incremental diffs across new commits/force-pushes, avoids re-raising resolved findings, and cleans up worktrees when PRs merge or close.
+- **Repo Views & `SKILL.md` repo agents**: Press `w` to open the **Repos Hub** and 6-tab **Repo Inspector**, launch durable repo-wide agent runs in isolated worktrees off `origin/<defaultBranch>` with auto-discovered `SKILL.md` skills (metadata-only discovery, lazy-loaded only when selected in the Fuzzy Skill Picker or `--skill`), inspect structured reports/findings, and open approval-gated PRs.
 - **Structured findings, Q&A & editor jump**: Track `critical`/`major`/`minor`/`question` findings with inline `Your reply:` / `Agent reply:` threads, jump straight to `file:line` in Cursor/`$EDITOR` (`O`), or copy findings/reviews as GitHub-ready Markdown (`y` / `Y`).
 - **Full PR diff, CI logs & GitHub comments**: Inspect the full PR diff (omitting noisy lockfiles) or local agent edits (`4:Changes`), fetch failing CI job logs and hand them to the agent (`5:CI`), and read GitHub comment threads with unread detection (`6:Comments`).
 - **Fast filtering & live token search**: Filter PRs with pills (`1`–`7`, plus `8:Mine` & `9:Req` when signed in via `gh`), status (`t`), repo (`R`), sort (`S`), or live search (`/`) supporting `status:`, `repo:`, `@me`, `@author`, `ci:`, `label:`, `is:mine|requested|draft|bot|human|unread|approved|stalled`, and `-negation`.
@@ -159,8 +161,16 @@ ignore_labels = ["wip", "do-not-review"]
 # Optional cost guardrails (USD) — skips auto-reviews & stops tool loops when reached
 [budget]
 max_cost_per_pr = 0.50
+max_cost_per_run = 1.00
 max_daily_cost = 2.50
 max_session_cost = 5.00
+
+# Optional: SKILL.md discovery sources and allow/deny filters (bodies are lazy-loaded only when selected)
+[skills]
+# skill_dirs = ["~/my-team-skills"]
+# skill_sources = ["repo", "config", "user", "pi", "claude"]
+# enabled_skills = []
+# disabled_skills = []
 
 # Optional: automatically steer the PR agent with failure logs when CI fails (default: false)
 # auto_investigate_ci = false
@@ -170,6 +180,9 @@ max_session_cost = 5.00
 model = "anthropic/claude-opus-4-6"
 thinking_level = "high"
 post_comments = false
+default_branch = "main"
+# enabled_skills = ["security-audit", "api-review"]
+# default_skills = ["security-audit"]   # pre-checked in the TUI Skill Picker (toggleable before launch)
 review_prompt_file = "~/.config/pr-shepherd/critical-api.md"
 # review_prompt = "Focus on authz boundaries and backwards compatibility."
 
@@ -197,11 +210,57 @@ max_tokens = 16384
 
 ### Budget & Cost Calculation
 
-When `[budget]` is configured (`max_cost_per_pr` / `max_daily_cost` / `max_session_cost`, or `--max-cost-per-pr` / `--max-daily-cost` / `--max-session-cost`):
+When `[budget]` is configured (`max_cost_per_pr` / `max_cost_per_run` / `max_daily_cost` / `max_session_cost`, or `--max-cost-per-pr` / `--max-cost-per-run` / `--max-daily-cost` / `--max-session-cost`):
 
-- **Scope**: `max_cost_per_pr` caps cumulative USD spend on a single PR conversation; `max_daily_cost` caps spend in the current UTC day (auto-rolling at UTC midnight); `max_session_cost` caps cumulative USD spend across all conversations stored in the SQLite database.
+- **Scope**: `max_cost_per_pr` caps cumulative USD spend on a single PR conversation; `max_cost_per_run` caps spend on a single repo-level agent run (falling back to `max_cost_per_pr` if unset); `max_daily_cost` caps spend in the current UTC day (auto-rolling at UTC midnight); `max_session_cost` caps cumulative USD spend across all conversations stored in the SQLite database.
 - **How USD cost is calculated**: Each model turn records input, output, cache-read, and cache-write token counts in SQLite (`UsageDoc`). Cost uses `pi-ai`'s configured provider/model pricing first (including any custom `cost = { input, output, cache_read, cache_write }` per 1M tokens under `[providers.*.models]`). For proxies that report `$0` cost, `pr-shepherd` automatically estimates USD spend from token counts using per-1M-token family defaults (Claude Opus `$15/$75`, Sonnet `$3/$15`, Haiku `$0.80/$4`, GPT `$2.50/$10`, GPT mini/nano `$0.40/$1.60`, Gemini `$1.25/$10`, Flash `$0.30/$2.50`, DeepSeek `$0.27/$1.10`). Unknown custom model names without configured `cost` report `$0`.
-- **Enforcement & live override**: Checked before poller auto-reviews (excess PRs stay tracked as `queued`), before manual reviews, and before each tool call (`beforeTool`, still allowing `record_findings` so an in-flight agent can save findings and wrap up). In the TUI, pressing **`r`** on an over-budget PR offers a `[y/N]` one-run override, and pressing **`B`** (or `budget` in the REPL) lets you adjust or clear limits live without restarting. Because checks run between turns/tool calls, spend can slightly overshoot a cap by up to one in-flight turn.
+- **Enforcement & live override**: Checked before poller auto-reviews (excess PRs stay tracked as `queued`), before manual reviews and repo runs, and before each tool call (`beforeTool`, still allowing `record_findings` / `record_repo_report` so an in-flight agent can save findings and wrap up). In the TUI, pressing **`r`** on an over-budget PR (or starting an over-budget repo run) offers a `[y/N]` one-run override, and pressing **`B`** (or `budget` in the REPL) lets you adjust or clear limits live without restarting. Because checks run between turns/tool calls, spend can slightly overshoot a cap by up to one in-flight turn.
+
+## Repo Views & Skills
+
+PR Shepherd also supports repository-wide agent runs (audits, migrations, dependency upgrades, bug hunts, and refactors) powered by standard `SKILL.md` files, isolated git worktrees, and approval-gated pull request creation.
+
+### `SKILL.md` Discovery vs. Lazy Loading
+
+Skills use the standard `SKILL.md` format (YAML frontmatter `name` + `description` followed by Markdown instructions):
+
+```markdown
+---
+name: security-audit
+description: Audit authentication, authorization, and injection boundaries
+---
+
+Inspect all route handlers and middleware for missing auth checks...
+```
+
+- **Metadata-only discovery**: PR Shepherd scans configured sources in strict precedence order (higher overrides lower on case-insensitive `name` collision) and indexes only `name`, `description`, `source`, and file path — **zero skill bodies are auto-loaded into agent context**.
+  1. `repo` — `<repo>/.agents/skills`, `<repo>/.claude/skills`, `<repo>/.pr-shepherd/skills`
+  2. `config` — custom paths listed in `[skills].skill_dirs`
+  3. `user` — `~/.config/pr-shepherd/skills`
+  4. `pi` — `<pi_agent_dir>/skills` (`~/.pi/agent/skills`)
+  5. `claude` — `~/.claude/skills`
+- **Explicit lazy loading**: Full `SKILL.md` bodies are read from disk **only** for the 0, 1, or N skills you select when launching a run (via the TUI Fuzzy Skill Picker or `--skill` in the REPL).
+- **Filtering & defaults**: Configure `[skills]` (`skill_dirs`, `skill_sources`, `enabled_skills`, `disabled_skills`) globally and `[repo."owner/repo"]` (`default_branch`, `enabled_skills`, `default_skills`) per repository in `config.toml`. Any `default_skills` appear pre-checked in the TUI Skill Picker and can be toggled before launching.
+
+### Repos Hub (`w`), Skill Picker (`n`) & 6-Tab Repo Inspector
+
+Press **`w`** from the PR table to open the **Repos Hub** (watched repos with open PR count, CI health, active repo runs, spend, and a wide-terminal live preview of open PRs, recent runs, and discovered skills):
+
+1. Press **`n`** on a repository to open the **Fuzzy Skill Picker** — type to filter by `name`, `description`, or `[source]`, press `Space` to toggle skills (`c` to clear), press `Enter` to confirm, and type your task prompt.
+2. Press **`Enter`** on a repository to open the **6-tab Repo Inspector**:
+   - **`1:PRs`** — Open PRs for this repo (`Enter` opens the PR Inspector; `Esc` returns here)
+   - **`2:Runs & Report`** — Durable repo runs, structured Markdown report, and `PrFinding[]` list (`Enter`/`w` inline Q&A, `D` jump to file in `5:Changes`, `O` open in editor, `y`/`Y` copy Markdown, `n` new run, `X` delete run & worktree)
+   - **`3:Approval`** — Parked `create_github_pr` draft with branch, commit message, title, body, and inline diff preview (`a` approve, `e` edit in `$EDITOR`, `x` reject with feedback)
+   - **`4:Live`** — Streaming agent thinking, active tools, and transcript (`s` steer, `K` abort, `M` per-run model)
+   - **`5:Changes`** — Isolated worktree diff vs `origin/<baseBranch>` (`w` unified/side-by-side, `!` open worktree shell)
+   - **`6:Skills`** — Discovered skills for this repo with source pills (`Enter` launches a run with the selected skill)
+
+### Isolated Worktrees & Approval-Gated PR Creation
+
+Every repo run executes inside an isolated detached git worktree off `origin/<defaultBranch>` (`<worktreesDir>/<repo>-run-<id>`), leaving your main local checkout untouched. Active repo-run worktrees are protected during `gc` and removed cleanly when you delete a run (`X` or `delete-run <runId>`).
+
+- Repo runs report structured summaries, Markdown reports, and findings via `record_repo_report`.
+- When a repo agent makes code edits and wants to open a pull request, it calls `create_github_pr`, which **always parks behind a durable human approval gate** (`CreatePrApproval`). Only after you approve (`a` in `3:Approval` or `approve <runId>` in the REPL) does PR Shepherd commit any dirty edits, push the feature branch (refusing default/protected branches), and run `gh pr create`.
 
 ## Interactive TUI
 
@@ -231,6 +290,7 @@ Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked s
 | `a` / `e` / `x` | Approve review, push, or PR / Edit parked draft in `$EDITOR` / Reject |
 | `r` / `s` / `f` | Queue or retry review / Steer agent / Fork isolated side-question |
 | `U` / `G` / `c` | Rebase onto base branch / Merge PR / Close PR |
+| `w` / `n` | Open Repos Hub (`w`) / Launch Repo Agent via Fuzzy Skill Picker (`n` in Repos Hub & Repo Inspector) |
 | `g` / `L` / `z` / `m` / `T` / `?` | Agents & Cost / Event log / Zoom split pane / Model picker / Thinking level / Help modal |
 
 <details>
@@ -277,11 +337,14 @@ Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked s
 Run scriptable commands without launching the TUI or background poller:
 
 ```bash
-pr-shepherd doctor [--json]           # Check repos, gh auth, SSH, and model probe
-pr-shepherd status --json             # Watched repos, PRs, findings, and approvals
-pr-shepherd approvals --json          # Pending review/push approvals
-pr-shepherd gc --json                 # Prune orphaned PR worktrees
-pr-shepherd export 42 review-42.md    # Export PR findings & Q&A as Markdown
+pr-shepherd doctor [--json]               # Check repos, gh auth, SSH, and model probe
+pr-shepherd status --json                 # Watched repos, PRs, findings, and approvals
+pr-shepherd approvals --json              # Pending review, git push, and PR creation approvals
+pr-shepherd gc --json                     # Prune orphaned PR & repo-run worktrees
+pr-shepherd export 42 review-42.md        # Export PR findings & Q&A as Markdown
+pr-shepherd skills [repo] [--json]        # List discovered SKILL.md skills (metadata-only)
+pr-shepherd runs [repo] [--json]          # List repo-level agent runs, findings, and spend
+pr-shepherd export-run run-abc123 out.md  # Export repo run report & findings as Markdown
 ```
 
 <details>
@@ -295,7 +358,7 @@ pr-shepherd export 42 review-42.md    # Export PR findings & Q&A as Markdown
 | `--init-config [path]` | — | `$XDG_CONFIG_HOME/pr-shepherd/config.toml` | Write a starter config file (`--force` to overwrite) |
 | `-r, --repo <path>` | — | — | Local git repo path to watch (repeatable) |
 | `--db <path>` | `PR_SHEPHERD_DB` | `.pr-shepherd/shepherd.sqlite` | SQLite database path |
-| `--worktrees <dir>` | `PR_SHEPHERD_WORKTREES_DIR` | `.pr-shepherd/worktrees` | Directory for isolated PR git worktrees |
+| `--worktrees <dir>` | `PR_SHEPHERD_WORKTREES_DIR` | `.pr-shepherd/worktrees` | Directory for isolated PR & repo-run worktrees |
 | `--comment` / `--no-comment` | `PR_SHEPHERD_POST_COMMENTS` (`0`/`1`) | `false` | Enable/disable approval-gated GitHub commenting |
 | `--auto-review` / `--no-auto-review` | `PR_SHEPHERD_AUTO_REVIEW` (`0`/`1`) | `true` | Auto-review new PRs or track them as queued |
 | `--poll-ms <ms>` | `PR_SHEPHERD_POLL_MS` | `60000` | GitHub PR polling interval in ms |
@@ -304,6 +367,10 @@ pr-shepherd export 42 review-42.md    # Export PR findings & Q&A as Markdown
 | `--notify` | `PR_SHEPHERD_NOTIFY=1` | `false` | Enable desktop + bell notifications |
 | `--model <provider>/<id>` | `PR_SHEPHERD_PROVIDER` / `PR_SHEPHERD_MODEL` | auto-detected | Override default model |
 | `--thinking <level>` | `PR_SHEPHERD_THINKING_LEVEL` | — | Reasoning effort (`off`..`max`) |
+| `--max-cost-per-pr <usd>` | `PR_SHEPHERD_MAX_COST_PER_PR` | — | Cap cumulative USD spend per PR conversation |
+| `--max-cost-per-run <usd>` | `PR_SHEPHERD_MAX_COST_PER_RUN` | — | Cap cumulative USD spend per repo-level agent run |
+| `--max-daily-cost <usd>` | `PR_SHEPHERD_MAX_DAILY_COST` | — | Cap cumulative USD spend per UTC day |
+| `--max-session-cost <usd>` | `PR_SHEPHERD_MAX_SESSION_COST` | — | Cap cumulative USD spend across the session |
 | `--pi-agent-dir <dir>` | `PI_CODING_AGENT_DIR` | `~/.pi/agent` | Pi config/auth directory |
 | `--skip-preflight` | — | `false` | Skip interactive startup preflight prompt |
 | `--repl` | — | `false` | Launch in line-based REPL instead of TUI |
@@ -320,13 +387,18 @@ pr-shepherd export 42 review-42.md    # Export PR findings & Q&A as Markdown
 ui / tui                                    Open interactive TUI
 doctor [--json]                             Run startup preflight checks
 repos | add-repo <path> | remove-repo <id>  Manage watched local repos
+skills [repo]                               List discovered SKILL.md skills with source & description
+run <repo> [--skill <n>]... [prompt]        Start an isolated repo-level agent run
+runs [repo] | show-run <runId>              List repo runs or inspect summary, findings & approval
+export-run <runId> [file.md]                Export repo run report & findings as Markdown
+delete-run <runId>                          Abort and delete a repo run + its isolated worktree
 list | show <pr> | watch <pr> | open <pr>   Inspect tracked PRs
 poll | review <pr> | abort <pr> | reset <pr> Control polling, runs, and worktrees
 answer <pr> <findingId> <reply>             Answer/ask about a finding
 steer <pr> <msg> | fork <pr> <question>     Guide agent or run side investigation
 diff <pr> | ci <pr> | fix-ci <pr>           Inspect changes & CI logs
 comments <pr> | export <pr> [file.md]       View GitHub comments or export Markdown
-approvals | approve <id> | reject <id> [fb] Decide parked review/push approvals
+approvals | approve <id> | reject <id> [fb] Decide parked review/push/PR-creation approvals
 approve-pr <pr> [comment]                   Directly approve PR on GitHub
 draft-review <pr> [f-N] [instruction]       Draft an approval-gated GitHub review
 rebase <pr> [branch] [--agent-on-conflict]  Rebase PR & force-push with lease
@@ -334,6 +406,7 @@ merge <pr> [--squash|--rebase|--merge] [--auto] [--delete-branch]
 close <pr> [comment] [--delete-branch]      Close PR on GitHub
 models [filter] | model [pr] <prov>/<id>    View or switch models
 thinking [off|minimal|low|medium|high|xhigh|max|default]
+budget [session=N daily=N pr=N run=N|clear] Show or live-update USD spend caps
 config [comments on|off|init]               Show config, toggle comments, or init config.toml
 gc | agents | events [n] | tasks | usage | quit
 ```
@@ -375,15 +448,16 @@ Releases are automated on every push to `main` via `.github/workflows/release.ym
 ```text
 src/
   cli.ts           Executable entry point (`pr-shepherd`), CLI startup, and REPL
-  tui/             Full-screen terminal UI (dark-slate theme, split panels, Markdown, prompt editor, views)
-  shepherd.ts      Durable harness orchestration, PR lifecycle actions, approvals, usage
-  extension/       Pi Durable extension (bash guards, prompts, reviewer tools, poller)
-  git.ts           Git & GitHub CLI adapter (worktrees, diffs, CI logs, reviews, rebase, merge)
-  state.ts         Durable document schemas and approval/poller signals
-  config.ts        CLI/env/TOML parsing, filters, custom prompts, and model discovery
+  tui/             Full-screen terminal UI (PR table, Repos Hub, 6-tab PR & Repo Inspectors, Skill Picker)
+  shepherd.ts      Durable harness orchestration, PR & repo-run lifecycle actions, approvals, usage
+  skills.ts        `SKILL.md` frontmatter discovery, precedence filtering, and lazy skill loading
+  extension/       Pi Durable extension (bash guards, PR & repo prompts/tools, budget, poller)
+  git.ts           Git & GitHub CLI adapter (PR & repo worktrees, diffs, CI logs, reviews, PR creation)
+  state.ts         Durable document schemas (`PrStateDoc`, `RepoRunDoc`) and approval/poller signals
+  config.ts        CLI/env/TOML parsing, filters, skills config, custom prompts, and model discovery
   preflight.ts     Startup & `doctor` checks
   update-check.ts  Cached daily GitHub Releases update checker (Homebrew/source hints)
-  export.ts        Markdown PR review, finding, and approval formatters
+  export.ts        Markdown PR review, repo-run report, finding, and approval formatters
   pi-models.ts     ~/.pi/agent/ loader and pricing fallback
   notify.ts        Desktop notifications, clipboard copy, and editor launcher
 test/              Node test suite (unit + real git/SQLite integration tests)

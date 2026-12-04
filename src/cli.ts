@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AssistantMessage, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ConversationView, LiveState, ModelRef } from "@earendil-works/pi-durable";
@@ -39,9 +40,12 @@ Usage:
 Commands (one-shot, non-interactive):
   doctor [--json]            Run startup preflight checks (repos, gh CLI auth, SSH git auth, model config)
   status [--json]            Show watched repos, tracked PRs, findings, and pending approvals
-  approvals [--json]         List parked GitHub review and git push approvals
-  gc [--json]                Prune orphaned PR worktrees on disk
+  approvals [--json]         List parked GitHub review, git push, and PR creation approvals
+  gc [--json]                Prune orphaned PR and repo-run worktrees on disk
   export <pr> [file.md]      Export PR findings & Q&A as Markdown (stdout or file)
+  skills [repo] [--json]     List discovered SKILL.md skills with source and description
+  runs [repo] [--json]       List repo-level agent runs, findings, and status
+  export-run <runId> [file]  Export repo run report & findings as Markdown (stdout or file)
 
 Options:
   -h, --help                 Show this help message and exit
@@ -61,6 +65,7 @@ Options:
   --model <provider>/<id>    Override default model
   --thinking <level>         Set reasoning effort (off|minimal|low|medium|high|xhigh|max)
   --max-cost-per-pr <usd>    Cap cumulative USD spend per PR conversation
+  --max-cost-per-run <usd>   Cap cumulative USD spend per repo-level agent run
   --max-daily-cost <usd>     Cap cumulative USD spend per UTC day
   --max-session-cost <usd>   Cap cumulative USD spend across the session
   --auto-investigate-ci      Auto-steer PR agent with failure logs when CI fails (opt-in)
@@ -111,7 +116,16 @@ function extractPositionalArgs(argv: readonly string[]): string[] {
 	return out;
 }
 
-const ONE_SHOT_COMMANDS = new Set(["doctor", "status", "approvals", "gc", "export"]);
+const ONE_SHOT_COMMANDS = new Set([
+	"doctor",
+	"status",
+	"approvals",
+	"gc",
+	"export",
+	"skills",
+	"runs",
+	"export-run",
+]);
 
 async function runOneShotCommand(
 	command: string,
@@ -230,7 +244,13 @@ async function runOneShotCommand(
 			return;
 		}
 		for (const a of approvals) {
-			console.log(`  [${a.kind.toUpperCase()}] ${a.prKey} (task ${a.taskId}) — ${a.event}`);
+			if (a.kind === "create_pr") {
+				const target = a.ownerRepo ?? a.prKey;
+				const branch = a.branchName ? ` branch:${a.branchName}` : "";
+				console.log(`  [CREATE_PR] ${target} (${a.runId ?? `task ${a.taskId}`})${branch} — ${a.prTitle}`);
+			} else {
+				console.log(`  [${a.kind.toUpperCase()}] ${a.prKey} (task ${a.taskId}) — ${a.event}`);
+			}
 		}
 		return;
 	}
@@ -262,6 +282,108 @@ async function runOneShotCommand(
 			await fs.mkdir(path.dirname(resolved), { recursive: true });
 			await fs.writeFile(resolved, markdown, "utf8");
 			console.log(`Exported ${ref.key} review to ${resolved}`);
+		} else {
+			process.stdout.write(markdown);
+		}
+		return;
+	}
+
+	if (command === "skills") {
+		const repoArg = args[0];
+		const { repo, skills } = await shepherd.listRepoSkills(repoArg, BACKGROUND_CONTEXT);
+		if (asJson) {
+			console.log(
+				JSON.stringify(
+					{
+						repo: repo?.ownerRepo ?? null,
+						skills: skills.map((s) => ({
+							name: s.name,
+							description: s.description,
+							source: s.source,
+							isDefault: Boolean(s.isDefault),
+							filePath: s.filePath,
+							baseDir: s.baseDir,
+						})),
+					},
+					null,
+					2,
+				),
+			);
+			return;
+		}
+		const scopeLabel = repo ? ` for ${repo.ownerRepo}` : "";
+		if (skills.length === 0) {
+			console.log(`No skills discovered${scopeLabel}.`);
+			return;
+		}
+		console.log(`Discovered ${skills.length} skill(s)${scopeLabel}:`);
+		for (const s of skills) {
+			const defTag = s.isDefault ? " [default]" : "";
+			console.log(`  ${s.name}  [${s.source}]${defTag}  ${s.description || "(no description)"}`);
+			console.log(`    ${s.filePath}`);
+		}
+		return;
+	}
+
+	if (command === "runs") {
+		const repoArg = args[0];
+		const runs = await shepherd.listRepoRuns(repoArg, BACKGROUND_CONTEXT);
+		if (asJson) {
+			const payload = runs.map((r) => ({
+				id: r.ref.id,
+				ownerRepo: r.ref.ownerRepo,
+				baseBranch: r.ref.baseBranch,
+				baseSha: r.ref.baseSha,
+				status: r.state?.status ?? r.ref.status,
+				busy: r.busy,
+				awaitingApproval: r.awaitingApproval,
+				skills: r.ref.skills,
+				prompt: r.ref.prompt,
+				openFindings: r.state?.findings.filter((f) => f.status === "open").length ?? 0,
+				totalFindings: r.state?.findings.length ?? 0,
+				costUsd: r.usage?.totalCost ?? 0,
+				totalTokens: r.usage?.totalTokens ?? 0,
+				createdPrUrl: r.state?.createdPr?.url ?? r.ref.createdPrUrl ?? null,
+				worktreePath: r.ref.worktreePath,
+				createdAt: r.ref.createdAt,
+				updatedAt: r.ref.updatedAt,
+			}));
+			console.log(JSON.stringify(payload, null, 2));
+			return;
+		}
+		if (runs.length === 0) {
+			console.log(repoArg ? `No repo runs recorded for ${repoArg}.` : "No repo runs recorded yet.");
+			return;
+		}
+		for (const r of runs) {
+			const status = r.busy
+				? "WORKING"
+				: r.awaitingApproval
+					? "APPROVAL"
+					: (r.state?.status ?? r.ref.status).toUpperCase();
+			const openF = r.state?.findings.filter((f) => f.status === "open").length ?? 0;
+			const totalF = r.state?.findings.length ?? 0;
+			const skillTag = r.ref.skills.length > 0 ? ` skills:${r.ref.skills.join(",")}` : "";
+			const prTag = r.state?.createdPr?.url || r.ref.createdPrUrl ? ` pr:${r.state?.createdPr?.url ?? r.ref.createdPrUrl}` : "";
+			console.log(
+				`  ${r.ref.id}  ${r.ref.ownerRepo}  [${status}]${skillTag}  findings:${openF}/${totalF}  cost:${formatCostUsd(r.usage?.totalCost ?? 0)}${prTag}  ${r.ref.prompt}`,
+			);
+		}
+		return;
+	}
+
+	if (command === "export-run") {
+		const runId = args[0];
+		if (!runId) {
+			throw new Error("Usage: pr-shepherd export-run <runId> [output.md]");
+		}
+		const { ref, markdown } = await shepherd.exportRepoRunMarkdown(runId, BACKGROUND_CONTEXT);
+		const outFile = args[1];
+		if (outFile) {
+			const resolved = path.resolve(outFile);
+			await fs.mkdir(path.dirname(resolved), { recursive: true });
+			await fs.writeFile(resolved, markdown, "utf8");
+			console.log(`Exported ${ref.ownerRepo} (${ref.id}) report to ${resolved}`);
 		} else {
 			process.stdout.write(markdown);
 		}
@@ -624,10 +746,25 @@ async function runRepl(options: {
 							if (activeBudget) {
 								const parts = [
 									...(activeBudget.maxCostPerPr !== undefined ? [`max_cost_per_pr=$${activeBudget.maxCostPerPr.toFixed(2)}`] : []),
+									...(activeBudget.maxCostPerRun !== undefined ? [`max_cost_per_run=$${activeBudget.maxCostPerRun.toFixed(2)}`] : []),
 									...(activeBudget.maxDailyCost !== undefined ? [`max_daily_cost=$${activeBudget.maxDailyCost.toFixed(2)}`] : []),
 									...(activeBudget.maxSessionCost !== undefined ? [`max_session_cost=$${activeBudget.maxSessionCost.toFixed(2)}`] : []),
 								];
 								if (parts.length > 0) console.log(`  budget:               ${parts.join(", ")}`);
+							}
+							if (
+								shepherd.config.skillDirs?.length ||
+								shepherd.config.skillSources?.length ||
+								shepherd.config.enabledSkills?.length ||
+								shepherd.config.disabledSkills?.length
+							) {
+								const skillBits = [
+									...(shepherd.config.skillSources?.length ? [`sources=${shepherd.config.skillSources.join(",")}`] : []),
+									...(shepherd.config.skillDirs?.length ? [`dirs=${shepherd.config.skillDirs.join(",")}`] : []),
+									...(shepherd.config.enabledSkills?.length ? [`enabled=${shepherd.config.enabledSkills.join(",")}`] : []),
+									...(shepherd.config.disabledSkills?.length ? [`disabled=${shepherd.config.disabledSkills.join(",")}`] : []),
+								];
+								console.log(`  skills:               ${skillBits.join(" | ")}`);
 							}
 							console.log(`  includeDrafts:        ${shepherd.config.includeDrafts}`);
 							console.log(`  notify:               ${Boolean(shepherd.config.notify)}`);
@@ -652,6 +789,9 @@ async function runRepl(options: {
 									if (ov.model) bits.push(`model=${ov.model.provider}/${ov.model.modelId}`);
 									if (ov.thinkingLevel) bits.push(`thinking=${ov.thinkingLevel}`);
 									if (ov.postComments !== undefined) bits.push(`postComments=${ov.postComments}`);
+									if (ov.defaultBranch) bits.push(`defaultBranch=${ov.defaultBranch}`);
+									if (ov.enabledSkills?.length) bits.push(`enabledSkills=${ov.enabledSkills.join(",")}`);
+									if (ov.defaultSkills?.length) bits.push(`defaultSkills=${ov.defaultSkills.join(",")}`);
 									if (ov.filters) bits.push(`filters=${JSON.stringify(ov.filters)}`);
 									if (ov.reviewPrompt) bits.push(`reviewPrompt=${ov.reviewPrompt.length}c`);
 									console.log(`    ${CYAN}${repoKey}${RESET}: ${bits.join(", ")}`);
@@ -813,10 +953,14 @@ async function runRepl(options: {
 									agent.status === "working"
 										? `${CYAN}${BOLD}WORKING${elapsed}${RESET}`
 										: agent.status === "approval"
-											? `${YELLOW}${agent.approvalKind === "push" ? "PUSH APPR" : "APPROVAL"}${RESET}`
+											? `${YELLOW}${agent.approvalKind === "create_pr" ? "CREATE PR" : agent.approvalKind === "push" ? "PUSH APPR" : "APPROVAL"}${RESET}`
 											: `${DIM}IDLE${RESET}`;
+								const targetLabel =
+									agent.kind === "repo"
+										? `[REPO] ${agent.ownerRepo ?? agent.label}${agent.skills && agent.skills.length > 0 ? ` [${agent.skills.join(", ")}]` : ""}`
+										: (agent.prKey ?? agent.label);
 								console.log(
-									`  - ${BOLD}${agent.prKey ?? agent.label}${RESET}  [${stateBadge}]  model:${CYAN}${m.provider}/${m.modelId}${RESET}  cost:${GREEN}${formatCostUsd(agent.usage.totalCost)}${RESET} ${DIM}(${agent.usage.totalTokens.toLocaleString()} tok)${RESET}  ${agent.activity}`,
+									`  - ${BOLD}${targetLabel}${RESET}  [${stateBadge}]  model:${CYAN}${m.provider}/${m.modelId}${RESET}  cost:${GREEN}${formatCostUsd(agent.usage.totalCost)}${RESET} ${DIM}(${agent.usage.totalTokens.toLocaleString()} tok)${RESET}  ${agent.activity}`,
 								);
 								if (agent.detail) {
 									console.log(`      ${DIM}↳ ${agent.detail}${RESET}`);
@@ -1286,17 +1430,42 @@ async function runRepl(options: {
 						await watchConversationInteractive(shepherd, id, rl);
 						break;
 					}
+					case "skills":
+					case "run":
+					case "runs":
+					case "show-run":
+					case "export-run":
+					case "delete-run": {
+						await executeRepoReplCommand(cmd, rest, shepherd);
+						break;
+					}
 					case "approvals": {
 						const pending = await shepherd.listPendingApprovals(BACKGROUND_CONTEXT);
 						if (pending.length === 0) {
-							console.log("No pending review or git push approvals.");
+							console.log("No pending review, git push, or PR creation approvals.");
 						} else {
 							for (const a of pending) {
-								const kindLabel =
-									a.kind === "push" ? (a.forceWithLease ? "FORCE PUSH (--force-with-lease)" : "PUSH") : a.event;
-								console.log(`\n${YELLOW}${BOLD}[${a.prKey}] Task ${a.taskId} — ${kindLabel}${RESET} (${a.prTitle})`);
-								console.log(a.body);
-								console.log(`${DIM}Approve: approve ${a.prNumber}   |   Reject: reject ${a.prNumber} <feedback>${RESET}`);
+								if (a.kind === "create_pr") {
+									const target = a.ownerRepo ?? a.prKey;
+									const idHint = a.runId ?? String(a.taskId);
+									const draftTag = a.prDraft ? " [DRAFT]" : "";
+									console.log(
+										`\n${YELLOW}${BOLD}[${target}] Run ${idHint} (Task ${a.taskId}) — CREATE PR${draftTag}${RESET} (${a.prTitle})`,
+									);
+									if (a.branchName) {
+										console.log(`${DIM}Branch: ${a.branchName} → ${a.baseBranch ?? "default"}${RESET}`);
+									}
+									console.log(a.body);
+									console.log(
+										`${DIM}Approve: approve ${idHint}   |   Reject: reject ${idHint} <feedback>${RESET}`,
+									);
+								} else {
+									const kindLabel =
+										a.kind === "push" ? (a.forceWithLease ? "FORCE PUSH (--force-with-lease)" : "PUSH") : a.event;
+									console.log(`\n${YELLOW}${BOLD}[${a.prKey}] Task ${a.taskId} — ${kindLabel}${RESET} (${a.prTitle})`);
+									console.log(a.body);
+									console.log(`${DIM}Approve: approve ${a.prNumber}   |   Reject: reject ${a.prNumber} <feedback>${RESET}`);
+								}
 							}
 							console.log("");
 						}
@@ -1305,12 +1474,18 @@ async function runRepl(options: {
 					case "approve": {
 						const id = rest[0];
 						if (!id) {
-							console.log("Usage: approve <pr-number|task-id>");
+							console.log("Usage: approve <pr-number|run-id|task-id>");
 							break;
 						}
 						const { approval, result: sigRes } = await shepherd.decideApproval(id, { allow: true }, BACKGROUND_CONTEXT);
-						const what = approval.kind === "push" ? "git push" : `${approval.event} review`;
-						console.log(`${GREEN}Approved ${what} for ${approval.prKey} (signal: ${sigRes}).${RESET}`);
+						const what =
+							approval.kind === "create_pr"
+								? "PR creation"
+								: approval.kind === "push"
+									? "git push"
+									: `${approval.event} review`;
+						const target = approval.kind === "create_pr" ? (approval.ownerRepo ?? approval.prKey) : approval.prKey;
+						console.log(`${GREEN}Approved ${what} for ${target} (signal: ${sigRes}).${RESET}`);
 						break;
 					}
 					case "approve-pr": {
@@ -1347,7 +1522,7 @@ async function runRepl(options: {
 						const id = rest[0];
 						const note = rest.slice(1).join(" ").trim() || undefined;
 						if (!id) {
-							console.log("Usage: reject <pr-number|task-id> [feedback for the agent]");
+							console.log("Usage: reject <pr-number|run-id|task-id> [feedback for the agent]");
 							break;
 						}
 						const { approval, result: sigRes } = await shepherd.decideApproval(
@@ -1355,8 +1530,10 @@ async function runRepl(options: {
 							{ allow: false, note },
 							BACKGROUND_CONTEXT,
 						);
-						const what = approval.kind === "push" ? "git push" : "review";
-						console.log(`${RED}Rejected ${what} for ${approval.prKey} (signal: ${sigRes}).${RESET}`);
+						const what =
+							approval.kind === "create_pr" ? "PR creation" : approval.kind === "push" ? "git push" : "review";
+						const target = approval.kind === "create_pr" ? (approval.ownerRepo ?? approval.prKey) : approval.prKey;
+						console.log(`${RED}Rejected ${what} for ${target} (signal: ${sigRes}).${RESET}`);
 						break;
 					}
 					case "models": {
@@ -1546,6 +1723,248 @@ function formatDurationMs(elapsedMs: number): string {
 	return `${hr}h${String(remMin).padStart(2, "0")}m`;
 }
 
+export function parseRunCommandArgs(args: readonly string[]): {
+	readonly repo?: string;
+	readonly skills?: readonly string[];
+	readonly baseBranch?: string;
+	readonly ignoreBudget: boolean;
+	readonly prompt: string;
+} {
+	const repo = args[0]?.trim();
+	if (!repo) {
+		return { ignoreBudget: false, prompt: "" };
+	}
+	const skills: string[] = [];
+	let explicitNoSkills = false;
+	let baseBranch: string | undefined;
+	let ignoreBudget = false;
+	const promptParts: string[] = [];
+	for (let i = 1; i < args.length; i++) {
+		const tok = args[i]!;
+		if (tok === "--skill" || tok === "-s") {
+			const val = args[i + 1]?.trim();
+			if (!val) throw new Error(`Missing skill name after ${tok}.`);
+			skills.push(val);
+			i++;
+			continue;
+		}
+		if (tok.startsWith("--skill=")) {
+			const val = tok.slice("--skill=".length).trim();
+			if (!val) throw new Error("Missing skill name after --skill=.");
+			skills.push(val);
+			continue;
+		}
+		if (tok === "--no-skills") {
+			explicitNoSkills = true;
+			continue;
+		}
+		if (tok === "--base" || tok === "--base-branch") {
+			const val = args[i + 1]?.trim();
+			if (!val) throw new Error(`Missing branch name after ${tok}.`);
+			baseBranch = val;
+			i++;
+			continue;
+		}
+		if (tok.startsWith("--base=")) {
+			baseBranch = tok.slice("--base=".length).trim() || undefined;
+			continue;
+		}
+		if (tok === "--force-budget" || tok === "--ignore-budget") {
+			ignoreBudget = true;
+			continue;
+		}
+		promptParts.push(tok);
+	}
+	return {
+		repo,
+		...(skills.length > 0 ? { skills } : explicitNoSkills ? { skills: [] } : {}),
+		...(baseBranch ? { baseBranch } : {}),
+		ignoreBudget,
+		prompt: promptParts.join(" ").trim(),
+	};
+}
+
+export async function executeRepoReplCommand(
+	cmd: "skills" | "run" | "runs" | "show-run" | "export-run" | "delete-run",
+	rest: readonly string[],
+	shepherd: PrShepherd,
+	log: (line: string) => void = (line) => console.log(line),
+): Promise<void> {
+	switch (cmd) {
+		case "skills": {
+			const repoArg = rest[0]?.trim() || undefined;
+			const { repo, skills } = await shepherd.listRepoSkills(repoArg, BACKGROUND_CONTEXT);
+			const scope = repo ? ` for ${repo.ownerRepo}` : "";
+			if (skills.length === 0) {
+				log(`No skills discovered${scope}.`);
+				return;
+			}
+			log(`${BOLD}Discovered skills${scope} (${skills.length}):${RESET}`);
+			for (const s of skills) {
+				const defBadge = s.isDefault ? ` ${YELLOW}[default]${RESET}` : "";
+				log(
+					`  ${BOLD}${s.name}${RESET}  ${CYAN}[${s.source}]${RESET}${defBadge}  ${s.description || `${DIM}(no description)${RESET}`}`,
+				);
+				log(`    ${DIM}${s.filePath}${RESET}`);
+			}
+			return;
+		}
+		case "run": {
+			const parsed = parseRunCommandArgs(rest);
+			if (!parsed.repo) {
+				log("Usage: run <repo> [--skill <name>]... [--no-skills] [--base <branch>] [prompt]");
+				return;
+			}
+			const { ref } = await shepherd.startRepoRun(
+				parsed.repo,
+				{
+					...(parsed.prompt ? { prompt: parsed.prompt } : {}),
+					...(parsed.skills !== undefined ? { skills: parsed.skills } : {}),
+					...(parsed.baseBranch ? { baseBranch: parsed.baseBranch } : {}),
+					...(parsed.ignoreBudget ? { ignoreBudget: true } : {}),
+				},
+				BACKGROUND_CONTEXT,
+			);
+			const skillNote = ref.skills.length > 0 ? ref.skills.join(", ") : "none";
+			log(
+				`${GREEN}Started repo run ${BOLD}${ref.id}${RESET}${GREEN} on ${ref.ownerRepo}${RESET} ${DIM}(base:${ref.baseBranch} @ ${ref.baseSha.slice(0, 7)}, skills:${skillNote})${RESET}`,
+			);
+			log(`  ${DIM}Worktree: ${ref.worktreePath}${RESET}`);
+			return;
+		}
+		case "runs": {
+			const repoArg = rest[0]?.trim() || undefined;
+			const runs = await shepherd.listRepoRuns(repoArg, BACKGROUND_CONTEXT);
+			if (runs.length === 0) {
+				log(repoArg ? `No repo runs found for ${repoArg}.` : "No repo runs recorded yet. Start one with: run <repo> [--skill <name>] <prompt>");
+				return;
+			}
+			const now = Date.now();
+			for (const r of runs) {
+				const openFindings = r.state?.findings.filter((f) => f.status === "open").length ?? 0;
+				const totalFindings = r.state?.findings.length ?? 0;
+				const elapsed = r.busy && r.startedAt !== undefined ? ` ${formatDurationMs(now - r.startedAt)}` : "";
+				const st = r.state?.status ?? r.ref.status;
+				const badge = r.busy
+					? `${CYAN}WORKING${elapsed}${r.activity ? ` · ${r.activity}` : ""}${RESET}`
+					: r.awaitingApproval
+						? `${YELLOW}AWAITING CREATE PR APPROVAL${RESET}`
+						: st === "failed"
+							? `${RED}FAILED${RESET}`
+							: st === "aborted"
+								? `${YELLOW}ABORTED${RESET}`
+								: `${GREEN}${st.toUpperCase()}${RESET}`;
+				const skillTag = r.ref.skills.length > 0 ? ` ${CYAN}[${r.ref.skills.join(", ")}]${RESET}` : "";
+				const prUrl = r.state?.createdPr?.url ?? r.ref.createdPrUrl;
+				log(
+					`  ${BOLD}${r.ref.id}${RESET}  ${r.ref.ownerRepo}${skillTag}  [${badge}]  findings:${openFindings}/${totalFindings}  cost:${GREEN}${formatCostUsd(r.usage?.totalCost ?? 0)}${RESET}  ${r.ref.prompt}`,
+				);
+				if (prUrl) {
+					log(`      ${GREEN}PR: ${prUrl}${RESET}`);
+				} else if (r.busy && r.activityDetail) {
+					log(`      ${DIM}↳ ${r.activityDetail}${RESET}`);
+				}
+			}
+			return;
+		}
+		case "show-run": {
+			const runId = rest[0]?.trim();
+			if (!runId) {
+				log("Usage: show-run <runId>");
+				return;
+			}
+			const details = await shepherd.getRepoRunDetails(runId, BACKGROUND_CONTEXT);
+			const st = details.state?.status ?? details.ref.status;
+			log(`\n${BOLD}${details.ref.ownerRepo} — ${details.ref.id}${RESET} [${st.toUpperCase()}]`);
+			log(
+				`Base: ${details.ref.baseBranch} @ ${details.ref.baseSha.slice(0, 8)} | Cost: ${formatCostUsd(details.usage.totalCost)} (${details.usage.totalTokens.toLocaleString()} tok)`,
+			);
+			log(`Worktree: ${details.ref.worktreePath}`);
+			if (details.model) {
+				log(`Model: ${details.model.provider}/${details.model.modelId}`);
+			}
+			if (details.ref.skills.length > 0) {
+				log(`Skills: ${details.ref.skills.join(", ")}`);
+			}
+			log(`Prompt: ${details.state?.taskPrompt ?? details.ref.prompt}`);
+			if (details.state?.createdPr) {
+				log(
+					`${GREEN}Created PR: ${details.state.createdPr.url}${RESET} ${DIM}(branch: ${details.state.createdPr.branch})${RESET}`,
+				);
+			}
+			if (details.state?.summary) {
+				log(`\n${BOLD}Summary:${RESET}\n${details.state.summary}`);
+			}
+			if (details.state?.reportMarkdown && details.state.reportMarkdown.trim() !== details.state.summary?.trim()) {
+				log(`\n${BOLD}Report:${RESET}\n${details.state.reportMarkdown}`);
+			}
+			if (details.state && details.state.findings.length > 0) {
+				log(`\n${BOLD}Findings:${RESET}`);
+				for (const f of details.state.findings) {
+					const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
+					log(
+						`  - [${f.status}][${f.severity}] ${BOLD}${f.id}${RESET}: ${f.title}${loc}\n    ${DIM}${f.details}${RESET}`,
+					);
+					if (f.userResponse) {
+						log(`    ${GREEN}Your answer:${RESET} ${f.userResponse}`);
+					}
+					if (f.agentResponse) {
+						log(`    ${CYAN}Agent reply:${RESET} ${f.agentResponse}`);
+					}
+				}
+			}
+			if (details.pendingApproval) {
+				const a = details.pendingApproval;
+				const draftTag = a.prDraft ? " [DRAFT]" : "";
+				log(
+					`\n${YELLOW}${BOLD}Pending PR Creation Approval${draftTag}:${RESET} ${a.prTitle}`,
+				);
+				if (a.branchName) {
+					log(`${DIM}Branch: ${a.branchName} → ${a.baseBranch ?? details.ref.baseBranch}${RESET}`);
+				}
+				log(a.body);
+				log(`${DIM}Run 'approve ${details.ref.id}' or 'reject ${details.ref.id} <reason>'${RESET}`);
+			}
+			if (details.recentMessages.length > 0) {
+				log(`\n${BOLD}Recent Transcript (last 6):${RESET}`);
+				for (const m of details.recentMessages.slice(-6)) {
+					const preview = m.text.length > 300 ? `${m.text.slice(0, 300)}...` : m.text;
+					log(`  ${DIM}${m.role}:${RESET} ${preview}`);
+				}
+			}
+			log("");
+			return;
+		}
+		case "export-run": {
+			const runId = rest[0]?.trim();
+			if (!runId) {
+				log("Usage: export-run <runId> [file.md]");
+				return;
+			}
+			const { ref, markdown } = await shepherd.exportRepoRunMarkdown(runId, BACKGROUND_CONTEXT);
+			const outFile = rest[1]?.trim();
+			if (outFile) {
+				const resolved = path.resolve(outFile);
+				await fs.mkdir(path.dirname(resolved), { recursive: true });
+				await fs.writeFile(resolved, markdown, "utf8");
+				log(`${GREEN}Exported ${ref.ownerRepo} (${ref.id}) report to ${resolved}${RESET}`);
+			} else {
+				log(`\n${markdown}`);
+			}
+			return;
+		}
+		case "delete-run": {
+			const runId = rest[0]?.trim();
+			if (!runId) {
+				log("Usage: delete-run <runId>");
+				return;
+			}
+			const ref = await shepherd.deleteRepoRun(runId, BACKGROUND_CONTEXT);
+			log(`${YELLOW}Deleted repo run ${ref.id} (${ref.ownerRepo}) and removed worktree.${RESET}`);
+		}
+	}
+}
+
 function tokenize(line: string): string[] {
 	return line.split(/\s+/).filter(Boolean);
 }
@@ -1553,12 +1972,18 @@ function tokenize(line: string): string[] {
 function printHelp(): void {
 	console.log(`
 ${BOLD}Commands:${RESET}
-  ui / tui                       Open the interactive PR table & findings inspector
+  ui / tui                       Open the interactive PR table, Repos Hub & inspector
   doctor                         Run preflight checks (repos, gh CLI auth, SSH git auth, model config)
   agents / status                Show how many agents are working right now and what they're doing
   repos                          List watched local git repositories
   add-repo <path>                Watch a local git repository and poll its open PRs
   remove-repo <repo|path>        Stop watching a repository
+  skills [repo]                  List discovered SKILL.md skills with source and description
+  run <repo> [--skill <n>]... [prompt] Start an isolated repo-level agent run
+  runs [repo]                    List repo runs with status, skills, findings count, and cost
+  show-run <runId>               Show repo run summary, findings, pending PR approval, and transcript
+  export-run <runId> [file.md]   Export repo run report & findings as Markdown
+  delete-run <runId>             Abort and remove a repo run + its isolated worktree
   poll                           Wake the sleeping poller task immediately
   events [count]                 Show recent shepherd event log entries
   list                           Show all tracked PRs, working status, findings, and pending approvals
@@ -1580,24 +2005,36 @@ ${BOLD}Commands:${RESET}
   watch <pr>                     Attach live view stream to a PR conversation
   steer <pr> <message>           Steer a running agent or ask a follow-up question
   fork <pr> <question>           Fork a PR thread for an isolated deep-dive question
-  approvals                      List all parked GitHub review or git push approvals
-  approve <pr|taskId>            Signal approval to publish the parked review or push commits
+  approvals                      List all parked review, git push, or PR creation approvals
+  approve <pr|runId|taskId>      Signal approval to publish review, push commits, or create PR
   approve-pr <pr> [comment]      Directly approve a PR on GitHub (even when no draft is parked)
   draft-review <pr> [f-N] [msg]  Draft an approval-gated GitHub review (even with post_comments=false)
-  reject <pr|taskId> [feedback]  Reject the parked review/push and send feedback to the agent
+  reject <pr|runId|taskId> [fb]  Reject the parked review/push/PR creation and send feedback
   models [filter]                List available models (proxy, OAuth, and env-keyed providers)
   model [pr] <provider>/<id>     Show or switch model globally (persisted) or for a single PR
   thinking [level|default]       Show or set reasoning effort (off|minimal|low|medium|high|xhigh|max|default)
-  budget [session=N daily=N pr=N|clear] Show or live-update USD spend caps (persisted in SQLite)
+  budget [session=N daily=N pr=N run=N|clear] Show or live-update USD spend caps (persisted in SQLite)
   config [comments on|off|init]  Show config & sources, toggle PR commenting, or write starter config.toml
-  gc / prune-worktrees           Remove orphaned PR worktrees and run git worktree prune
+  gc / prune-worktrees           Remove orphaned PR & repo-run worktrees and run git worktree prune
   tasks                          Inspect live durable tasks (poller, runs, parked approvals)
   usage                          Show session token & cost totals
   quit                           Gracefully close harness (state persists in SQLite)
 `);
 }
 
-main().catch((err) => {
-	console.error(err);
-	process.exit(1);
-});
+function isDirectCliExecution(): boolean {
+	const entry = process.argv[1];
+	if (!entry) return false;
+	try {
+		return pathToFileURL(realpathSync(entry)).href === pathToFileURL(realpathSync(fileURLToPath(import.meta.url))).href;
+	} catch {
+		return false;
+	}
+}
+
+if (isDirectCliExecution()) {
+	main().catch((err) => {
+		console.error(err);
+		process.exit(1);
+	});
+}
