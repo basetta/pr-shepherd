@@ -2,6 +2,7 @@ import { type ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { fenceUntrusted } from "./untrusted.ts";
 import type {
 	CiCheckBucket,
 	CiOverallStatus,
@@ -376,6 +377,11 @@ const NON_INTERACTIVE_ENV_OVERRIDES: Record<string, string> = {
 	SSH_ASKPASS_REQUIRE: "never",
 };
 
+/**
+ * Environment for shepherd-owned git and gh subprocesses (fetch, approved push, review post, PR create).
+ * These keep the operator's credentials so approval-gated tools keep working.
+ * The per-PR agent's bash tool does not use this helper; it receives a stripped environment.
+ */
 function nonInteractiveChildEnv(): NodeJS.ProcessEnv {
 	return {
 		...process.env,
@@ -1176,7 +1182,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 			const lines: string[] = [];
 			lines.push(`Mergeable: ${view.mergeable ?? "unknown"} | Review decision: ${view.reviewDecision || "none"}`);
 			if (view.body?.trim()) {
-				lines.push(`\nPR Description:\n${view.body.trim().slice(0, 4000)}`);
+				lines.push(`\nPR Description:\n${fenceUntrusted("pr-body", view.body.trim().slice(0, 4000))}`);
 			}
 			lines.push(`\nCI Checks:\n${checksRes.stdout.trim() || checksRes.stderr.trim() || "(no checks reported)"}`);
 
@@ -1188,9 +1194,9 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					lines.push(`\n### FAIL: ${fc.name}${wf}`);
 					if (fc.link) lines.push(`URL: ${fc.link}`);
 					if (fc.failureLog) {
-						lines.push(fc.failureLog.slice(0, 4000));
+						lines.push(fenceUntrusted("ci-log", fc.failureLog.slice(0, 4000)));
 					} else if (fc.description) {
-						lines.push(fc.description);
+						lines.push(fenceUntrusted("ci-log", fc.description));
 					} else {
 						lines.push("(No failure log output returned by GitHub.)");
 					}
@@ -1199,20 +1205,23 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 
 			const recentComments = (view.comments ?? []).slice(-10);
 			if (recentComments.length > 0) {
-				lines.push("\nRecent Conversation Comments:");
-				for (const c of recentComments) {
-					lines.push(`- @${c.author?.login ?? "unknown"} (${c.createdAt ?? ""}): ${(c.body ?? "").trim().slice(0, 600)}`);
-				}
+				const commentLines = recentComments.map(
+					(c) => `- @${c.author?.login ?? "unknown"} (${c.createdAt ?? ""}): ${(c.body ?? "").trim().slice(0, 600)}`,
+				);
+				lines.push(`\nRecent Conversation Comments:\n${fenceUntrusted("pr-comments", commentLines.join("\n"))}`);
 			}
 
 			const recentReviews = (view.reviews ?? []).slice(-10);
 			if (recentReviews.length > 0) {
-				lines.push("\nRecent Reviews:");
+				const reviewLines: string[] = [];
 				for (const r of recentReviews) {
 					const body = (r.body ?? "").trim().slice(0, 600);
 					if (body || r.state) {
-						lines.push(`- @${r.author?.login ?? "unknown"} [${r.state ?? ""}]: ${body || "(no summary body)"}`);
+						reviewLines.push(`- @${r.author?.login ?? "unknown"} [${r.state ?? ""}]: ${body || "(no summary body)"}`);
 					}
+				}
+				if (reviewLines.length > 0) {
+					lines.push(`\nRecent Reviews:\n${fenceUntrusted("pr-reviews", reviewLines.join("\n"))}`);
 				}
 			}
 
@@ -1221,12 +1230,12 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					const inlineRaw = parsePaginatedJsonArray<RawInlineReviewComment>(inlineRes.stdout);
 					const recentInline = inlineRaw.slice(-20);
 					if (recentInline.length > 0) {
-						lines.push("\nInline Review Comments:");
-						for (const ic of recentInline) {
+						const inlineLines = recentInline.map((ic) => {
 							const loc = ic.path ? `${ic.path}${ic.line ?? ic.original_line ? `:${ic.line ?? ic.original_line}` : ""}` : "(file)";
 							const body = (ic.body ?? "").trim().replace(/\s+/g, " ").slice(0, 500);
-							lines.push(`- @${ic.user?.login ?? "unknown"} on ${loc}: ${body}`);
-						}
+							return `- @${ic.user?.login ?? "unknown"} on ${loc}: ${body}`;
+						});
+						lines.push(`\nInline Review Comments:\n${fenceUntrusted("pr-inline-comments", inlineLines.join("\n"))}`);
 					}
 				} catch {
 					// ignore malformed inline JSON
@@ -1538,26 +1547,98 @@ async function runCmdWithStdin(
 
 const REPO_GUIDELINE_FILES = [".pr-shepherd.md", "AGENTS.md", "CLAUDE.md", ".github/AGENTS.md"] as const;
 
-/** Load repo-local review / coding guidelines from the PR worktree (capped to keep context compact). */
-export async function loadRepoGuidelines(worktreePath: string, maxChars = 10_000): Promise<string | undefined> {
-	if (!worktreePath) return undefined;
+export type LoadRepoGuidelinesOptions = {
+	/** Base branch name (for example `main`). Files are read from `origin/<base>` when that ref exists. */
+	readonly baseRef?: string;
+	readonly maxChars?: number;
+};
+
+function clipGuidelineSections(
+	parts: ReadonlyArray<{ readonly rel: string; readonly text: string }>,
+	maxChars: number,
+): string | undefined {
 	const sections: string[] = [];
 	let total = 0;
-	for (const rel of REPO_GUIDELINE_FILES) {
-		const full = path.join(worktreePath, rel);
+	for (const part of parts) {
+		const text = part.text.trim();
+		if (!text) continue;
+		const remaining = maxChars - total;
+		if (remaining <= 200) break;
+		const clipped = text.length > remaining ? `${text.slice(0, remaining - 30)}\n... [truncated]` : text;
+		sections.push(`### ${part.rel}\n${clipped}`);
+		total += clipped.length;
+	}
+	return sections.length > 0 ? sections.join("\n\n") : undefined;
+}
+
+function baseRevCandidates(baseRef: string): string[] {
+	const trimmed = baseRef.trim().replace(/^refs\/(?:remotes\/origin|heads)\//, "").replace(/^origin\//, "");
+	if (!trimmed || trimmed.startsWith("-") || trimmed.startsWith("/") || trimmed.includes("..")) return [];
+	if (/[\0\s~^:?*[\]\\]/.test(trimmed)) return [];
+	return [`origin/${trimmed}`, trimmed];
+}
+
+async function resolveGuidelineRev(repoPath: string, baseRef: string): Promise<string | undefined> {
+	for (const rev of baseRevCandidates(baseRef)) {
 		try {
-			const text = (await fs.readFile(full, "utf8")).trim();
-			if (!text) continue;
-			const remaining = maxChars - total;
-			if (remaining <= 200) break;
-			const clipped = text.length > remaining ? `${text.slice(0, remaining - 30)}\n... [truncated]` : text;
-			sections.push(`### ${rel}\n${clipped}`);
-			total += clipped.length;
+			const res = await runCmd("git", ["rev-parse", "--verify", "--quiet", `${rev}^{commit}`], repoPath, {
+				allowExitCodes: [0, 1, 128],
+			});
+			if (res.exitCode === 0 && res.stdout.trim()) return rev;
+		} catch {
+			return undefined;
+		}
+	}
+	return undefined;
+}
+
+async function readGitBlob(repoPath: string, rev: string, relPath: string): Promise<string | undefined> {
+	try {
+		const res = await runCmd("git", ["show", `${rev}:${relPath}`], repoPath, { allowExitCodes: [0, 128] });
+		if (res.exitCode !== 0) return undefined;
+		return res.stdout;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Load repository guideline files, capped to keep context compact.
+ * When `baseRef` is set, files are read from `origin/<baseRef>` (or the local base ref), never from the
+ * worktree checkout. PR heads are attacker-controlled; the base branch is not.
+ * Without `baseRef`, files are read from the working tree (legacy direct call).
+ */
+export async function loadRepoGuidelines(
+	worktreePath: string,
+	maxCharsOrOptions: number | LoadRepoGuidelinesOptions = 10_000,
+): Promise<string | undefined> {
+	if (!worktreePath) return undefined;
+	const options: LoadRepoGuidelinesOptions =
+		typeof maxCharsOrOptions === "number" ? { maxChars: maxCharsOrOptions } : maxCharsOrOptions;
+	const maxChars = options.maxChars ?? 10_000;
+	if (!(await pathExists(worktreePath))) return undefined;
+
+	if (options.baseRef) {
+		const rev = await resolveGuidelineRev(worktreePath, options.baseRef);
+		if (!rev) return undefined;
+		const parts: Array<{ rel: string; text: string }> = [];
+		for (const rel of REPO_GUIDELINE_FILES) {
+			const text = await readGitBlob(worktreePath, rev, rel);
+			if (text) parts.push({ rel, text });
+		}
+		return clipGuidelineSections(parts, maxChars);
+	}
+
+	const parts: Array<{ rel: string; text: string }> = [];
+	for (const rel of REPO_GUIDELINE_FILES) {
+		try {
+			const text = await fs.readFile(path.join(worktreePath, rel), "utf8");
+			parts.push({ rel, text });
 		} catch {
 			// File doesn't exist in this repo — skip
 		}
 	}
-	return sections.length > 0 ? sections.join("\n\n") : undefined;
+	return clipGuidelineSections(parts, maxChars);
 }
 
 export async function inspectWorktreeChanges(options: {
