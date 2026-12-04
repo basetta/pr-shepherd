@@ -159,7 +159,7 @@ const RIGHT_HELP_SECTIONS: readonly HelpSection[] = [
 			{ key: "/  n / N", desc: "Search inside active tab (next / prev)" },
 			{ key: "{ / }", desc: "Jump prev / next file, check, or entry" },
 			{ key: "Enter / w", desc: "Answer finding (1), split diff (4), fix CI (5), address (6)", accent: "green" },
-			{ key: "R / d", desc: "Reply on GH (Tab 6) / Status or resolve thread" },
+			{ key: "R / d", desc: "Re-run CI (5), reply GH (6) / Status or resolve" },
 			{ key: "O / ! / D", desc: "Open in editor / Worktree shell / Jump to file diff" },
 			{ key: "y / Y", desc: "Copy finding/comment/draft/URL / Full Markdown" },
 			{ key: "e / v / i / 6", desc: "Edit draft / Diff mode / CI / Comments" },
@@ -184,7 +184,7 @@ const RIGHT_HELP_SECTIONS: readonly HelpSection[] = [
 		title: "SETTINGS & REPOS",
 		entries: [
 			{ key: "m / M", desc: "Model picker (m: global, M: this PR)" },
-			{ key: "T", desc: "Cycle reasoning / thinking level" },
+			{ key: "T / B", desc: "Cycle thinking level / Live budget limits" },
 			{ key: "C / N", desc: "Toggle GH comments / Desktop & bell" },
 			{ key: "p / + / -", desc: "Poll GitHub now / Add or remove repo" },
 		],
@@ -620,6 +620,7 @@ export function renderKeyLegend(
 			...(hasApproval ? [{ key: "x", label: "reject", accent: RED }] : []),
 			{ key: "K", label: "abort", accent: YELLOW },
 			{ key: "M", label: "model" },
+			{ key: "B", label: "budget" },
 			{ key: "?", label: "help" },
 		];
 	} else if (mode === "table") {
@@ -678,6 +679,7 @@ export function renderKeyLegend(
 						: tab === "ci"
 							? [
 									{ key: "i", label: "refresh" },
+									{ key: "R", label: "re-run", accent: YELLOW },
 									{ key: "w", label: "fix CI", accent: GREEN },
 									{ key: "{/}", label: "check" },
 									{ key: "/", label: "find" },

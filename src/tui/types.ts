@@ -55,6 +55,8 @@ export interface InputPromptState {
 		| "rebase-pr"
 		| "confirm-abort"
 		| "confirm-reset"
+		| "confirm-budget-override"
+		| "set-budget"
 		| "batch-steer"
 		| "batch-approve-pr"
 		| "confirm-batch-abort"

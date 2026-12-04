@@ -208,6 +208,11 @@ export const DEFAULT_GIT_NETWORK_TIMEOUT_MS = 120_000;
 
 export type GitHubPrState = "OPEN" | "CLOSED" | "MERGED" | "UNKNOWN";
 
+export interface RerunCiResult {
+	readonly rerunIds: readonly string[];
+	readonly failed: readonly { readonly runId: string; readonly error: string }[];
+}
+
 export interface GitHubAdapter {
 	resolveOwnerRepo(localRepoPath: string): Promise<string>;
 	getViewerLogin?(
@@ -247,6 +252,10 @@ export interface GitHubAdapter {
 		prNumber: number,
 		options?: { readonly includeLogs?: boolean },
 	): Promise<PrCiStatus>;
+	rerunFailedCiJobs?(options: {
+		readonly localRepoPath: string;
+		readonly runIds: readonly string[];
+	}): Promise<RerunCiResult>;
 	getPrComments?(
 		localRepoPath: string,
 		ownerRepo: string,
@@ -837,6 +846,24 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 				checks,
 				fetchedAt,
 			};
+		},
+
+		async rerunFailedCiJobs({ localRepoPath, runIds }): Promise<RerunCiResult> {
+			const uniqueIds = [...new Set(runIds.map((id) => id.trim()).filter((id) => /^\d+$/.test(id)))];
+			const rerunIds: string[] = [];
+			const failed: Array<{ runId: string; error: string }> = [];
+			for (const runId of uniqueIds) {
+				try {
+					await runCmd("gh", ["run", "rerun", runId, "--failed"], localRepoPath);
+					rerunIds.push(runId);
+				} catch (err) {
+					failed.push({
+						runId,
+						error: err instanceof Error ? err.message : String(err),
+					});
+				}
+			}
+			return { rerunIds, failed };
 		},
 
 		async getPrComments(

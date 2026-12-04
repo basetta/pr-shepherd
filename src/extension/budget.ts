@@ -2,15 +2,37 @@ import type { BudgetConfig } from "../config.ts";
 
 export interface BudgetUsageSnapshot {
 	readonly prCostUsd?: number;
+	readonly dailyCostUsd?: number;
 	readonly sessionCostUsd?: number;
 }
 
 export interface BudgetCheckResult {
 	readonly exceeded: boolean;
-	readonly scope?: "session" | "pr";
+	readonly scope?: "session" | "daily" | "pr";
 	readonly currentUsd?: number;
 	readonly limitUsd?: number;
 	readonly reason?: string;
+}
+
+export class BudgetExceededError extends Error {
+	readonly check: BudgetCheckResult;
+
+	constructor(check: BudgetCheckResult, message?: string) {
+		super(
+			message ??
+				`${check.reason ?? "Budget limit reached"}. Press 'B' to adjust limits, override once, or increase [budget] in config.toml.`,
+		);
+		this.name = "BudgetExceededError";
+		this.check = check;
+	}
+}
+
+export function isBudgetExceededError(error: unknown): error is BudgetExceededError {
+	return error instanceof BudgetExceededError || (error instanceof Error && error.name === "BudgetExceededError");
+}
+
+export function utcDayKey(nowMs: number = Date.now()): string {
+	return new Date(nowMs).toISOString().slice(0, 10);
 }
 
 function formatBudgetUsd(value: number): string {
@@ -39,6 +61,22 @@ export function checkBudgetExceeded(
 		};
 	}
 
+	const dailyCost = usage.dailyCostUsd ?? 0;
+	if (
+		typeof budget.maxDailyCost === "number" &&
+		Number.isFinite(budget.maxDailyCost) &&
+		budget.maxDailyCost > 0 &&
+		dailyCost >= budget.maxDailyCost
+	) {
+		return {
+			exceeded: true,
+			scope: "daily",
+			currentUsd: dailyCost,
+			limitUsd: budget.maxDailyCost,
+			reason: `Daily budget reached (${formatBudgetUsd(dailyCost)} / ${formatBudgetUsd(budget.maxDailyCost)} max_daily_cost)`,
+		};
+	}
+
 	const prCost = usage.prCostUsd ?? 0;
 	if (
 		typeof budget.maxCostPerPr === "number" &&
@@ -56,4 +94,81 @@ export function checkBudgetExceeded(
 	}
 
 	return { exceeded: false };
+}
+
+export function formatBudgetInline(budget: BudgetConfig | undefined): string {
+	if (!budget) return "";
+	const parts: string[] = [];
+	if (budget.maxSessionCost !== undefined) parts.push(`session=${budget.maxSessionCost}`);
+	if (budget.maxDailyCost !== undefined) parts.push(`daily=${budget.maxDailyCost}`);
+	if (budget.maxCostPerPr !== undefined) parts.push(`pr=${budget.maxCostPerPr}`);
+	return parts.join(" ");
+}
+
+/**
+ * Parse live budget editor input such as:
+ * - `clear` / `off` / `none` -> `undefined` (clears all caps)
+ * - `session=10 daily=5 pr=1.5` (supports `s=`, `d=`, `p=`, optional `$`, `0`/`off` to clear one field)
+ */
+export function parseBudgetInput(
+	raw: string,
+): { readonly ok: true; readonly budget: BudgetConfig | undefined } | { readonly ok: false; readonly error: string } {
+	const trimmed = raw.trim();
+	if (!trimmed || /^(clear|off|none|unlimited|reset)$/i.test(trimmed)) {
+		return { ok: true, budget: undefined };
+	}
+
+	let maxSessionCost: number | undefined;
+	let maxDailyCost: number | undefined;
+	let maxCostPerPr: number | undefined;
+
+	const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
+	for (const token of tokens) {
+		const eq = token.indexOf("=");
+		if (eq <= 0) {
+			return {
+				ok: false,
+				error: `Invalid token "${token}". Use session=<$>, daily=<$>, pr=<$> (or 'clear').`,
+			};
+		}
+		const key = token.slice(0, eq).trim().toLowerCase();
+		const valStr = token
+			.slice(eq + 1)
+			.trim()
+			.replace(/^\$/, "");
+
+		let parsedVal: number | undefined;
+		if (/^(off|none|clear|unlimited|0(\.0+)?)$/i.test(valStr)) {
+			parsedVal = undefined;
+		} else {
+			const num = Number.parseFloat(valStr);
+			if (!Number.isFinite(num) || num < 0) {
+				return { ok: false, error: `Invalid USD amount "${valStr}" for ${key}.` };
+			}
+			parsedVal = num > 0 ? num : undefined;
+		}
+
+		if (key === "session" || key === "s" || key === "max_session_cost") {
+			maxSessionCost = parsedVal;
+		} else if (key === "daily" || key === "day" || key === "d" || key === "max_daily_cost") {
+			maxDailyCost = parsedVal;
+		} else if (key === "pr" || key === "p" || key === "max_cost_per_pr") {
+			maxCostPerPr = parsedVal;
+		} else {
+			return {
+				ok: false,
+				error: `Unknown budget key "${key}". Use session=, daily=, or pr=.`,
+			};
+		}
+	}
+
+	const next: BudgetConfig | undefined =
+		maxSessionCost !== undefined || maxDailyCost !== undefined || maxCostPerPr !== undefined
+			? {
+					...(maxCostPerPr !== undefined ? { maxCostPerPr } : {}),
+					...(maxDailyCost !== undefined ? { maxDailyCost } : {}),
+					...(maxSessionCost !== undefined ? { maxSessionCost } : {}),
+				}
+			: undefined;
+	return { ok: true, budget: next };
 }

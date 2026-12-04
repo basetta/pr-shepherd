@@ -405,10 +405,11 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 									if (maxConcurrent > 0 && activeWorking >= maxConcurrent) {
 										deferredByConcurrency = true;
 									} else {
+										const activeBudget = typeof options.budget === "function" ? options.budget() : options.budget;
 										const budgetCheck =
-											options.budget && options.getBudgetUsage
+											activeBudget && options.getBudgetUsage
 												? checkBudgetExceeded(
-														options.budget,
+														activeBudget,
 														await options.getBudgetUsage(existing.conversationId, context),
 													)
 												: { exceeded: false };
@@ -492,9 +493,10 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 							continue;
 						}
 
-						if (options.budget && options.getBudgetUsage) {
+						const activeBudget = typeof options.budget === "function" ? options.budget() : options.budget;
+						if (activeBudget && options.getBudgetUsage) {
 							const budgetCheck = checkBudgetExceeded(
-								options.budget,
+								activeBudget,
 								await options.getBudgetUsage(existing?.conversationId, context),
 							);
 							if (budgetCheck.exceeded) {

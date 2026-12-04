@@ -16,7 +16,8 @@ export interface PrShepherdExtensionOptions {
 	readonly investigateCiFailure?: (prKey: string, context: Context) => Promise<void>;
 	readonly maxConcurrentReviews?: number;
 	readonly maxOpenPrs?: number;
-	readonly budget?: BudgetConfig;
+	readonly budget?: BudgetConfig | (() => BudgetConfig | undefined);
+	readonly isBudgetOverridden?: (conversationId: ConversationId) => boolean;
 	readonly getBudgetUsage?: (
 		conversationId: ConversationId | undefined,
 		context: Context,

@@ -119,6 +119,15 @@ export type ShepherdRegistryState = {
 	defaultModel?: ModelRef;
 	thinkingLevel?: ModelThinkingLevel;
 	postComments?: boolean;
+	budget?: {
+		maxCostPerPr?: number;
+		maxDailyCost?: number;
+		maxSessionCost?: number;
+	};
+	dailySpend?: {
+		date: string;
+		baselineSessionCostUsd: number;
+	};
 	pollerTaskId?: TaskId;
 	pollCycle: number;
 	lastPollAt?: number;

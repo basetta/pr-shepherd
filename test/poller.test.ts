@@ -1651,3 +1651,163 @@ test("Phase 6: draft-to-ready auto-review trigger, opt-in auto_investigate_ci, a
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("max_daily_cost rollover, live setBudget/override, and rerunFailedCi", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-daily-rerun-"));
+	try {
+		const { repoPath } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		let currentNow = Date.UTC(2026, 11, 4, 10, 0, 0);
+		const rerunCalls: string[][] = [];
+		let ciMode: "actions-fail" | "external-fail" | "pass" = "actions-fail";
+
+		const adapter: GitHubAdapter = {
+			resolveOwnerRepo: async () => "acme/ci-app",
+			listOpenPrs: async () => [
+				{
+					number: 910,
+					title: "Flaky CI job",
+					author: "dev",
+					url: "https://github.com/acme/ci-app/pull/910",
+					baseRefName: "main",
+					headRefName: "feat/ci",
+					headRefOid: "aaaa1111bbbb2222",
+					isDraft: false,
+					updatedAt: "2026-12-04T10:00:00Z",
+					ciOverall: ciMode === "pass" ? "pass" : "fail",
+					ciFailedCount: ciMode === "pass" ? 0 : 1,
+				},
+			],
+			ensureWorktree: async () => repoPath,
+			getPrDiff: async () => ({ mode: "full", range: "main...HEAD", changedFiles: "README.md", diff: "+ok", truncated: false }),
+			getPrChecksAndComments: async () => "checks",
+			getPrCiStatus: async () => {
+				if (ciMode === "pass") {
+					return {
+						overall: "pass",
+						total: 1,
+						passed: 1,
+						failed: 0,
+						pending: 0,
+						checks: [{ name: "test", bucket: "pass", state: "SUCCESS", runId: "111" }],
+						fetchedAt: currentNow,
+					};
+				}
+				if (ciMode === "external-fail") {
+					return {
+						overall: "fail",
+						total: 1,
+						passed: 0,
+						failed: 1,
+						pending: 0,
+						checks: [{ name: "circleci", bucket: "fail", state: "FAILURE", link: "https://circleci.com/gh/1" }],
+						fetchedAt: currentNow,
+					};
+				}
+				return {
+					overall: "fail",
+					total: 3,
+					passed: 1,
+					failed: 2,
+					pending: 0,
+					checks: [
+						{ name: "test-linux", bucket: "fail", state: "FAILURE", runId: "99001", jobId: "1" },
+						{ name: "test-mac", bucket: "fail", state: "FAILURE", runId: "99001", jobId: "2" },
+						{ name: "lint", bucket: "fail", state: "FAILURE", runId: "99002", jobId: "3" },
+					],
+					fetchedAt: currentNow,
+				};
+			},
+			rerunFailedCiJobs: async ({ runIds }) => {
+				rerunCalls.push([...runIds]);
+				return { rerunIds: [...runIds], failed: [] };
+			},
+			postReview: async () => "ok",
+			pushPrChanges: async ({ baseHeadSha }) => ({ pushedSha: baseHeadSha, committed: false, output: "noop" }),
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "claude-sonnet-4-6" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([
+			fauxAssistantMessage("Initial review complete."),
+			fauxAssistantMessage("Forced override review complete."),
+			fauxAssistantMessage("Next-day review complete."),
+		]);
+
+		const events: string[] = [];
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 60 * 60 * 1000,
+					includeDrafts: false,
+					budget: { maxDailyCost: 0.0001 },
+					model: { provider: "faux", modelId: "claude-sonnet-4-6" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+				now: () => currentNow,
+				onEvent: (msg) => events.push(msg),
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => {
+				const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+				return rows.length === 1 && !rows[0]!.busy;
+			});
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			// 1. Daily budget is now exceeded -> manual reviewPrNow throws BudgetExceededError
+			const dailyStatus = await shepherd.getBudgetStatus("910", BACKGROUND_CONTEXT);
+			assert.equal(dailyStatus.exceeded, true);
+			assert.equal(dailyStatus.scope, "daily");
+			await assert.rejects(
+				() => shepherd.reviewPrNow("910", BACKGROUND_CONTEXT),
+				(err: unknown) => err instanceof Error && err.name === "BudgetExceededError",
+			);
+
+			// 2. One-run override succeeds
+			await shepherd.reviewPrNow("910", BACKGROUND_CONTEXT, { ignoreBudget: true });
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+			assert.equal((await shepherd.getPrDetails("910", BACKGROUND_CONTEXT)).recentMessages.filter((m) => m.role === "assistant").length, 2);
+
+			// 3. UTC midnight rollover resets daily spend to $0 -> normal reviewPrNow succeeds again
+			currentNow = Date.UTC(2026, 11, 5, 1, 0, 0);
+			assert.equal(await shepherd.getDailyCostUsd(BACKGROUND_CONTEXT), 0);
+			await shepherd.reviewPrNow("910", BACKGROUND_CONTEXT);
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+			assert.equal((await shepherd.getPrDetails("910", BACKGROUND_CONTEXT)).recentMessages.filter((m) => m.role === "assistant").length, 3);
+
+			// 4. Live setBudget updates limits and persists
+			const updated = await shepherd.setBudget({ maxSessionCost: 12, maxDailyCost: 4 }, BACKGROUND_CONTEXT);
+			assert.deepEqual(updated, { maxSessionCost: 12, maxDailyCost: 4 });
+			assert.equal((await shepherd.getBudgetStatus("910", BACKGROUND_CONTEXT)).exceeded, false);
+
+			// 5. rerunFailedCi deduplicates GitHub Actions run IDs and marks PR pending
+			const rerunRes = await shepherd.rerunFailedCi("910", BACKGROUND_CONTEXT);
+			assert.deepEqual(rerunCalls, [["99001", "99002"]]);
+			assert.deepEqual(rerunRes.result.rerunIds, ["99001", "99002"]);
+			assert.ok(events.some((e) => e.includes("Re-ran 2 failed GitHub Actions workflow run(s)")));
+			const rowsAfterRerun = await shepherd.listPrs(BACKGROUND_CONTEXT);
+			assert.equal(rowsAfterRerun[0]!.ref.ciOverall, "pending");
+
+			// 6. External-only failed checks & passing checks produce helpful errors
+			ciMode = "external-fail";
+			await assert.rejects(() => shepherd.rerunFailedCi("910", BACKGROUND_CONTEXT), /external checks cannot be re-run/);
+			ciMode = "pass";
+			await assert.rejects(() => shepherd.rerunFailedCi("910", BACKGROUND_CONTEXT), /No failed or cancelled CI checks/);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

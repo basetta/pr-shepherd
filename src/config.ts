@@ -27,6 +27,8 @@ export interface SelectableModel {
 export interface BudgetConfig {
 	/** Maximum cumulative USD spend allowed for a single PR conversation. */
 	readonly maxCostPerPr?: number;
+	/** Maximum cumulative USD spend allowed in a single UTC day. */
+	readonly maxDailyCost?: number;
 	/** Maximum cumulative USD spend allowed across the entire session/DB. */
 	readonly maxSessionCost?: number;
 }
@@ -508,6 +510,12 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		raw.max_cost_per_pr,
 		raw.maxCostPerPr,
 	);
+	const maxDailyCost = pickNumber(
+		budgetTable?.max_daily_cost,
+		budgetTable?.maxDailyCost,
+		raw.max_daily_cost,
+		raw.maxDailyCost,
+	);
 	const maxSessionCost = pickNumber(
 		budgetTable?.max_session_cost,
 		budgetTable?.maxSessionCost,
@@ -515,9 +523,10 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		raw.maxSessionCost,
 	);
 	const budget: BudgetConfig | undefined =
-		maxCostPerPr !== undefined || maxSessionCost !== undefined
+		maxCostPerPr !== undefined || maxDailyCost !== undefined || maxSessionCost !== undefined
 			? {
 					...(maxCostPerPr !== undefined ? { maxCostPerPr } : {}),
+					...(maxDailyCost !== undefined ? { maxDailyCost } : {}),
 					...(maxSessionCost !== undefined ? { maxSessionCost } : {}),
 				}
 			: undefined;
@@ -896,6 +905,9 @@ export function writeStarterConfig(
 		budget?.maxCostPerPr !== undefined
 			? `max_cost_per_pr = ${budget.maxCostPerPr}`
 			: "# max_cost_per_pr = 0.50",
+		budget?.maxDailyCost !== undefined
+			? `max_daily_cost = ${budget.maxDailyCost}`
+			: "# max_daily_cost = 2.50",
 		budget?.maxSessionCost !== undefined
 			? `max_session_cost = ${budget.maxSessionCost}`
 			: "# max_session_cost = 5.00",
@@ -1097,6 +1109,7 @@ export function parseCliConfig(
 		typeof file.maxOpenPrs === "number" && file.maxOpenPrs > 0 ? Math.floor(file.maxOpenPrs) : 200,
 	);
 	let maxCostPerPr = parseOptionalPositiveFloat(env.PR_SHEPHERD_MAX_COST_PER_PR) ?? file.budget?.maxCostPerPr;
+	let maxDailyCost = parseOptionalPositiveFloat(env.PR_SHEPHERD_MAX_DAILY_COST) ?? file.budget?.maxDailyCost;
 	let maxSessionCost = parseOptionalPositiveFloat(env.PR_SHEPHERD_MAX_SESSION_COST) ?? file.budget?.maxSessionCost;
 	let autoReviewFilter: boolean | undefined = file.filters?.autoReview;
 	const envAutoReview = parseOptionalBool(env.PR_SHEPHERD_AUTO_REVIEW);
@@ -1179,6 +1192,10 @@ export function parseCliConfig(
 			const next = argv[++i];
 			const parsed = parseOptionalPositiveFloat(next);
 			if (parsed !== undefined) maxCostPerPr = parsed;
+		} else if (arg === "--max-daily-cost") {
+			const next = argv[++i];
+			const parsed = parseOptionalPositiveFloat(next);
+			if (parsed !== undefined) maxDailyCost = parsed;
 		} else if (arg === "--max-session-cost") {
 			const next = argv[++i];
 			const parsed = parseOptionalPositiveFloat(next);
@@ -1223,9 +1240,10 @@ export function parseCliConfig(
 	}
 
 	const budget: BudgetConfig | undefined =
-		maxCostPerPr !== undefined || maxSessionCost !== undefined
+		maxCostPerPr !== undefined || maxDailyCost !== undefined || maxSessionCost !== undefined
 			? {
 					...(maxCostPerPr !== undefined ? { maxCostPerPr } : {}),
+					...(maxDailyCost !== undefined ? { maxDailyCost } : {}),
 					...(maxSessionCost !== undefined ? { maxSessionCost } : {}),
 				}
 			: undefined;

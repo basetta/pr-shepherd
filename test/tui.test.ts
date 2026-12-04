@@ -3,6 +3,8 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import type { Models } from "@earendil-works/pi-ai";
 import type { ConversationId, ModelRef, TaskId } from "@earendil-works/pi-durable";
+import type { BudgetConfig } from "../src/config.ts";
+import { BudgetExceededError } from "../src/extension.ts";
 import type { LoadedPiConfig } from "../src/pi-models.ts";
 import type { AgentActivity, AgentRunRow, AgentsOverview, PendingApproval, PrShepherd, PrSummaryRow } from "../src/shepherd.ts";
 import type { PrFinding, PrState, TrackedPrRef } from "../src/state.ts";
@@ -2894,6 +2896,186 @@ test("Phase 5: multi-select Space/A batch workflows in PR table and [budget] dis
 		{ key: r1.ref.key, msg: "focus on security" },
 		{ key: r2.ref.key, msg: "focus on security" },
 	]);
+
+	fakeInput.write("\x03");
+	await tuiPromise;
+});
+
+test("TUI live budget override (r -> y), B live budget editor, Today daily cap, and 5:CI R re-run failed Actions", async () => {
+	const r1Ref = makePrRef({
+		ownerRepo: "acme/web",
+		key: "acme/web#920",
+		number: 920,
+		title: "CI & budget test PR",
+		ciOverall: "fail",
+		ciFailedCount: 1,
+		ciFailedNames: ["unit-tests"],
+	});
+	const r1 = makePrRow(r1Ref, { state: makePrState(r1Ref, { status: "reviewed" }) });
+	let activeBudget: BudgetConfig | undefined = { maxSessionCost: 1.0, maxDailyCost: 0.5, maxCostPerPr: 0.25 };
+	const reviewCalls: Array<{ key: string; ignoreBudget: boolean }> = [];
+	const rerunKeys: string[] = [];
+
+	const agentsOverview: AgentsOverview = {
+		agents: [],
+		sessionUsage: {
+			inputTokens: 1000,
+			outputTokens: 500,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			totalTokens: 1500,
+			totalCost: 0.6,
+			byModel: [],
+		},
+		dailyCostUsd: 0.55,
+		workingCount: 0,
+		awaitingApprovalCount: 0,
+		maxConcurrentReviews: 3,
+		budget: activeBudget,
+		polling: false,
+	};
+
+	// Verify renderAgentsPane renders Today:$0.55/$0.50 daily cap
+	const agentLines = renderAgentsPane(
+		agentsOverview,
+		[],
+		0,
+		0,
+		"all",
+		DEFAULT_MODEL,
+		new Map(),
+		"⠋",
+		Date.now(),
+		130,
+		16,
+		() => {},
+	);
+	assert.match(stripAnsi(agentLines[0] ?? ""), /Today:\$0\.5500\/\$0\.5000/);
+
+	const fakeInput = new PassThrough() as PassThrough & { isTTY?: boolean; setRawMode?: (m: boolean) => void };
+	fakeInput.isTTY = true;
+	fakeInput.setRawMode = () => {};
+	const frames: string[] = [];
+	const fakeOutput = new PassThrough() as PassThrough & { isTTY?: boolean; columns?: number; rows?: number };
+	fakeOutput.isTTY = true;
+	fakeOutput.columns = 120;
+	fakeOutput.rows = 30;
+	fakeOutput.on("data", (chunk) => frames.push(chunk.toString("utf8")));
+	const inertWatch = () => ({ value: { docs: {}, tasks: {} }, start() {}, async stop() {} });
+
+	const fakeShepherd = {
+		harness: { watchDoc: async () => inertWatch(), watchTaskGraph: async () => inertWatch() },
+		getDefaultModel: () => DEFAULT_MODEL,
+		getThinkingLevel: () => undefined,
+		setThinkingLevel: async () => {},
+		getPostComments: () => false,
+		getBudget: () => activeBudget,
+		setBudget: async (next: BudgetConfig | undefined) => {
+			activeBudget = next;
+			return activeBudget;
+		},
+		getTuiSnapshot: async () => ({
+			rows: [r1],
+			repos: [{ ownerRepo: "acme/web", localPath: "/tmp/web", addedAt: Date.now() }],
+			approvals: [],
+			activity: {
+				workingCount: 0,
+				awaitingApprovalCount: 0,
+				maxConcurrentReviews: 3,
+				polling: false,
+				workingConversationIds: new Set<ConversationId>(),
+				workingAgents: [],
+			},
+			overview: { ...agentsOverview, budget: activeBudget },
+		}),
+		getPrDetails: async () => ({
+			ref: r1.ref,
+			state: r1.state,
+			findings: [],
+			recentMessages: [],
+			ciStatus: {
+				overall: "fail",
+				total: 1,
+				passed: 0,
+				failed: 1,
+				pending: 0,
+				checks: [{ name: "unit-tests", bucket: "fail", state: "FAILURE", runId: "55555" }],
+				fetchedAt: Date.now(),
+			},
+		}),
+		getPrCiStatus: async () => ({
+			ref: r1.ref,
+			ciStatus: {
+				overall: "fail",
+				total: 1,
+				passed: 0,
+				failed: 1,
+				pending: 0,
+				checks: [{ name: "unit-tests", bucket: "fail", state: "FAILURE", runId: "55555" }],
+				fetchedAt: Date.now(),
+			},
+		}),
+		rerunFailedCi: async (prKey: string) => {
+			rerunKeys.push(prKey);
+			return { ref: r1.ref, result: { rerunIds: ["55555"], failed: [] }, checkNames: ["unit-tests"] };
+		},
+		reviewPrNow: async (prKey: string, _ctx: unknown, opts?: { readonly ignoreBudget?: boolean }) => {
+			reviewCalls.push({ key: prKey, ignoreBudget: Boolean(opts?.ignoreBudget) });
+			if (!opts?.ignoreBudget) {
+				throw new BudgetExceededError({
+					exceeded: true,
+					scope: "daily",
+					currentUsd: 0.55,
+					limitUsd: 0.5,
+					reason: "Daily budget reached ($0.55 / $0.50 max_daily_cost)",
+				});
+			}
+			return r1.ref;
+		},
+	} as unknown as PrShepherd;
+
+	const tuiPromise = runInteractiveTui({
+		shepherd: fakeShepherd,
+		models: { getModels: () => [], getModel: () => undefined, getAvailable: async () => [] } as unknown as Models,
+		piConfig: { agentDir: "/tmp", loadedProviders: [], authProviders: [], enabledModels: [] } as LoadedPiConfig,
+		currentModel: () => DEFAULT_MODEL,
+		onModelChanged: () => {},
+		input: fakeInput as unknown as NodeJS.ReadStream,
+		output: fakeOutput as unknown as NodeJS.WriteStream,
+	});
+
+	await new Promise((r) => setTimeout(r, 60));
+	// Header shows daily over-budget warning
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /⚠ day \$0\.5500\/\$0\.5000/);
+
+	// 1. Pressing 'r' hits BudgetExceededError -> shows [y/N] override confirm -> pressing 'y' forces review
+	fakeInput.write("r");
+	await new Promise((r) => setTimeout(r, 60));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /force review acme\/web#920 anyway\?/);
+	fakeInput.write("y");
+	await new Promise((r) => setTimeout(r, 80));
+	assert.deepEqual(reviewCalls, [
+		{ key: r1.ref.key, ignoreBudget: false },
+		{ key: r1.ref.key, ignoreBudget: true },
+	]);
+
+	// 2. Pressing 'B' opens live budget editor; Ctrl+U clears and we set new limits
+	fakeInput.write("B");
+	await new Promise((r) => setTimeout(r, 40));
+	fakeInput.write("\x15session=8 daily=3\r");
+	await new Promise((r) => setTimeout(r, 80));
+	assert.deepEqual(activeBudget, { maxSessionCost: 8, maxDailyCost: 3 });
+
+	// 3. Enter detail view -> '5' for 5:CI -> 'R' triggers rerunFailedCi
+	fakeInput.write("\r");
+	await new Promise((r) => setTimeout(r, 60));
+	fakeInput.write("5");
+	await new Promise((r) => setTimeout(r, 60));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /'R': re-run failed/);
+	fakeInput.write("R");
+	await new Promise((r) => setTimeout(r, 80));
+	assert.deepEqual(rerunKeys, [r1.ref.key]);
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Re-ran 1 failed GitHub Actions workflow run/);
 
 	fakeInput.write("\x03");
 	await tuiPromise;

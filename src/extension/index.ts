@@ -14,7 +14,16 @@ import { buildPrContextSection, buildReviewRubric } from "./prompts.ts";
 import { createPrShepherdTools } from "./tools.ts";
 import type { PrShepherdExtensionOptions } from "./types.ts";
 
-export { checkBudgetExceeded, type BudgetCheckResult, type BudgetUsageSnapshot } from "./budget.ts";
+export {
+	BudgetExceededError,
+	checkBudgetExceeded,
+	formatBudgetInline,
+	isBudgetExceededError,
+	parseBudgetInput,
+	utcDayKey,
+	type BudgetCheckResult,
+	type BudgetUsageSnapshot,
+} from "./budget.ts";
 export { isPrApprovedOnGitHub, shouldAutoReviewPr } from "./filters.ts";
 export { checkBlockedBashCommand, isDirectGitPushCommand } from "./guards.ts";
 export { buildPrContextSection, buildReviewPrompt, buildReviewRubric } from "./prompts.ts";
@@ -49,9 +58,15 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 		hooks: [
 			hook(ToolTask, {
 				beforeTool: async (call, api, context) => {
-					if (call.name !== "record_findings" && options.budget && options.getBudgetUsage) {
+					const activeBudget = typeof options.budget === "function" ? options.budget() : options.budget;
+					if (
+						call.name !== "record_findings" &&
+						activeBudget &&
+						options.getBudgetUsage &&
+						!options.isBudgetOverridden?.(api.conversationId)
+					) {
 						const budgetCheck = checkBudgetExceeded(
-							options.budget,
+							activeBudget,
 							await options.getBudgetUsage(api.conversationId, context),
 						);
 						if (budgetCheck.exceeded) {

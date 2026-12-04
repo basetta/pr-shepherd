@@ -16,6 +16,7 @@ import type {
 	TaskGraphWatch,
 } from "@earendil-works/pi-durable";
 import { collectAvailableModels, type SelectableModel } from "../config.ts";
+import { formatBudgetInline, isBudgetExceededError, parseBudgetInput } from "../extension.ts";
 import { formatApprovalMarkdown, formatFindingMarkdown } from "../export.ts";
 import {
 	buildEditorInvocation,
@@ -873,16 +874,27 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				? ` ${YELLOW}${BOLD}◆ ${pendingApprovals.length} approval${pendingApprovals.length === 1 ? "" : "s"}${RESET}${BG_HEADER}`
 				: "";
 		const sessionCost = agentsOverview.sessionUsage.totalCost;
+		const dailyCost = agentsOverview.dailyCostUsd ?? 0;
 		const sessionCap = agentsOverview.budget?.maxSessionCost;
+		const dailyCap = agentsOverview.budget?.maxDailyCost;
+		const sessOver = Boolean(sessionCap && sessionCost >= sessionCap);
+		const dailyOver = Boolean(dailyCap && dailyCost >= dailyCap);
+		const sessNear = Boolean(sessionCap && sessionCost >= sessionCap * 0.8);
+		const dailyNear = Boolean(dailyCap && dailyCost >= dailyCap * 0.8);
 		const costColor =
-			sessionCap && sessionCost >= sessionCap
+			sessOver || dailyOver
 				? `${RED}${BOLD}`
-				: sessionCap && sessionCost >= sessionCap * 0.8
+				: sessNear || dailyNear
 					? `${YELLOW}${BOLD}`
 					: GREEN;
-		const costText = sessionCap
-			? `${sessionCost >= sessionCap ? "⚠ " : ""}${formatCost(sessionCost)}/${formatCost(sessionCap)}`
-			: formatCost(sessionCost);
+		const costText =
+			dailyOver && dailyCap
+				? `⚠ day ${formatCost(dailyCost)}/${formatCost(dailyCap)}`
+				: sessionCap
+					? `${sessOver ? "⚠ " : ""}${formatCost(sessionCost)}/${formatCost(sessionCap)}`
+					: dailyCap
+						? `day ${formatCost(dailyCost)}/${formatCost(dailyCap)}`
+						: formatCost(sessionCost);
 		const costBadge = ` ${costColor}${costText}${RESET}${BG_HEADER}`;
 		const curThinking = options.shepherd.getThinkingLevel();
 		const thinkingBadge = curThinking ? ` ${CYAN}thinking:${curThinking}${RESET}${BG_HEADER}` : "";
@@ -1289,6 +1301,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			const isConfirm =
 				promptState.kind === "confirm-abort" ||
 				promptState.kind === "confirm-reset" ||
+				promptState.kind === "confirm-budget-override" ||
 				promptState.kind === "confirm-batch-abort" ||
 				promptState.kind === "confirm-batch-rebase";
 			if (isConfirm) {
@@ -1433,6 +1446,42 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				const errMsg = `${RED}Error: ${err instanceof Error ? err.message : String(err)}${RESET}`;
 				statusMessage = errMsg;
 				recordLocalEvent(errMsg);
+			})
+			.finally(() => {
+				busyAction = false;
+				syncActivityTimers();
+				void refreshData();
+			});
+	};
+
+	const startPrReview = (targetKey: string, label: string, successVerb = "Queued review") => {
+		busyAction = true;
+		statusMessage = label;
+		syncActivityTimers();
+		render();
+		void options.shepherd
+			.reviewPrNow(targetKey, BACKGROUND_CONTEXT)
+			.then((ref) => {
+				const msg = `${CYAN}${successVerb} for ${ref.key} @ ${ref.headSha.slice(0, 8)}.${RESET}`;
+				statusMessage = msg;
+				recordLocalEvent(msg);
+			})
+			.catch((err) => {
+				if (isBudgetExceededError(err)) {
+					const reason = err.check.reason ?? "Budget limit reached";
+					promptState = {
+						kind: "confirm-budget-override",
+						label: `${reason} — force review ${targetKey} anyway?`,
+						targetPrKey: targetKey,
+						value: "",
+					};
+					statusMessage = `${YELLOW}${reason}. Press y to override once, or B to adjust limits.${RESET}`;
+					recordLocalEvent(`Budget guardrail paused manual review for ${targetKey}: ${reason}`);
+				} else {
+					const errMsg = `${RED}Error: ${err instanceof Error ? err.message : String(err)}${RESET}`;
+					statusMessage = errMsg;
+					recordLocalEvent(errMsg);
+				}
 			})
 			.finally(() => {
 				busyAction = false;
@@ -1685,7 +1734,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			state.kind !== "batch-approve-pr" &&
 			state.kind !== "close-pr" &&
 			state.kind !== "merge-pr" &&
-			state.kind !== "rebase-pr"
+			state.kind !== "rebase-pr" &&
+			state.kind !== "set-budget"
 		) {
 			statusMessage = "Cancelled (empty input).";
 			render();
@@ -1803,6 +1853,31 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			runAsyncAction(`Resetting local worktree changes on ${state.targetPrKey}...`, async () => {
 				const ref = await options.shepherd.resetPrWorktree(state.targetPrKey!, BACKGROUND_CONTEXT);
 				return `${YELLOW}Discarded uncommitted worktree changes on ${ref.key}.${RESET}`;
+			});
+		} else if (state.kind === "confirm-budget-override" && state.targetPrKey) {
+			if (!/^y(es)?$/i.test(text)) {
+				statusMessage = "Cancelled review (budget cap kept).";
+				render();
+				return;
+			}
+			const targetKey = state.targetPrKey;
+			runAsyncAction(`Force-starting review for ${targetKey} (budget override)...`, async () => {
+				const ref = await options.shepherd.reviewPrNow(targetKey, BACKGROUND_CONTEXT, { ignoreBudget: true });
+				return `${YELLOW}Queued review for ${ref.key} @ ${ref.headSha.slice(0, 8)} (budget overridden for this run).${RESET}`;
+			});
+		} else if (state.kind === "set-budget") {
+			const parsed = parseBudgetInput(text);
+			if (!parsed.ok) {
+				statusMessage = `${RED}${parsed.error}${RESET}`;
+				render();
+				return;
+			}
+			runAsyncAction("Updating live budget limits...", async () => {
+				const updated = await options.shepherd.setBudget(parsed.budget, BACKGROUND_CONTEXT);
+				if (!updated) {
+					return `${YELLOW}Budget limits cleared (unlimited spend; persisted in SQLite).${RESET}`;
+				}
+				return `${GREEN}Budget updated: ${formatBudgetInline(updated)} (live & persisted in SQLite).${RESET}`;
 			});
 		} else if (state.kind === "answer-finding" && state.targetPrKey && state.targetFindingId) {
 			runAsyncAction(`Starting agent on ${state.targetFindingId} (${state.targetPrKey})...`, async () => {
@@ -1969,6 +2044,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					const isConfirmPrompt =
 						promptState.kind === "confirm-abort" ||
 						promptState.kind === "confirm-reset" ||
+						promptState.kind === "confirm-budget-override" ||
 						promptState.kind === "confirm-batch-abort" ||
 						promptState.kind === "confirm-batch-rebase";
 					if (isConfirmPrompt) {
@@ -2341,6 +2417,17 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					);
 					return;
 				}
+				if (str === "B") {
+					const currentSpec = formatBudgetInline(options.shepherd.getBudget());
+					promptState = {
+						kind: "set-budget",
+						label: "Budget caps USD (session=<$> daily=<$> pr=<$> or 'clear')",
+						value: currentSpec,
+						cursor: currentSpec.length,
+					};
+					render();
+					return;
+				}
 				if (str === "C") {
 					const nextEnabled = !options.shepherd.getPostComments();
 					runAsyncAction(
@@ -2502,11 +2589,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							textScrollOffset = 0;
 							void ensurePrWatch(ag.prKey);
 							if (shouldStartReview) {
-								const targetKey = ag.prKey;
-								runAsyncAction(`Starting review for ${targetKey}...`, async () => {
-									const ref = await options.shepherd.reviewPrNow(targetKey, BACKGROUND_CONTEXT);
-									return `${CYAN}Started review for ${ref.key} @ ${ref.headSha.slice(0, 8)}.${RESET}`;
-								});
+								startPrReview(ag.prKey, `Starting review for ${ag.prKey}...`, "Started review");
 							} else {
 								render();
 							}
@@ -2747,11 +2830,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						}
 						void ensurePrWatch(current.ref.key);
 						if (shouldStartReview) {
-							const targetKey = current.ref.key;
-							runAsyncAction(`Starting review for ${targetKey}...`, async () => {
-								const ref = await options.shepherd.reviewPrNow(targetKey, BACKGROUND_CONTEXT);
-								return `${CYAN}Started review for ${ref.key} @ ${ref.headSha.slice(0, 8)}.${RESET}`;
-							});
+							startPrReview(current.ref.key, `Starting review for ${current.ref.key}...`, "Started review");
 						} else {
 							render();
 						}
@@ -2977,6 +3056,18 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						runAsyncAction(`Sending failing CI logs on ${current.ref.key} to agent...`, async () => {
 							const res = await options.shepherd.investigateCiFailure(current.ref.key, BACKGROUND_CONTEXT);
 							return `${CYAN}Agent started investigating CI failure on ${res.ref.key} (${res.mode}).${RESET}`;
+						});
+						return;
+					}
+					if (str === "R" && detailTab === "ci" && current) {
+						runAsyncAction(`Re-running failed GitHub Actions jobs on ${current.ref.key}...`, async () => {
+							const res = await options.shepherd.rerunFailedCi(current.ref.key, BACKGROUND_CONTEXT);
+							if (res.result.rerunIds.length === 0 && res.result.failed.length > 0) {
+								throw new Error(res.result.failed[0]!.error);
+							}
+							const failedPart =
+								res.result.failed.length > 0 ? ` (${res.result.failed.length} failed to trigger)` : "";
+							return `${GREEN}Re-ran ${res.result.rerunIds.length} failed GitHub Actions workflow run(s) on ${res.ref.key}${failedPart}.${RESET}`;
 						});
 						return;
 					}
@@ -3553,10 +3644,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					return;
 				}
 				if (str === "r") {
-					runAsyncAction(`Submitting review for ${current.ref.key}...`, async () => {
-						const ref = await options.shepherd.reviewPrNow(current.ref.key, BACKGROUND_CONTEXT);
-						return `${CYAN}Queued review for ${ref.key} @ ${ref.headSha.slice(0, 8)}.${RESET}`;
-					});
+					startPrReview(current.ref.key, `Submitting review for ${current.ref.key}...`, "Queued review");
 					return;
 				}
 				if (str === "s") {

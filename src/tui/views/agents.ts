@@ -82,18 +82,29 @@ export function renderAgentsPane(
 	];
 	const budget = overview.budget;
 	const sessCap = budget?.maxSessionCost;
+	const dailyCap = budget?.maxDailyCost;
 	const prCap = budget?.maxCostPerPr;
+	const dailyCost = overview.dailyCostUsd ?? 0;
 	const sessColor =
 		sessCap && sess.totalCost >= sessCap
 			? RED
 			: sessCap && sess.totalCost >= sessCap * 0.8
 				? YELLOW
 				: GREEN;
+	const dailyColor =
+		dailyCap && dailyCost >= dailyCap
+			? RED
+			: dailyCap && dailyCost >= dailyCap * 0.8
+				? YELLOW
+				: CYAN;
 	const sessCapPart = sessCap ? `/${formatCost(sessCap)}` : "";
+	const dailyPart = dailyCap
+		? ` ${DIM}·${RESET} ${dailyColor}Today:${formatCost(dailyCost)}/${formatCost(dailyCap)}${RESET}`
+		: "";
 	const prCapPart = prCap ? ` ${DIM}· cap ${formatCost(prCap)}/PR${RESET}` : "";
 	lines.push(
 		truncateAnsi(
-			` ${BOLD}Agents & Cost${RESET}   ${filterChip}   ${slotSummaryParts.join(` ${DIM}·${RESET} `)}   ${sessColor}${BOLD}Total: ${formatCost(sess.totalCost)}${sessCapPart}${RESET}${prCapPart} ${DIM}(${formatTokens(sess.totalTokens)} tok: in ${formatTokens(sess.inputTokens)} / out ${formatTokens(sess.outputTokens)}${sess.cacheReadTokens > 0 ? ` / cache ${formatTokens(sess.cacheReadTokens)}` : ""})${RESET}`,
+			` ${BOLD}Agents & Cost${RESET}   ${filterChip}   ${slotSummaryParts.join(` ${DIM}·${RESET} `)}   ${sessColor}${BOLD}Total: ${formatCost(sess.totalCost)}${sessCapPart}${RESET}${dailyPart}${prCapPart} ${DIM}(${formatTokens(sess.totalTokens)} tok: in ${formatTokens(sess.inputTokens)} / out ${formatTokens(sess.outputTokens)}${sess.cacheReadTokens > 0 ? ` / cache ${formatTokens(sess.cacheReadTokens)}` : ""})${RESET}`,
 			cols,
 		),
 	);

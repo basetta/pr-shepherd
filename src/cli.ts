@@ -13,6 +13,7 @@ import {
 	loadShepherdRuntimeConfig,
 	writeStarterConfig,
 } from "./config.ts";
+import { formatBudgetInline, parseBudgetInput } from "./extension.ts";
 import { VALID_THINKING_LEVELS, type LoadedPiConfig } from "./pi-models.ts";
 import { formatPreflightReport, runStartupPreflight } from "./preflight.ts";
 import { extractAssistantText, PrShepherd } from "./shepherd.ts";
@@ -60,6 +61,7 @@ Options:
   --model <provider>/<id>    Override default model
   --thinking <level>         Set reasoning effort (off|minimal|low|medium|high|xhigh|max)
   --max-cost-per-pr <usd>    Cap cumulative USD spend per PR conversation
+  --max-daily-cost <usd>     Cap cumulative USD spend per UTC day
   --max-session-cost <usd>   Cap cumulative USD spend across the session
   --auto-investigate-ci      Auto-steer PR agent with failure logs when CI fails (opt-in)
   --pi-agent-dir <dir>       Directory containing Pi settings.json/models.json/auth.json
@@ -78,6 +80,7 @@ const VALUE_FLAGS = new Set([
 	"--max-concurrency",
 	"--max-open-prs",
 	"--max-cost-per-pr",
+	"--max-daily-cost",
 	"--max-session-cost",
 	"--pi-agent-dir",
 	"--thinking",
@@ -616,13 +619,14 @@ async function runRepl(options: {
 							if (shepherd.config.autoInvestigateCi) {
 								console.log(`  autoInvestigateCi: true`);
 							}
-							if (shepherd.config.budget) {
-								const b = shepherd.config.budget;
+							const activeBudget = shepherd.getBudget();
+							if (activeBudget) {
 								const parts = [
-									...(b.maxCostPerPr !== undefined ? [`max_cost_per_pr=$${b.maxCostPerPr.toFixed(2)}`] : []),
-									...(b.maxSessionCost !== undefined ? [`max_session_cost=$${b.maxSessionCost.toFixed(2)}`] : []),
+									...(activeBudget.maxCostPerPr !== undefined ? [`max_cost_per_pr=$${activeBudget.maxCostPerPr.toFixed(2)}`] : []),
+									...(activeBudget.maxDailyCost !== undefined ? [`max_daily_cost=$${activeBudget.maxDailyCost.toFixed(2)}`] : []),
+									...(activeBudget.maxSessionCost !== undefined ? [`max_session_cost=$${activeBudget.maxSessionCost.toFixed(2)}`] : []),
 								];
-								if (parts.length > 0) console.log(`  budget: ${parts.join(", ")}`);
+								if (parts.length > 0) console.log(`  budget:               ${parts.join(", ")}`);
 							}
 							console.log(`  includeDrafts:        ${shepherd.config.includeDrafts}`);
 							console.log(`  notify:               ${Boolean(shepherd.config.notify)}`);
@@ -1029,6 +1033,50 @@ async function runRepl(options: {
 						}
 						const res = await shepherd.investigateCiFailure(id, BACKGROUND_CONTEXT);
 						console.log(`${GREEN}Sent failing CI logs to agent on ${res.ref.key} (${res.mode}).${RESET}`);
+						break;
+					}
+					case "rerun-ci": {
+						const id = rest[0];
+						if (!id) {
+							console.log("Usage: rerun-ci <pr-number|owner/repo#number>");
+							break;
+						}
+						const res = await shepherd.rerunFailedCi(id, BACKGROUND_CONTEXT);
+						if (res.result.rerunIds.length === 0 && res.result.failed.length > 0) {
+							console.log(`${RED}Failed to re-run CI on ${res.ref.key}: ${res.result.failed[0]!.error}${RESET}`);
+						} else {
+							const failedPart =
+								res.result.failed.length > 0 ? ` (${res.result.failed.length} failed to trigger)` : "";
+							console.log(
+								`${GREEN}Re-ran ${res.result.rerunIds.length} failed GitHub Actions workflow run(s) on ${res.ref.key}${failedPart}.${RESET}`,
+							);
+						}
+						break;
+					}
+					case "budget": {
+						if (rest.length === 0) {
+							const cur = shepherd.getBudget();
+							const dailyCost = await shepherd.getDailyCostUsd(BACKGROUND_CONTEXT);
+							const status = await shepherd.getBudgetStatus(undefined, BACKGROUND_CONTEXT);
+							console.log(
+								`${BOLD}Budget:${RESET} ${cur ? formatBudgetInline(cur) : "(unlimited)"}   ${DIM}today: $${dailyCost.toFixed(4)}${RESET}`,
+							);
+							if (status.exceeded) {
+								console.log(`  ${RED}${status.reason}${RESET}`);
+							}
+							break;
+						}
+						const parsed = parseBudgetInput(rest.join(" "));
+						if (!parsed.ok) {
+							console.log(`${RED}${parsed.error}${RESET}`);
+							break;
+						}
+						const updated = await shepherd.setBudget(parsed.budget, BACKGROUND_CONTEXT);
+						console.log(
+							updated
+								? `${GREEN}Budget updated: ${formatBudgetInline(updated)} (persisted in SQLite).${RESET}`
+								: `${YELLOW}Budget limits cleared (unlimited spend; persisted in SQLite).${RESET}`,
+						);
 						break;
 					}
 					case "comments": {
@@ -1521,6 +1569,7 @@ ${BOLD}Commands:${RESET}
   reset <pr>                     Discard uncommitted local edits in a PR worktree
   diff / changes <pr>            Show code changes / git diff made by the agent in the PR worktree
   ci / checks <pr>               Show CI status and failing job log excerpts for a PR
+  rerun-ci <pr>                  Re-run failed GitHub Actions workflow jobs for a PR
   fix-ci <pr>                    Send failing CI logs to the PR agent to diagnose and fix
   comments <pr>                  Show GitHub PR conversation comments, reviews, and inline threads
   export <pr> [file.md]          Export PR findings, Q&A, and approval draft as Markdown
@@ -1538,6 +1587,7 @@ ${BOLD}Commands:${RESET}
   models [filter]                List available models (proxy, OAuth, and env-keyed providers)
   model [pr] <provider>/<id>     Show or switch model globally (persisted) or for a single PR
   thinking [level|default]       Show or set reasoning effort (off|minimal|low|medium|high|xhigh|max|default)
+  budget [session=N daily=N pr=N|clear] Show or live-update USD spend caps (persisted in SQLite)
   config [comments on|off|init]  Show config & sources, toggle PR commenting, or write starter config.toml
   gc / prune-worktrees           Remove orphaned PR worktrees and run git worktree prune
   tasks                          Inspect live durable tasks (poller, runs, parked approvals)

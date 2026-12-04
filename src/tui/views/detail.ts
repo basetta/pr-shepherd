@@ -694,7 +694,7 @@ export function renderDetailPane(
 			ciLines.push(`${overallBadge}  ${DIM}fetched ${fetchedStr}${RESET}`);
 			ciLines.push(
 				ci.failed > 0
-					? `${DIM}'i': refresh   ${CYAN}${BOLD}'w'${RESET}${DIM}: fix CI   {/}: prev/next check   '/': search   PgUp/PgDn: scroll${RESET}`
+					? `${DIM}'i': refresh   ${YELLOW}${BOLD}'R'${RESET}${DIM}: re-run failed   ${CYAN}${BOLD}'w'${RESET}${DIM}: fix CI   {/}: prev/next check   '/': search   PgUp/PgDn: scroll${RESET}`
 					: `${DIM}'i': refresh   {/}: prev/next check   '/': search${RESET}`,
 			);
 			if (ci.error) ciLines.push(`${YELLOW}${ci.error}${RESET}`);

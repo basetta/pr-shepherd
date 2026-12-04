@@ -159,6 +159,7 @@ ignore_labels = ["wip", "do-not-review"]
 # Optional cost guardrails (USD) — skips auto-reviews & stops tool loops when reached
 [budget]
 max_cost_per_pr = 0.50
+max_daily_cost = 2.50
 max_session_cost = 5.00
 
 # Optional: automatically steer the PR agent with failure logs when CI fails (default: false)
@@ -196,11 +197,11 @@ max_tokens = 16384
 
 ### Budget & Cost Calculation
 
-When `[budget]` is configured (`max_cost_per_pr` / `max_session_cost`, or `--max-cost-per-pr` / `--max-session-cost`):
+When `[budget]` is configured (`max_cost_per_pr` / `max_daily_cost` / `max_session_cost`, or `--max-cost-per-pr` / `--max-daily-cost` / `--max-session-cost`):
 
-- **Scope**: `max_cost_per_pr` caps cumulative USD spend on a single PR conversation; `max_session_cost` caps cumulative USD spend across all conversations stored in the SQLite database.
+- **Scope**: `max_cost_per_pr` caps cumulative USD spend on a single PR conversation; `max_daily_cost` caps spend in the current UTC day (auto-rolling at UTC midnight); `max_session_cost` caps cumulative USD spend across all conversations stored in the SQLite database.
 - **How USD cost is calculated**: Each model turn records input, output, cache-read, and cache-write token counts in SQLite (`UsageDoc`). Cost uses `pi-ai`'s configured provider/model pricing first (including any custom `cost = { input, output, cache_read, cache_write }` per 1M tokens under `[providers.*.models]`). For proxies that report `$0` cost, `pr-shepherd` automatically estimates USD spend from token counts using per-1M-token family defaults (Claude Opus `$15/$75`, Sonnet `$3/$15`, Haiku `$0.80/$4`, GPT `$2.50/$10`, GPT mini/nano `$0.40/$1.60`, Gemini `$1.25/$10`, Flash `$0.30/$2.50`, DeepSeek `$0.27/$1.10`). Unknown custom model names without configured `cost` report `$0`.
-- **Enforcement**: Checked before poller auto-reviews (excess PRs stay tracked as `queued`), before manual reviews, and before each tool call (`beforeTool`, still allowing `record_findings` so an in-flight agent can save findings and wrap up). Because checks run between turns/tool calls, spend can slightly overshoot a cap by up to one in-flight turn.
+- **Enforcement & live override**: Checked before poller auto-reviews (excess PRs stay tracked as `queued`), before manual reviews, and before each tool call (`beforeTool`, still allowing `record_findings` so an in-flight agent can save findings and wrap up). In the TUI, pressing **`r`** on an over-budget PR offers a `[y/N]` one-run override, and pressing **`B`** (or `budget` in the REPL) lets you adjust or clear limits live without restarting. Because checks run between turns/tool calls, spend can slightly overshoot a cap by up to one in-flight turn.
 
 ## Interactive TUI
 
@@ -210,7 +211,7 @@ The TUI uses a dark-slate theme with rounded panels, keycap legends, and an auto
 2. **`2:Approval`** — Parked GitHub review or git push preview with inline push diff preview (`a` approve, `e` edit in `$EDITOR`, `x` reject, `y` copy draft)
 3. **`3:Live`** — Streaming agent thinking, active tool calls, and conversation transcript (`{`/`}` jump messages)
 4. **`4:Changes`** — Full colorized PR diff (`base..head`, omitting lockfiles) and local agent edits (`v` toggle **PR Diff** / **Agent Edits**, `w` toggle **Unified** / **Side-by-Side** diff, `!` open interactive worktree shell, `{`/`}` jump files)
-5. **`5:CI`** — Check statuses and failing GitHub Actions logs (`i` refresh, `w` ask agent to fix CI, `{`/`}` jump checks)
+5. **`5:CI`** — Check statuses and failing GitHub Actions logs (`i` refresh, `R` re-run failed Actions jobs, `w` ask agent to fix CI, `{`/`}` jump checks)
 6. **`6:Comments`** — Selectable GitHub issue comments, reviews, and inline threads with resolved/outdated status (`↑`/`↓` select, `w` address with agent, `R` reply on GitHub, `d` resolve/unresolve thread, `D` jump to diff, `O` open in editor, `6` refresh)
 
 Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked side-question and read the full Markdown answer in a scrollable modal (`y` to copy).

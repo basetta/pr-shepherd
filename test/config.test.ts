@@ -17,7 +17,13 @@ import {
 	resolveRepoOverride,
 	writeStarterConfig,
 } from "../src/config.ts";
-import { buildReviewPrompt, checkBudgetExceeded, shouldAutoReviewPr } from "../src/extension.ts";
+import {
+	buildReviewPrompt,
+	checkBudgetExceeded,
+	formatBudgetInline,
+	parseBudgetInput,
+	shouldAutoReviewPr,
+} from "../src/extension.ts";
 import type { GitHubAdapter } from "../src/git.ts";
 import { PrShepherd } from "../src/shepherd.ts";
 import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
@@ -879,6 +885,63 @@ test("auto_investigate_ci config parsing (TOML, per-repo override, env, CLI) and
 			draftPromotedToReady: true,
 		});
 		assert.match(readyPrompt, /promoted from Draft to Ready for Review/);
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("max_daily_cost parsing (TOML, env, CLI), checkBudgetExceeded daily scope, and parseBudgetInput", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-daily-budget-"));
+	try {
+		const cfgPath = path.join(tmpDir, "config.toml");
+		await fs.writeFile(
+			cfgPath,
+			[
+				"[budget]",
+				"max_cost_per_pr = 0.50",
+				"max_daily_cost = 2.25",
+				"max_session_cost = 10.00",
+			].join("\n"),
+			"utf8",
+		);
+		const { data: loaded } = loadConfigFile({ configPath: cfgPath });
+		assert.deepEqual(loaded.budget, { maxCostPerPr: 0.5, maxDailyCost: 2.25, maxSessionCost: 10.0 });
+
+		const fromEnv = parseCliConfig(["--config", cfgPath], { PR_SHEPHERD_MAX_DAILY_COST: "3.5" });
+		assert.equal(fromEnv.config.budget?.maxDailyCost, 3.5);
+
+		const fromCli = parseCliConfig(["--config", cfgPath, "--max-daily-cost", "1.75"], {
+			PR_SHEPHERD_MAX_DAILY_COST: "3.5",
+		});
+		assert.equal(fromCli.config.budget?.maxDailyCost, 1.75);
+
+		const starterPath = path.join(tmpDir, "starter.toml");
+		writeStarterConfig(starterPath, fromCli.config, { force: true });
+		const starterText = await fs.readFile(starterPath, "utf8");
+		assert.match(starterText, /max_daily_cost = 1\.75/);
+
+		// Daily scope triggers before PR scope and after session scope
+		const dailyExceeded = checkBudgetExceeded(
+			{ maxSessionCost: 10, maxDailyCost: 2, maxCostPerPr: 0.5 },
+			{ sessionCostUsd: 5, dailyCostUsd: 2.05, prCostUsd: 0.8 },
+		);
+		assert.equal(dailyExceeded.exceeded, true);
+		assert.equal(dailyExceeded.scope, "daily");
+		assert.match(dailyExceeded.reason ?? "", /Daily budget reached \(\$2\.05 \/ \$2\.00 max_daily_cost\)/);
+
+		// parseBudgetInput + formatBudgetInline
+		const parsed = parseBudgetInput("session=$10 daily=2.5 pr=0.5");
+		assert.equal(parsed.ok, true);
+		if (parsed.ok) {
+			assert.deepEqual(parsed.budget, { maxSessionCost: 10, maxDailyCost: 2.5, maxCostPerPr: 0.5 });
+			assert.equal(formatBudgetInline(parsed.budget), "session=10 daily=2.5 pr=0.5");
+		}
+		const cleared = parseBudgetInput("clear");
+		assert.equal(cleared.ok, true);
+		if (cleared.ok) assert.equal(cleared.budget, undefined);
+
+		const invalid = parseBudgetInput("bogus=5");
+		assert.equal(invalid.ok, false);
 	} finally {
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}

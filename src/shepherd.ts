@@ -35,9 +35,11 @@ import {
 	type ShepherdConfigSources,
 } from "./config.ts";
 import {
+	BudgetExceededError,
 	buildReviewPrompt,
 	checkBudgetExceeded,
 	createPrShepherdExtension,
+	utcDayKey,
 	type BudgetCheckResult,
 } from "./extension.ts";
 import { formatPrReviewMarkdown } from "./export.ts";
@@ -49,6 +51,7 @@ import {
 	type GitHubAdapter,
 	type PrDiffResult,
 	type RebasePrResult,
+	type RerunCiResult,
 	type WorktreeChangesResult,
 	type WorktreeGcResult,
 } from "./git.ts";
@@ -204,6 +207,7 @@ export interface RepoUsageSummary {
 export interface AgentsOverview {
 	readonly agents: readonly AgentRunRow[];
 	readonly sessionUsage: UsageSummary;
+	readonly dailyCostUsd?: number;
 	readonly usageByRepo?: readonly RepoUsageSummary[];
 	readonly workingCount: number;
 	readonly awaitingApprovalCount: number;
@@ -473,6 +477,10 @@ export class PrShepherd {
 	readonly #defaultModelRef: { current: ModelRef };
 	readonly #thinkingLevelRef: { current: ModelThinkingLevel | undefined };
 	readonly #postCommentsRef: { current: boolean };
+	readonly #budgetRef: { current: BudgetConfig | undefined };
+	readonly #budgetOverrideConversations: Set<ConversationId>;
+	readonly #now: () => number;
+	readonly #onEvent?: (message: string) => void;
 	readonly #configSources: {
 		model: ConfigValueSource;
 		thinkingLevel: ConfigValueSource;
@@ -488,6 +496,10 @@ export class PrShepherd {
 		defaultModelRef: { current: ModelRef },
 		thinkingLevelRef: { current: ModelThinkingLevel | undefined },
 		postCommentsRef: { current: boolean },
+		budgetRef: { current: BudgetConfig | undefined },
+		budgetOverrideConversations: Set<ConversationId>,
+		now: () => number,
+		onEvent: ((message: string) => void) | undefined,
 		configSources: {
 			model: ConfigValueSource;
 			thinkingLevel: ConfigValueSource;
@@ -502,15 +514,22 @@ export class PrShepherd {
 		this.#defaultModelRef = defaultModelRef;
 		this.#thinkingLevelRef = thinkingLevelRef;
 		this.#postCommentsRef = postCommentsRef;
+		this.#budgetRef = budgetRef;
+		this.#budgetOverrideConversations = budgetOverrideConversations;
+		this.#now = now;
+		this.#onEvent = onEvent;
 		this.#configSources = configSources;
 	}
 
 	static async open(options: OpenShepherdOptions, context: Context = BACKGROUND_CONTEXT): Promise<PrShepherd> {
 		const adapter = options.adapter ?? createCliGitHubAdapter();
 		const storage = options.storage ?? (await openSqliteAtPath(options.config.dbPath));
+		const nowFn = options.now ?? Date.now;
 		const defaultModelRef = { current: options.config.model };
 		const thinkingLevelRef = { current: options.config.thinkingLevel };
 		const postCommentsRef = { current: options.config.postComments ?? false };
+		const budgetRef: { current: BudgetConfig | undefined } = { current: options.config.budget };
+		const budgetOverrideConversations = new Set<ConversationId>();
 		const configSources: {
 			model: ConfigValueSource;
 			thinkingLevel: ConfigValueSource;
@@ -546,16 +565,23 @@ export class PrShepherd {
 			},
 			maxConcurrentReviews: options.config.maxConcurrentReviews,
 			maxOpenPrs: options.config.maxOpenPrs,
-			budget: options.config.budget,
+			budget: () => budgetRef.current,
+			isBudgetOverridden: (convId) => budgetOverrideConversations.has(convId),
 			getBudgetUsage: async (conversationId, ctx) => {
+				const s = shepherdRef.current;
+				if (s) {
+					return await s.#getBudgetUsageSnapshot(conversationId, ctx);
+				}
 				const h = harnessRef.current;
-				if (!h) return { prCostUsd: 0, sessionCostUsd: 0 };
+				if (!h) return { prCostUsd: 0, dailyCostUsd: 0, sessionCostUsd: 0 };
 				const [rawSession, rawPr] = await Promise.all([
 					h.usage(ctx),
 					conversationId ? h.snapshot(UsageDoc, conversationId, ctx) : Promise.resolve(undefined),
 				]);
+				const sessionCostUsd = summarizeUsageState(rawSession).totalCost;
 				return {
-					sessionCostUsd: summarizeUsageState(rawSession).totalCost,
+					sessionCostUsd,
+					dailyCostUsd: sessionCostUsd,
 					prCostUsd: summarizeUsageState(rawPr).totalCost,
 				};
 			},
@@ -680,6 +706,25 @@ export class PrShepherd {
 			}, context);
 		}
 
+		// Restore persisted budget override if no explicit budget was provided via CLI, env, or config file.
+		if (!options.config.budget && existingReg?.budget) {
+			budgetRef.current = { ...existingReg.budget };
+		}
+
+		// Initialize or roll over the UTC daily spend baseline so max_daily_cost measures today's spend accurately.
+		const todayKey = utcDayKey(nowFn());
+		if (!existingReg?.dailySpend || existingReg.dailySpend.date !== todayKey) {
+			const rawSessionAtBoot = await harness.usage(context);
+			const baselineCost = summarizeUsageState(rawSessionAtBoot).totalCost;
+			await root.commit(async (tx) => {
+				const doc = await tx.doc(ShepherdRegistryDoc);
+				doc.dailySpend = {
+					date: todayKey,
+					baselineSessionCostUsd: baselineCost,
+				};
+			}, context);
+		}
+
 		if (options.resumeTasks !== false) {
 			harness.resume();
 		}
@@ -693,6 +738,10 @@ export class PrShepherd {
 			defaultModelRef,
 			thinkingLevelRef,
 			postCommentsRef,
+			budgetRef,
+			budgetOverrideConversations,
+			nowFn,
+			options.onEvent,
 			configSources,
 		);
 		shepherdRef.current = shepherd;
@@ -1173,15 +1222,23 @@ export class PrShepherd {
 					a.ownerRepo.localeCompare(b.ownerRepo),
 			);
 
+		const sessionUsage = summarizeUsageState(rawSessionUsage);
+		const todayKey = utcDayKey(this.#now());
+		const dailyCostUsd =
+			reg?.dailySpend?.date === todayKey
+				? Math.max(0, sessionUsage.totalCost - reg.dailySpend.baselineSessionCostUsd)
+				: 0;
+		const activeBudget = this.#budgetRef.current;
 		const overview: AgentsOverview = {
 			agents,
-			sessionUsage: summarizeUsageState(rawSessionUsage),
+			sessionUsage,
+			dailyCostUsd,
 			...(usageByRepo.length > 0 ? { usageByRepo } : {}),
 			workingCount: summary.workingConversationIds.size,
 			awaitingApprovalCount: summary.awaitingApprovalConversationIds.size,
 			stalledCount,
 			maxConcurrentReviews: this.config.maxConcurrentReviews ?? 3,
-			...(this.config.budget ? { budget: this.config.budget } : {}),
+			...(activeBudget ? { budget: activeBudget } : {}),
 			polling: summary.polling,
 		};
 
@@ -1308,23 +1365,89 @@ export class PrShepherd {
 	}
 
 	getBudget(): BudgetConfig | undefined {
-		return this.config.budget;
+		return this.#budgetRef.current;
+	}
+
+	async setBudget(
+		next: BudgetConfig | undefined,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<BudgetConfig | undefined> {
+		const cleanPositive = (v: number | undefined): number | undefined =>
+			typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
+		const maxCostPerPr = cleanPositive(next?.maxCostPerPr);
+		const maxDailyCost = cleanPositive(next?.maxDailyCost);
+		const maxSessionCost = cleanPositive(next?.maxSessionCost);
+		const normalized: BudgetConfig | undefined =
+			maxCostPerPr !== undefined || maxDailyCost !== undefined || maxSessionCost !== undefined
+				? {
+						...(maxCostPerPr !== undefined ? { maxCostPerPr } : {}),
+						...(maxDailyCost !== undefined ? { maxDailyCost } : {}),
+						...(maxSessionCost !== undefined ? { maxSessionCost } : {}),
+					}
+				: undefined;
+		this.#budgetRef.current = normalized;
+		this.#budgetOverrideConversations.clear();
+		await this.#root.commit(async (tx) => {
+			const reg = await tx.doc(ShepherdRegistryDoc);
+			if (normalized) {
+				reg.budget = { ...normalized };
+			} else {
+				delete reg.budget;
+			}
+			return undefined;
+		}, context);
+		return normalized;
+	}
+
+	async #getBudgetUsageSnapshot(
+		conversationId: ConversationId | undefined,
+		context: Context,
+	): Promise<{ readonly sessionCostUsd: number; readonly dailyCostUsd: number; readonly prCostUsd: number }> {
+		const [rawSession, rawPr, reg] = await Promise.all([
+			this.harness.usage(context),
+			conversationId ? this.harness.snapshot(UsageDoc, conversationId, context) : Promise.resolve(undefined),
+			this.harness.snapshot(ShepherdRegistryDoc, context),
+		]);
+		const sessionCostUsd = summarizeUsageState(rawSession).totalCost;
+		const prCostUsd = summarizeUsageState(rawPr).totalCost;
+		const todayKey = utcDayKey(this.#now());
+
+		let dailyCostUsd: number;
+		if (reg?.dailySpend?.date === todayKey) {
+			dailyCostUsd = Math.max(0, sessionCostUsd - reg.dailySpend.baselineSessionCostUsd);
+		} else {
+			// New UTC day rolled over while running — anchor today's baseline to current cumulative spend.
+			dailyCostUsd = 0;
+			await this.#root
+				.commit(async (tx) => {
+					const doc = await tx.doc(ShepherdRegistryDoc);
+					if (doc.dailySpend?.date !== todayKey) {
+						doc.dailySpend = {
+							date: todayKey,
+							baselineSessionCostUsd: sessionCostUsd,
+						};
+					}
+					return undefined;
+				}, context)
+				.catch(() => {});
+		}
+		return { sessionCostUsd, dailyCostUsd, prCostUsd };
+	}
+
+	async getDailyCostUsd(context: Context = BACKGROUND_CONTEXT): Promise<number> {
+		const snapshot = await this.#getBudgetUsageSnapshot(undefined, context);
+		return snapshot.dailyCostUsd;
 	}
 
 	async getBudgetStatus(
 		identifier?: string,
 		context: Context = BACKGROUND_CONTEXT,
 	): Promise<BudgetCheckResult> {
-		if (!this.config.budget) return { exceeded: false };
+		const activeBudget = this.#budgetRef.current;
+		if (!activeBudget) return { exceeded: false };
 		const convId = identifier ? (await this.resolvePr(identifier, context)).conversationId : undefined;
-		const [rawSession, rawPr] = await Promise.all([
-			this.harness.usage(context),
-			convId ? this.harness.snapshot(UsageDoc, convId, context) : Promise.resolve(undefined),
-		]);
-		return checkBudgetExceeded(this.config.budget, {
-			sessionCostUsd: summarizeUsageState(rawSession).totalCost,
-			prCostUsd: summarizeUsageState(rawPr).totalCost,
-		});
+		const usage = await this.#getBudgetUsageSnapshot(convId, context);
+		return checkBudgetExceeded(activeBudget, usage);
 	}
 
 	async reviewPr(
@@ -1341,19 +1464,17 @@ export class PrShepherd {
 		options?: { readonly ignoreBudget?: boolean },
 	): Promise<TrackedPrRef> {
 		const ref = await this.resolvePr(identifier, context);
-		if (!options?.ignoreBudget && this.config.budget) {
-			const [rawSession, rawPr] = await Promise.all([
-				this.harness.usage(context),
-				this.harness.snapshot(UsageDoc, ref.conversationId, context),
-			]);
-			const budgetCheck = checkBudgetExceeded(this.config.budget, {
-				sessionCostUsd: summarizeUsageState(rawSession).totalCost,
-				prCostUsd: summarizeUsageState(rawPr).totalCost,
-			});
-			if (budgetCheck.exceeded) {
-				throw new Error(
-					`${budgetCheck.reason}. Increase [budget] in config.toml or restart with a higher limit.`,
-				);
+		const activeBudget = this.#budgetRef.current;
+		if (options?.ignoreBudget) {
+			this.#budgetOverrideConversations.add(ref.conversationId);
+		} else {
+			this.#budgetOverrideConversations.delete(ref.conversationId);
+			if (activeBudget) {
+				const usage = await this.#getBudgetUsageSnapshot(ref.conversationId, context);
+				const budgetCheck = checkBudgetExceeded(activeBudget, usage);
+				if (budgetCheck.exceeded) {
+					throw new BudgetExceededError(budgetCheck);
+				}
 			}
 		}
 		const conv = await this.harness.conversation(ref.conversationId, context);
@@ -2125,6 +2246,63 @@ export class PrShepherd {
 		].join("\n");
 
 		return this.steerPr(ref.key, prompt, context);
+	}
+
+	async rerunFailedCi(
+		identifier: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{
+		readonly ref: TrackedPrRef;
+		readonly result: RerunCiResult;
+		readonly checkNames: readonly string[];
+	}> {
+		if (!this.adapter.rerunFailedCiJobs) {
+			throw new Error("Current GitHub adapter does not support re-running CI jobs.");
+		}
+		const { ref, ciStatus } = await this.getPrCiStatus(identifier, { refresh: true, includeLogs: false }, context);
+		const failedChecks = ciStatus.checks.filter((c) => c.bucket === "fail" || c.bucket === "cancel");
+		if (failedChecks.length === 0) {
+			throw new Error(`No failed or cancelled CI checks on ${ref.key}.`);
+		}
+		const runIds = [
+			...new Set(
+				failedChecks
+					.map((c) => c.runId?.trim())
+					.filter((id): id is string => Boolean(id && /^\d+$/.test(id))),
+			),
+		];
+		if (runIds.length === 0) {
+			throw new Error(
+				`No re-runnable GitHub Actions workflow runs found among failing checks on ${ref.key} (external checks cannot be re-run via gh).`,
+			);
+		}
+		const checkNames = failedChecks.filter((c) => c.runId && runIds.includes(c.runId)).map((c) => c.name);
+		const result = await this.adapter.rerunFailedCiJobs({
+			localRepoPath: ref.localRepoPath,
+			runIds,
+		});
+		if (result.rerunIds.length > 0) {
+			await this.#root.commit(async (tx) => {
+				const reg = await tx.doc(ShepherdRegistryDoc);
+				const tracked = reg.prs[ref.key];
+				if (tracked) {
+					tracked.ciOverall = "pending";
+					tracked.ciFailedCount = result.failed.length;
+				}
+				const prDoc = await tx.doc(PrStateDoc, ref.conversationId);
+				if (prDoc.ciStatus) {
+					prDoc.ciStatus = {
+						...prDoc.ciStatus,
+						overall: "pending",
+					};
+				}
+				return undefined;
+			}, context);
+			this.#onEvent?.(
+				`Re-ran ${result.rerunIds.length} failed GitHub Actions workflow run(s) on ${ref.key} (${checkNames.slice(0, 3).join(", ")})`,
+			);
+		}
+		return { ref, result, checkNames };
 	}
 
 	async getPrComments(
