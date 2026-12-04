@@ -8,6 +8,21 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+### Added
+
+- **cli:** Add repo run and skill CLI/REPL commands and docs ([`c3d0f90`](https://github.com/basetta/pr-shepherd/commit/c3d0f9098152d41268a523ef8bd23677c2b72043))
+- **tui:** Add Repos Hub, 6-tab Repo Inspector, and Fuzzy Skill Picker ([`f0ccc7d`](https://github.com/basetta/pr-shepherd/commit/f0ccc7d22ac2a809dc442d6d6323c1faae413a6e))
+- **repo-agent:** Add durable repo runs, isolated worktrees, and approval-gated create_github_pr ([`ffc4a76`](https://github.com/basetta/pr-shepherd/commit/ffc4a766d52126b6a57cdaaf71f04b50a997e6ab))
+- **skills:** Add SKILL.md discovery, lazy loading, and config options (Task 5.1) ([`7667774`](https://github.com/basetta/pr-shepherd/commit/7667774e285f556d6d3248154cf4516460dbca1f))
+
+### Documentation
+
+- **screenshots:** Add Repos Hub, Skill Picker, Repo Inspector, and PR-creation approval screenshots ([`d30fea2`](https://github.com/basetta/pr-shepherd/commit/d30fea22c3ced8c1e7c3ee21e39763c342b70ac9))
+- **plan:** Clarify lazy skill loading and config/per-run skill selection ([`a330ad6`](https://github.com/basetta/pr-shepherd/commit/a330ad650d8fe6a3cd475d18fffa065e26a3ab5f))
+- **plan:** Add Phase 5 plan for repo views and skill-driven repo agents ([`1bce97f`](https://github.com/basetta/pr-shepherd/commit/1bce97f215f46ef7a2b7e03b445a97e654a37b1f))
+
 ## [0.8.0] - 2026-12-04
 
 ### Added
@@ -154,7 +169,8 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 - Split monolithic test/shepherd.test.ts into domain-focused test files ([`07611d3`](https://github.com/basetta/pr-shepherd/commit/07611d3ea1bed693054b671aa37cafbcf5c16d30))
 - Initial Commit ([`90281de`](https://github.com/basetta/pr-shepherd/commit/90281de4b8f73bf498beb717f8d830bd77d0996d))
 
-[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/basetta/pr-shepherd/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/basetta/pr-shepherd/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/basetta/pr-shepherd/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/basetta/pr-shepherd/compare/v0.5.0...v0.6.0
