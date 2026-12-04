@@ -6,11 +6,20 @@ import {
 	type JsonObject,
 } from "@earendil-works/pi-durable";
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
-import { approvalSignalKey, PostReviewApproval, PrStateDoc, PushChangesApproval } from "../state.ts";
+import {
+	approvalSignalKey,
+	CreatePrApproval,
+	PostReviewApproval,
+	PrStateDoc,
+	PushChangesApproval,
+	RepoRunDoc,
+} from "../state.ts";
 import { checkBudgetExceeded } from "./budget.ts";
 import { checkBlockedBashCommand } from "./guards.ts";
 import { createPollerTask } from "./poller.ts";
 import { buildPrContextSection, buildReviewRubric } from "./prompts.ts";
+import { buildRepoAgentRubric, buildRepoContextSection, buildRepoSkillsSection } from "./repo-prompts.ts";
+import { createRepoAgentTools } from "./repo-tools.ts";
 import { createPrShepherdTools } from "./tools.ts";
 import type { PrShepherdExtensionOptions } from "./types.ts";
 
@@ -27,23 +36,50 @@ export {
 export { isPrApprovedOnGitHub, shouldAutoReviewPr } from "./filters.ts";
 export { checkBlockedBashCommand, isDirectGitPushCommand } from "./guards.ts";
 export { buildPrContextSection, buildReviewPrompt, buildReviewRubric } from "./prompts.ts";
+export {
+	buildRepoAgentRubric,
+	buildRepoContextSection,
+	buildRepoRunInitialPrompt,
+	buildRepoSkillsSection,
+} from "./repo-prompts.ts";
 export type { PollerCheckpoint, PollerInput, PrShepherdExtensionOptions } from "./types.ts";
+
+const PR_ONLY_TOOLS = new Set([
+	"get_pr_diff",
+	"get_pr_checks",
+	"record_findings",
+	"post_github_review",
+	"push_pr_changes",
+	"rebase_pr",
+]);
+
+const REPO_ONLY_TOOLS = new Set(["record_repo_report", "create_github_pr"]);
 
 export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 	const pollerTask = createPollerTask(options);
-	const customTools = createPrShepherdTools(options);
+	const prTools = createPrShepherdTools(options);
+	const repoTools = createRepoAgentTools(options);
 
 	const extension = defineExtension({
 		name: "pr-shepherd",
 		sections: [
 			section("review_rubric", async (input, context) => {
+				const repoRun = await input.read.snapshot(RepoRunDoc, input.conversationId, context);
+				if (repoRun?.id) return undefined;
 				const state = await input.read.snapshot(PrStateDoc, input.conversationId, context);
 				const allowPost =
 					(options.postComments ? options.postComments(state?.ownerRepo) : false) ||
 					Boolean(state?.allowOneTimePostReview);
 				return buildReviewRubric(allowPost);
 			}),
+			section("repo_agent_rubric", async (input, context) => {
+				const repoRun = await input.read.snapshot(RepoRunDoc, input.conversationId, context);
+				if (!repoRun?.id) return undefined;
+				return buildRepoAgentRubric();
+			}),
 			section("custom_review_instructions", async (input, context) => {
+				const repoRun = await input.read.snapshot(RepoRunDoc, input.conversationId, context);
+				if (repoRun?.id) return undefined;
 				const state = await input.read.snapshot(PrStateDoc, input.conversationId, context);
 				return options.reviewPrompt?.(state?.ownerRepo) || undefined;
 			}),
@@ -53,14 +89,25 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 				if (!state?.key) return undefined;
 				return await buildPrContextSection(state);
 			}),
+			section("repo_context", async (input, context) => {
+				const repoRun = await input.read.snapshot(RepoRunDoc, input.conversationId, context);
+				if (!repoRun?.id) return undefined;
+				return await buildRepoContextSection(repoRun);
+			}),
+			section("repo_skills", async (input, context) => {
+				const repoRun = await input.read.snapshot(RepoRunDoc, input.conversationId, context);
+				if (!repoRun?.id) return undefined;
+				return buildRepoSkillsSection(repoRun.loadedSkills);
+			}),
 		],
-		tools: [createReadTool(), createEditTool(), createWriteTool(), createBashTool(), ...customTools],
+		tools: [createReadTool(), createEditTool(), createWriteTool(), createBashTool(), ...prTools, ...repoTools],
 		hooks: [
 			hook(ToolTask, {
 				beforeTool: async (call, api, context) => {
 					const activeBudget = typeof options.budget === "function" ? options.budget() : options.budget;
+					const isReportTool = call.name === "record_findings" || call.name === "record_repo_report";
 					if (
-						call.name !== "record_findings" &&
+						!isReportTool &&
 						activeBudget &&
 						options.getBudgetUsage &&
 						!options.isBudgetOverridden?.(api.conversationId)
@@ -72,7 +119,25 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 						if (budgetCheck.exceeded) {
 							options.onEvent?.(`Budget guardrail blocked ${call.name}: ${budgetCheck.reason}`);
 							return {
-								block: `${budgetCheck.reason}. Stop running further tools, save any findings you already have via \`record_findings\`, and wrap up concisely.`,
+								block: `${budgetCheck.reason}. Stop running further tools, save any findings/report you already have via \`record_findings\` or \`record_repo_report\`, and wrap up concisely.`,
+							};
+						}
+					}
+
+					if (PR_ONLY_TOOLS.has(call.name)) {
+						const repoRun = await api.snapshot(RepoRunDoc, api.conversationId, context);
+						if (repoRun?.id) {
+							return {
+								block: `Tool \`${call.name}\` is for PR review conversations only. In a repository run, use \`record_repo_report\` and \`create_github_pr\` instead.`,
+							};
+						}
+					}
+
+					if (REPO_ONLY_TOOLS.has(call.name)) {
+						const repoRun = await api.snapshot(RepoRunDoc, api.conversationId, context);
+						if (!repoRun?.id) {
+							return {
+								block: `Tool \`${call.name}\` is for repository-level runs only. In a PR review conversation, use \`record_findings\`, \`post_github_review\`, or \`push_pr_changes\` instead.`,
 							};
 						}
 					}
@@ -147,6 +212,41 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 								block: reason
 									? `Human reviewer rejected pushing these changes: ${reason}`
 									: "Human reviewer rejected pushing these changes to the PR branch. Keep them local unless asked.",
+							};
+						}
+						return undefined;
+					}
+
+					if (call.name === "create_github_pr") {
+						const repoRun = await api.snapshot(RepoRunDoc, api.conversationId, context);
+						if (!repoRun?.id || !repoRun.worktreePath) {
+							return { block: "Cannot create PR: this conversation is not bound to a repository run." };
+						}
+						const key = approvalSignalKey(call.arguments as JsonObject);
+						const signalState = await api.readSignal(CreatePrApproval, key, context);
+						const until = await api.memo(`create-pr.approval.until.${key}`, api.now() + options.approvalTtlMs, context);
+
+						if (signalState === undefined) {
+							const branchArg =
+								typeof (call.arguments as { branchName?: unknown }).branchName === "string"
+									? (call.arguments as { branchName: string }).branchName
+									: "new-branch";
+							options.onEvent?.(
+								`Approval required to create PR on ${repoRun.ownerRepo} (${branchArg}) from run ${repoRun.id} — press 'a' to approve`,
+							);
+							return { sleep: { signals: [CreatePrApproval.key(key)], until } };
+						}
+						if (signalState.kind === "expired") {
+							return {
+								block: "PR creation approval request expired without a decision. Ask the user if they still want to open the PR.",
+							};
+						}
+						if (!signalState.value.allow) {
+							const reason = signalState.value.note?.trim();
+							return {
+								block: reason
+									? `Human reviewer rejected creating this PR: ${reason}`
+									: "Human reviewer rejected creating this PR on GitHub. Keep the changes local unless asked.",
 							};
 						}
 						return undefined;

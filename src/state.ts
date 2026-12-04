@@ -14,8 +14,9 @@ export type FindingSeverity = "critical" | "major" | "minor" | "question";
 export type FindingStatus = "open" | "resolved" | "dismissed";
 export type ReviewEvent = "COMMENT" | "APPROVE" | "REQUEST_CHANGES";
 export type MergeMethod = "squash" | "merge" | "rebase";
-export type ApprovalKind = "review" | "push";
+export type ApprovalKind = "review" | "push" | "create_pr";
 export type PrLifecycleStatus = "queued" | "reviewing" | "reviewed" | "closed";
+export type RepoRunStatus = "queued" | "running" | "completed" | "failed" | "aborted";
 export type CiOverallStatus = "pass" | "fail" | "pending" | "none" | "unknown";
 export type CiCheckBucket = "pass" | "fail" | "pending" | "skipping" | "cancel" | "unknown";
 
@@ -112,15 +113,33 @@ export type TrackedPrRef = {
 	lastAutoInvestigatedCiKey?: string;
 };
 
+export type TrackedRepoRunRef = {
+	id: string;
+	ownerRepo: string;
+	localRepoPath: string;
+	conversationId: ConversationId;
+	baseBranch: string;
+	baseSha: string;
+	worktreePath: string;
+	skills: string[];
+	prompt: string;
+	createdAt: number;
+	updatedAt: number;
+	status: RepoRunStatus;
+	createdPrUrl?: string;
+};
+
 export type ShepherdRegistryState = {
 	repos: Record<string, WatchedRepo>;
 	prs: Record<string, TrackedPrRef>;
+	repoRuns?: Record<string, TrackedRepoRunRef>;
 	viewerLogin?: string;
 	defaultModel?: ModelRef;
 	thinkingLevel?: ModelThinkingLevel;
 	postComments?: boolean;
 	budget?: {
 		maxCostPerPr?: number;
+		maxCostPerRun?: number;
 		maxDailyCost?: number;
 		maxSessionCost?: number;
 	};
@@ -195,6 +214,42 @@ export type PrState = {
 	allowOneTimePostReview?: boolean;
 };
 
+export type CreatedPrInfo = {
+	number?: number;
+	url: string;
+	branch: string;
+	title: string;
+	draft?: boolean;
+	createdAt: number;
+};
+
+export type StoredLoadedSkill = {
+	name: string;
+	description: string;
+	baseDir: string;
+	filePath: string;
+	body: string;
+};
+
+export type RepoRunState = {
+	id: string;
+	ownerRepo: string;
+	localRepoPath: string;
+	baseBranch: string;
+	baseSha: string;
+	worktreePath: string;
+	skills: string[];
+	loadedSkills?: StoredLoadedSkill[];
+	taskPrompt: string;
+	createdAt: number;
+	updatedAt: number;
+	status: RepoRunStatus;
+	summary?: string;
+	reportMarkdown?: string;
+	findings: PrFinding[];
+	createdPr?: CreatedPrInfo;
+};
+
 /** Session-scoped index of watched local repositories, tracked PR conversations, and the poller task. */
 export const ShepherdRegistryDoc = defineDoc<ShepherdRegistryState>({
 	kind: "pr-shepherd.registry",
@@ -235,6 +290,30 @@ export const PrStateDoc = defineDoc<PrState>({
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 10,
 });
 
+/** Conversation-scoped durable state for repository-level agent runs. */
+export const RepoRunDoc = defineDoc<RepoRunState>({
+	kind: "pr-shepherd.repo-run",
+	version: 1,
+	scope: "conversation",
+	history: "rewindable",
+	fork: "asOf",
+	initial: () => ({
+		id: "",
+		ownerRepo: "",
+		localRepoPath: "",
+		baseBranch: "",
+		baseSha: "",
+		worktreePath: "",
+		skills: [],
+		taskPrompt: "",
+		createdAt: 0,
+		updatedAt: 0,
+		status: "queued",
+		findings: [],
+	}),
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 10,
+});
+
 /** Human approval signal that gates `post_github_review` inside ToolTask.beforeTool. */
 export const PostReviewApproval = defineSignal({
 	name: "pr-shepherd.post-review-approval",
@@ -255,6 +334,21 @@ export const PushChangesApproval = defineSignal({
 		allow: bool(),
 		note: opt(str()),
 		overrideCommitMessage: opt(str()),
+	}),
+});
+
+/** Human approval signal that gates `create_github_pr` inside ToolTask.beforeTool for repo runs. */
+export const CreatePrApproval = defineSignal({
+	name: "pr-shepherd.create-pr-approval",
+	version: 1,
+	schema: obj({
+		allow: bool(),
+		note: opt(str()),
+		overrideBranch: opt(str()),
+		overrideCommitMessage: opt(str()),
+		overrideTitle: opt(str()),
+		overrideBody: opt(str()),
+		overrideDraft: opt(bool()),
 	}),
 });
 

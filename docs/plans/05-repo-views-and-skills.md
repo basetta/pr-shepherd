@@ -103,11 +103,11 @@ Users maintain reusable domain skills (`SKILL.md` files) across Pi, Claude, repo
 - `test/repo-agent.test.ts` (new)
 
 ### Acceptance Criteria
-- [ ] Starting a repo run creates an isolated worktree off `origin/<baseBranch>`, injects selected `SKILL.md` instructions, and records structured findings/report via `record_repo_report`.
-- [ ] Answering a repo finding (`answerRepoFinding`) or steering (`steerRepoRun`) wakes/continues the durable conversation and updates `RepoRunDoc`.
-- [ ] `create_github_pr` parks behind `CreatePrApproval`, supports approval/rejection/overrides, and creates a branch + PR without touching the main checkout.
-- [ ] Budget caps (`max_cost_per_run` / `max_daily_cost` / `max_session_cost`) and bash safety guards apply to repo runs; `pruneOrphanWorktrees` preserves active repo-run worktrees.
-- [ ] End-to-end integration tests in `test/repo-agent.test.ts` pass alongside `npm run check && npm run build`.
+- [x] Starting a repo run creates an isolated worktree off `origin/<baseBranch>`, injects selected `SKILL.md` instructions, and records structured findings/report via `record_repo_report`.
+- [x] Answering a repo finding (`answerRepoFinding`) or steering (`steerRepoRun`) wakes/continues the durable conversation and updates `RepoRunDoc`.
+- [x] `create_github_pr` parks behind `CreatePrApproval`, supports approval/rejection/overrides, and creates a branch + PR without touching the main checkout.
+- [x] Budget caps (`max_cost_per_run` / `max_daily_cost` / `max_session_cost`) and bash safety guards apply to repo runs; `pruneOrphanWorktrees` preserves active repo-run worktrees.
+- [x] End-to-end integration tests in `test/repo-agent.test.ts` pass alongside `npm run check && npm run build`.
 
 ---
 

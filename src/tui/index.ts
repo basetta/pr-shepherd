@@ -1665,7 +1665,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			return;
 		}
 
-		let nextEvent: ReviewEvent = pending.event === "PUSH" ? "COMMENT" : pending.event;
+		let nextEvent: ReviewEvent =
+			pending.event === "PUSH" || pending.event === "CREATE_PR" ? "COMMENT" : pending.event;
 		const bodyLines: string[] = [];
 		for (const line of edited.split(/\r?\n/)) {
 			const evMatch = line.match(/^#\s*Event:\s*(COMMENT|APPROVE|REQUEST_CHANGES)\s*$/i);

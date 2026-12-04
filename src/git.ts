@@ -213,6 +213,22 @@ export interface RerunCiResult {
 	readonly failed: readonly { readonly runId: string; readonly error: string }[];
 }
 
+export interface EnsureRepoWorktreeResult {
+	readonly worktreePath: string;
+	readonly baseSha: string;
+}
+
+export interface CreatePrFromWorktreeResult {
+	readonly branch: string;
+	readonly pushedSha: string;
+	readonly committed: boolean;
+	readonly url: string;
+	readonly number?: number;
+	readonly title: string;
+	readonly draft: boolean;
+	readonly output: string;
+}
+
 export interface GitHubAdapter {
 	resolveOwnerRepo(localRepoPath: string): Promise<string>;
 	getViewerLogin?(
@@ -237,6 +253,28 @@ export interface GitHubAdapter {
 		readonly worktreesDir: string;
 		readonly signal?: AbortSignal;
 	}): Promise<string>;
+	resolveDefaultBranch?(
+		localRepoPath: string,
+		options?: { readonly signal?: AbortSignal },
+	): Promise<string>;
+	ensureRepoWorktree?(options: {
+		readonly localRepoPath: string;
+		readonly ownerRepo: string;
+		readonly runId: string;
+		readonly baseBranch: string;
+		readonly worktreesDir: string;
+		readonly signal?: AbortSignal;
+	}): Promise<EnsureRepoWorktreeResult>;
+	createPrFromWorktree?(options: {
+		readonly worktreePath: string;
+		readonly baseBranch: string;
+		readonly baseSha: string;
+		readonly branchName: string;
+		readonly commitMessage: string;
+		readonly title: string;
+		readonly body: string;
+		readonly draft?: boolean;
+	}): Promise<CreatePrFromWorktreeResult>;
 	getPrDiff(options: {
 		readonly worktreePath: string;
 		readonly baseRef: string;
@@ -645,6 +683,138 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 			}
 
 			return worktreePath;
+		},
+
+		async resolveDefaultBranch(
+			localRepoPath: string,
+			options?: { readonly signal?: AbortSignal },
+		): Promise<string> {
+			const sym = await runCmd("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], localRepoPath, {
+				allowExitCodes: [0, 1, 128],
+				signal: options?.signal,
+			});
+			if (sym.exitCode === 0 && sym.stdout.trim()) {
+				return sym.stdout.trim().replace(/^origin\//, "");
+			}
+			for (const candidate of ["origin/main", "origin/master", "main", "master"]) {
+				const check = await runCmd("git", ["rev-parse", "--verify", "--quiet", candidate], localRepoPath, {
+					allowExitCodes: [0, 1, 128],
+					signal: options?.signal,
+				});
+				if (check.exitCode === 0) return candidate.replace(/^origin\//, "");
+			}
+			const head = await runCmd("git", ["rev-parse", "--abbrev-ref", "HEAD"], localRepoPath, {
+				allowExitCodes: [0, 1, 128],
+				signal: options?.signal,
+			});
+			const branch = head.stdout.trim();
+			return branch && branch !== "HEAD" ? branch : "main";
+		},
+
+		async ensureRepoWorktree({
+			localRepoPath,
+			ownerRepo,
+			runId,
+			baseBranch,
+			worktreesDir,
+			signal,
+		}): Promise<EnsureRepoWorktreeResult> {
+			await fs.mkdir(worktreesDir, { recursive: true });
+			const safeRepo = ownerRepo.replace(/[^a-zA-Z0-9._-]/g, "_");
+			const safeRun = runId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 32);
+			const worktreePath = path.join(worktreesDir, `${safeRepo}-run-${safeRun}`);
+
+			// Best-effort fetch of baseBranch so the run starts on fresh origin/<baseBranch> without touching local checkout.
+			await runCmd("git", ["fetch", "--no-tags", "origin", baseBranch], localRepoPath, {
+				allowExitCodes: [0, 128],
+				signal,
+			});
+
+			let targetRef = "HEAD";
+			for (const candidate of [`origin/${baseBranch}`, baseBranch, "HEAD"]) {
+				if (await commitExists(localRepoPath, candidate)) {
+					targetRef = candidate;
+					break;
+				}
+			}
+			const baseSha = (await runCmd("git", ["rev-parse", `${targetRef}^{commit}`], localRepoPath, { signal })).stdout.trim();
+
+			const exists = await pathExists(path.join(worktreePath, ".git"));
+			if (!exists) {
+				await fs.rm(worktreePath, { recursive: true, force: true });
+				await runCmd("git", ["worktree", "add", "--detach", worktreePath, baseSha], localRepoPath, { signal });
+			} else {
+				await runCmd("git", ["checkout", "--detach", "--force", baseSha], worktreePath, { signal });
+				await runCmd("git", ["clean", "-fd"], worktreePath, { signal });
+			}
+
+			return { worktreePath, baseSha };
+		},
+
+		async createPrFromWorktree({
+			worktreePath,
+			baseBranch,
+			baseSha,
+			branchName,
+			commitMessage,
+			title,
+			body,
+			draft = false,
+		}): Promise<CreatePrFromWorktreeResult> {
+			const cleanBranch = branchName.trim().replace(/^refs\/heads\//, "");
+			if (!cleanBranch || /[\s~^:?*[\]\\]/.test(cleanBranch) || cleanBranch.includes("..")) {
+				throw new Error(`Invalid target branch name: "${branchName}"`);
+			}
+			const lowerBranch = cleanBranch.toLowerCase();
+			if (lowerBranch === "main" || lowerBranch === "master" || lowerBranch === baseBranch.trim().toLowerCase()) {
+				throw new Error(
+					`Refusing to push repo agent changes directly to protected/base branch "${cleanBranch}". Choose a new feature branch name.`,
+				);
+			}
+
+			const statusRes = await runCmd("git", ["status", "--porcelain"], worktreePath);
+			let committed = false;
+			if (statusRes.stdout.trim().length > 0) {
+				await runCmd("git", ["add", "-A"], worktreePath);
+				await runCmd("git", ["commit", "-m", commitMessage.trim() || title.trim()], worktreePath);
+				committed = true;
+			}
+
+			const pushedSha = (await runCmd("git", ["rev-parse", "HEAD"], worktreePath)).stdout.trim();
+			if (!committed && pushedSha === baseSha) {
+				throw new Error("No local file changes or new commits found in the repo worktree to create a PR.");
+			}
+
+			await runCmd("git", ["push", "-u", "origin", `HEAD:refs/heads/${cleanBranch}`], worktreePath);
+
+			const prArgs = [
+				"pr",
+				"create",
+				"--base",
+				baseBranch,
+				"--head",
+				cleanBranch,
+				"--title",
+				title.trim(),
+				"--body",
+				body,
+			];
+			if (draft) prArgs.push("--draft");
+			const prRes = await runCmd("gh", prArgs, worktreePath);
+			const combinedOut = [prRes.stdout.trim(), prRes.stderr.trim()].filter(Boolean).join("\n");
+			const urlMatch = combinedOut.match(/https?:\/\/\S+\/pull\/(\d+)/i) ?? combinedOut.match(/https?:\/\/\S+/i);
+			const url = urlMatch?.[0] ?? "";
+			const number = urlMatch?.[1] ? Number.parseInt(urlMatch[1], 10) : undefined;
+			return {
+				branch: cleanBranch,
+				pushedSha,
+				committed,
+				url,
+				...(number !== undefined && Number.isFinite(number) ? { number } : {}),
+				title: title.trim(),
+				draft: Boolean(draft),
+				output: combinedOut || `Created PR on branch ${cleanBranch}`,
+			};
 		},
 
 		async getPrDiff({
@@ -1776,7 +1946,7 @@ export async function pruneOrphanWorktreesOnDisk(options: {
 				// No .git file — check naming convention below
 			}
 
-			const matchesPrNaming = /-pr-\d+$/.test(entry.name);
+			const matchesPrNaming = /-(pr-\d+|run-[a-zA-Z0-9._-]+)$/.test(entry.name);
 			if (!linkedRepoRoot && !matchesPrNaming) {
 				continue;
 			}

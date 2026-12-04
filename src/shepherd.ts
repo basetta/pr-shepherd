@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -36,13 +37,14 @@ import {
 } from "./config.ts";
 import {
 	BudgetExceededError,
+	buildRepoRunInitialPrompt,
 	buildReviewPrompt,
 	checkBudgetExceeded,
 	createPrShepherdExtension,
 	utcDayKey,
 	type BudgetCheckResult,
 } from "./extension.ts";
-import { formatPrReviewMarkdown } from "./export.ts";
+import { formatPrReviewMarkdown, formatRepoRunMarkdown } from "./export.ts";
 import {
 	createCliGitHubAdapter,
 	inspectWorktreeChanges,
@@ -56,13 +58,16 @@ import {
 	type WorktreeGcResult,
 } from "./git.ts";
 import { inferModelPricing } from "./pi-models.ts";
+import { discoverSkills, loadSelectedSkills, type DiscoveredSkill } from "./skills.ts";
 import {
+	CreatePrApproval,
 	makePrKey,
 	PollNowSignal,
 	pollSignalKey,
 	PostReviewApproval,
 	PrStateDoc,
 	PushChangesApproval,
+	RepoRunDoc,
 	ShepherdRegistryDoc,
 	type ApprovalKind,
 	type FindingStatus,
@@ -73,8 +78,12 @@ import {
 	type PrFinding,
 	type PrLifecycleStatus,
 	type PrState,
+	type RepoRunState,
+	type RepoRunStatus,
 	type ReviewEvent,
+	type StoredLoadedSkill,
 	type TrackedPrRef,
+	type TrackedRepoRunRef,
 	type WatchedRepo,
 } from "./state.ts";
 
@@ -86,13 +95,18 @@ export interface PendingApproval {
 	readonly prNumber: number;
 	readonly prTitle: string;
 	readonly signalKey: string;
-	readonly event: ReviewEvent | "PUSH";
+	readonly event: ReviewEvent | "PUSH" | "CREATE_PR";
 	readonly body: string;
 	readonly inlineComments?: readonly InlineReviewComment[];
 	readonly commitMessage?: string;
 	readonly headRef?: string;
 	readonly isBotBranch?: boolean;
 	readonly forceWithLease?: boolean;
+	readonly runId?: string;
+	readonly ownerRepo?: string;
+	readonly branchName?: string;
+	readonly baseBranch?: string;
+	readonly prDraft?: boolean;
 	readonly until?: number;
 }
 
@@ -174,15 +188,43 @@ export interface TranscriptMessage {
 	readonly timestamp?: number;
 }
 
+export interface RepoRunSummaryRow {
+	readonly ref: TrackedRepoRunRef;
+	readonly state: RepoRunState | undefined;
+	readonly model?: ModelRef;
+	readonly usage?: UsageSummary;
+	readonly busy: boolean;
+	readonly awaitingApproval: boolean;
+	readonly approvalKind?: ApprovalKind;
+	readonly activity?: string;
+	readonly activityDetail?: string;
+	readonly startedAt?: number;
+}
+
+export interface RepoRunDetails {
+	readonly ref: TrackedRepoRunRef;
+	readonly state: RepoRunState | undefined;
+	readonly model?: ModelRef;
+	readonly usage: UsageSummary;
+	readonly pendingApproval?: PendingApproval;
+	readonly recentMessages: readonly TranscriptMessage[];
+	readonly live?: LiveState;
+}
+
 export interface AgentRunRow {
+	readonly kind?: "pr" | "repo";
 	readonly conversationId: ConversationId;
 	readonly prKey?: string;
+	readonly runId?: string;
+	readonly ownerRepo?: string;
 	readonly repoShort?: string;
 	readonly prNumber?: number;
+	readonly skills?: readonly string[];
 	readonly label: string;
 	readonly title?: string;
 	readonly status: "working" | "approval" | "idle";
 	readonly prStatus?: PrLifecycleStatus;
+	readonly repoRunStatus?: RepoRunStatus;
 	readonly isStalled?: boolean;
 	readonly retrying?: { readonly attempt: number; readonly error: string };
 	readonly approvalKind?: ApprovalKind;
@@ -220,6 +262,7 @@ export interface AgentsOverview {
 export interface TuiSnapshot {
 	readonly rows: PrSummaryRow[];
 	readonly repos: WatchedRepo[];
+	readonly repoRuns?: RepoRunSummaryRow[];
 	readonly approvals: PendingApproval[];
 	readonly activity: AgentActivity;
 	readonly overview: AgentsOverview;
@@ -294,7 +337,11 @@ export function summarizeUsageState(state: UsageState | undefined): UsageSummary
 	};
 }
 
-const APPROVAL_SIGNAL_NAMES = new Set<string>([PostReviewApproval.name, PushChangesApproval.name]);
+const APPROVAL_SIGNAL_NAMES = new Set<string>([
+	PostReviewApproval.name,
+	PushChangesApproval.name,
+	CreatePrApproval.name,
+]);
 
 export function isApprovalParkedTask(task: LiveTaskLike): boolean {
 	if (task.kind !== "pi.tool" || task.state.status !== "sleeping") return false;
@@ -777,6 +824,9 @@ export class PrShepherd {
 		for (const ref of Object.values(reg?.prs ?? {})) {
 			if (ref.worktreePath) activeWorktreePaths.add(ref.worktreePath);
 		}
+		for (const run of Object.values(reg?.repoRuns ?? {})) {
+			if (run.worktreePath) activeWorktreePaths.add(run.worktreePath);
+		}
 		const watchedRepoPaths = Object.values(reg?.repos ?? {}).map((r) => r.localPath);
 		return await pruneOrphanWorktreesOnDisk({
 			worktreesDir: this.config.worktreesDir,
@@ -968,6 +1018,10 @@ export class PrShepherd {
 		for (const ref of Object.values(reg?.prs ?? {})) {
 			prByConv.set(ref.conversationId, ref);
 		}
+		const repoRunByConv = new Map<ConversationId, TrackedRepoRunRef>();
+		for (const run of Object.values(reg?.repoRuns ?? {})) {
+			repoRunByConv.set(run.conversationId, run);
+		}
 
 		const workingAgents: WorkingAgentInfo[] = [];
 		for (const conversationId of summary.workingConversationIds) {
@@ -978,12 +1032,26 @@ export class PrShepherd {
 				this.harness.snapshot(UsageDoc, conversationId, context),
 			]);
 			const ref = prByConv.get(conversationId);
-			const prKey = ref?.key ?? (prState?.forkedFromPrKey ? `${prState.forkedFromPrKey} (fork)` : undefined);
+			const runRef = repoRunByConv.get(conversationId);
+			const prKey =
+				ref?.key ??
+				(runRef
+					? `${runRef.ownerRepo}#${runRef.id}`
+					: prState?.forkedFromPrKey
+						? `${prState.forkedFromPrKey} (fork)`
+						: undefined);
+			const runRepoShort = runRef
+				? runRef.ownerRepo.includes("/")
+					? runRef.ownerRepo.split("/")[1]!
+					: runRef.ownerRepo
+				: undefined;
 			const label = ref
 				? `#${ref.number}`
-				: prState?.forkedFromPrKey
-					? `fork:${prState.forkedFromPrKey}`
-					: `conv:${conversationId}`;
+				: runRef
+					? `repo:${runRepoShort ?? runRef.ownerRepo}`
+					: prState?.forkedFromPrKey
+						? `fork:${prState.forkedFromPrKey}`
+						: `conv:${conversationId}`;
 			const detail = extractLiveDetail(live);
 			const startedAt = startedAtByConv.get(conversationId);
 			const usage = summarizeUsageState(usageState);
@@ -1025,11 +1093,17 @@ export class PrShepherd {
 
 		const repos = Object.values(reg?.repos ?? {});
 		const refs = Object.values(reg?.prs ?? {}).sort((a, b) => b.number - a.number);
+		const repoRunRefs = Object.values(reg?.repoRuns ?? {}).sort((a, b) => b.createdAt - a.createdAt);
 		const prByConv = new Map<ConversationId, TrackedPrRef>();
+		const repoRunByConv = new Map<ConversationId, TrackedRepoRunRef>();
 		const convIds = new Set<ConversationId>();
 		for (const ref of refs) {
 			prByConv.set(ref.conversationId, ref);
 			convIds.add(ref.conversationId);
+		}
+		for (const runRef of repoRunRefs) {
+			repoRunByConv.set(runRef.conversationId, runRef);
+			convIds.add(runRef.conversationId);
 		}
 		for (const id of summary.workingConversationIds) convIds.add(id);
 		for (const id of summary.awaitingApprovalConversationIds) convIds.add(id);
@@ -1040,17 +1114,18 @@ export class PrShepherd {
 			convIds.add(approval.conversationId);
 		}
 
-		// Read each conversation's 4 small docs once in parallel instead of 3x sequentially.
+		// Read each conversation's small docs once in parallel instead of 3x sequentially.
 		const convList = [...convIds];
 		const convSnaps = await Promise.all(
 			convList.map(async (conversationId) => {
-				const [state, live, agent, usageState] = await Promise.all([
+				const [state, repoRunState, live, agent, usageState] = await Promise.all([
 					this.harness.snapshot(PrStateDoc, conversationId, context),
+					this.harness.snapshot(RepoRunDoc, conversationId, context),
 					this.harness.snapshot(LiveDoc, conversationId, context),
 					this.harness.snapshot(AgentDoc, conversationId, context),
 					this.harness.snapshot(UsageDoc, conversationId, context),
 				]);
-				return { conversationId, state, live, agent, usageState, usage: summarizeUsageState(usageState) };
+				return { conversationId, state, repoRunState, live, agent, usageState, usage: summarizeUsageState(usageState) };
 			}),
 		);
 		const snapByConv = new Map(convSnaps.map((s) => [s.conversationId, s]));
@@ -1075,16 +1150,50 @@ export class PrShepherd {
 			};
 		});
 
+		const repoRuns: RepoRunSummaryRow[] = repoRunRefs.map((ref) => {
+			const snap = snapByConv.get(ref.conversationId);
+			const approval = approvalByConv.get(ref.conversationId);
+			const busy = summary.workingConversationIds.has(ref.conversationId);
+			const activityDetail = busy ? extractLiveDetail(snap?.live) : undefined;
+			const startedAt = busy ? startedAtByConv.get(ref.conversationId) : undefined;
+			return {
+				ref,
+				state: snap?.repoRunState,
+				...(snap?.agent?.model ? { model: snap.agent.model } : {}),
+				usage: snap?.usage ?? summarizeUsageState(undefined),
+				busy,
+				awaitingApproval: Boolean(approval),
+				...(approval ? { approvalKind: approval.kind } : {}),
+				...(busy ? { activity: formatLiveActivity(snap?.live) ?? "working" } : {}),
+				...(activityDetail ? { activityDetail } : {}),
+				...(startedAt !== undefined ? { startedAt } : {}),
+			};
+		});
+
 		const workingAgents: WorkingAgentInfo[] = [];
 		for (const conversationId of summary.workingConversationIds) {
 			const snap = snapByConv.get(conversationId);
 			const ref = prByConv.get(conversationId);
-			const prKey = ref?.key ?? (snap?.state?.forkedFromPrKey ? `${snap.state.forkedFromPrKey} (fork)` : undefined);
+			const runRef = repoRunByConv.get(conversationId);
+			const prKey =
+				ref?.key ??
+				(runRef
+					? `${runRef.ownerRepo}#${runRef.id}`
+					: snap?.state?.forkedFromPrKey
+						? `${snap.state.forkedFromPrKey} (fork)`
+						: undefined);
+			const runRepoShort = runRef
+				? runRef.ownerRepo.includes("/")
+					? runRef.ownerRepo.split("/")[1]!
+					: runRef.ownerRepo
+				: undefined;
 			const label = ref
 				? `#${ref.number}`
-				: snap?.state?.forkedFromPrKey
-					? `fork:${snap.state.forkedFromPrKey}`
-					: `conv:${conversationId}`;
+				: runRef
+					? `repo:${runRepoShort ?? runRef.ownerRepo}`
+					: snap?.state?.forkedFromPrKey
+						? `fork:${snap.state.forkedFromPrKey}`
+						: `conv:${conversationId}`;
 			const detail = extractLiveDetail(snap?.live);
 			const startedAt = startedAtByConv.get(conversationId);
 			workingAgents.push({
@@ -1113,26 +1222,33 @@ export class PrShepherd {
 
 		const agents: AgentRunRow[] = [];
 		let stalledCount = 0;
-		for (const { conversationId, live, state: prState, agent: agentDoc, usage } of convSnaps) {
+		for (const { conversationId, live, state: prState, repoRunState, agent: agentDoc, usage } of convSnaps) {
 			const ref = prByConv.get(conversationId);
+			const runRef = repoRunByConv.get(conversationId);
+			const isRepoRun = Boolean(runRef || repoRunState?.id);
 			const approval = approvalByConv.get(conversationId);
 			const isWorking = summary.workingConversationIds.has(conversationId);
 			const status: AgentRunRow["status"] = isWorking ? "working" : approval ? "approval" : "idle";
 
 			const prKey = ref?.key ?? (prState?.forkedFromPrKey ? `${prState.forkedFromPrKey} (fork)` : undefined);
-			const ownerRepo = ref?.ownerRepo ?? prState?.ownerRepo;
+			const runId = runRef?.id ?? (repoRunState?.id || undefined);
+			const ownerRepo = ref?.ownerRepo ?? runRef?.ownerRepo ?? prState?.ownerRepo ?? (repoRunState?.ownerRepo || undefined);
 			const repoShort = ownerRepo
 				? ownerRepo.includes("/")
 					? ownerRepo.split("/")[1]!
 					: ownerRepo
 				: undefined;
+			const skills = runRef?.skills ?? repoRunState?.skills;
 			const label = ref
 				? `#${ref.number}`
-				: prState?.forkedFromPrKey
-					? `fork:${prState.forkedFromPrKey}`
-					: `conv:${conversationId}`;
+				: isRepoRun
+					? `[REPO] ${repoShort ?? ownerRepo ?? runId ?? conversationId}`
+					: prState?.forkedFromPrKey
+						? `fork:${prState.forkedFromPrKey}`
+						: `conv:${conversationId}`;
 			const isStalled = Boolean(
-				!isWorking &&
+				!isRepoRun &&
+					!isWorking &&
 					!approval &&
 					prState?.status === "reviewing" &&
 					ref &&
@@ -1149,27 +1265,45 @@ export class PrShepherd {
 			const detail = isWorking ? extractLiveDetail(live) : undefined;
 			const liveSteps = isWorking ? extractLiveSteps(live, 4) : [];
 			const startedAt = isWorking ? startedAtByConv.get(conversationId) : undefined;
-			const updatedMs = ref?.updatedAt ? Date.parse(ref.updatedAt) : Number.NaN;
+			const updatedMs = ref?.updatedAt
+				? Date.parse(ref.updatedAt)
+				: (repoRunState?.updatedAt ?? runRef?.updatedAt ?? runRef?.createdAt ?? Number.NaN);
 			const lastActivityAt = startedAt ?? (Number.isFinite(updatedMs) ? updatedMs : undefined);
 			const rowActivity = isWorking
 				? (formatLiveActivity(live) ?? "working")
 				: approval
 					? approval.kind === "push"
 						? `awaiting push approval (${approval.headRef ?? ref?.headRef ?? ""})`
-						: `awaiting ${approval.event} review approval`
+						: approval.kind === "create_pr"
+							? `awaiting create PR approval (${approval.branchName ?? ""})`
+							: `awaiting ${approval.event} review approval`
 					: isStalled
 						? "stalled in reviewing (press r to retry)"
-						: (prState?.status ?? "idle");
+						: isRepoRun
+							? (repoRunState?.status ?? runRef?.status ?? "idle")
+							: (prState?.status ?? "idle");
+
+			const title =
+				ref?.title ??
+				prState?.title ??
+				(isRepoRun ? (repoRunState?.taskPrompt || runRef?.prompt) : undefined);
 
 			agents.push({
+				kind: isRepoRun ? "repo" : "pr",
 				conversationId,
 				...(prKey ? { prKey } : {}),
+				...(runId ? { runId } : {}),
+				...(ownerRepo ? { ownerRepo } : {}),
 				...(repoShort ? { repoShort } : {}),
 				...(ref ? { prNumber: ref.number } : {}),
+				...(skills && skills.length > 0 ? { skills } : {}),
 				label,
-				...(ref?.title ? { title: ref.title } : prState?.title ? { title: prState.title } : {}),
+				...(title ? { title } : {}),
 				status,
 				...(prState?.status ? { prStatus: prState.status } : {}),
+				...(isRepoRun && (repoRunState?.status ?? runRef?.status)
+					? { repoRunStatus: repoRunState?.status ?? runRef?.status }
+					: {}),
 				...(isStalled ? { isStalled: true } : {}),
 				...(retrying ? { retrying } : {}),
 				...(approval ? { approvalKind: approval.kind } : {}),
@@ -1204,6 +1338,13 @@ export class PrShepherd {
 			cur.prCount += 1;
 			cur.totalTokens += row.usage?.totalTokens ?? 0;
 			cur.totalCost += row.usage?.totalCost ?? 0;
+			repoUsageMap.set(ownerRepo, cur);
+		}
+		for (const runRow of repoRuns) {
+			const ownerRepo = runRow.ref.ownerRepo;
+			const cur = repoUsageMap.get(ownerRepo) ?? { prCount: 0, totalTokens: 0, totalCost: 0 };
+			cur.totalTokens += runRow.usage?.totalTokens ?? 0;
+			cur.totalCost += runRow.usage?.totalCost ?? 0;
 			repoUsageMap.set(ownerRepo, cur);
 		}
 		const usageByRepo: RepoUsageSummary[] = [...repoUsageMap.entries()]
@@ -1242,7 +1383,15 @@ export class PrShepherd {
 			polling: summary.polling,
 		};
 
-		return { rows, repos, approvals, activity, overview, ...(reg?.viewerLogin ? { viewerLogin: reg.viewerLogin } : {}) };
+		return {
+			rows,
+			repos,
+			repoRuns,
+			approvals,
+			activity,
+			overview,
+			...(reg?.viewerLogin ? { viewerLogin: reg.viewerLogin } : {}),
+		};
 	}
 
 	async getAgentsOverview(context: Context = BACKGROUND_CONTEXT): Promise<AgentsOverview> {
@@ -1331,7 +1480,12 @@ export class PrShepherd {
 		const approvals = await this.listPendingApprovals(context);
 		const parked = approvals.find((a) => a.conversationId === conversationId);
 		if (!parked) return false;
-		const signalToken = parked.kind === "push" ? PushChangesApproval : PostReviewApproval;
+		const signalToken =
+			parked.kind === "push"
+				? PushChangesApproval
+				: parked.kind === "create_pr"
+					? CreatePrApproval
+					: PostReviewApproval;
 		const sigResult = await this.harness.signal(
 			parked.taskId,
 			signalToken,
@@ -1375,12 +1529,17 @@ export class PrShepherd {
 		const cleanPositive = (v: number | undefined): number | undefined =>
 			typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
 		const maxCostPerPr = cleanPositive(next?.maxCostPerPr);
+		const maxCostPerRun = cleanPositive(next?.maxCostPerRun);
 		const maxDailyCost = cleanPositive(next?.maxDailyCost);
 		const maxSessionCost = cleanPositive(next?.maxSessionCost);
 		const normalized: BudgetConfig | undefined =
-			maxCostPerPr !== undefined || maxDailyCost !== undefined || maxSessionCost !== undefined
+			maxCostPerPr !== undefined ||
+			maxCostPerRun !== undefined ||
+			maxDailyCost !== undefined ||
+			maxSessionCost !== undefined
 				? {
 						...(maxCostPerPr !== undefined ? { maxCostPerPr } : {}),
+						...(maxCostPerRun !== undefined ? { maxCostPerRun } : {}),
 						...(maxDailyCost !== undefined ? { maxDailyCost } : {}),
 						...(maxSessionCost !== undefined ? { maxSessionCost } : {}),
 					}
@@ -1402,14 +1561,21 @@ export class PrShepherd {
 	async #getBudgetUsageSnapshot(
 		conversationId: ConversationId | undefined,
 		context: Context,
-	): Promise<{ readonly sessionCostUsd: number; readonly dailyCostUsd: number; readonly prCostUsd: number }> {
-		const [rawSession, rawPr, reg] = await Promise.all([
+	): Promise<{
+		readonly sessionCostUsd: number;
+		readonly dailyCostUsd: number;
+		readonly prCostUsd: number;
+		readonly runCostUsd?: number;
+	}> {
+		const [rawSession, rawConv, repoRunDoc, reg] = await Promise.all([
 			this.harness.usage(context),
 			conversationId ? this.harness.snapshot(UsageDoc, conversationId, context) : Promise.resolve(undefined),
+			conversationId ? this.harness.snapshot(RepoRunDoc, conversationId, context) : Promise.resolve(undefined),
 			this.harness.snapshot(ShepherdRegistryDoc, context),
 		]);
 		const sessionCostUsd = summarizeUsageState(rawSession).totalCost;
-		const prCostUsd = summarizeUsageState(rawPr).totalCost;
+		const convCostUsd = summarizeUsageState(rawConv).totalCost;
+		const isRepoRun = Boolean(repoRunDoc?.id);
 		const todayKey = utcDayKey(this.#now());
 
 		let dailyCostUsd: number;
@@ -1431,7 +1597,9 @@ export class PrShepherd {
 				}, context)
 				.catch(() => {});
 		}
-		return { sessionCostUsd, dailyCostUsd, prCostUsd };
+		return isRepoRun
+			? { sessionCostUsd, dailyCostUsd, prCostUsd: 0, runCostUsd: convCostUsd }
+			: { sessionCostUsd, dailyCostUsd, prCostUsd: convCostUsd };
 	}
 
 	async getDailyCostUsd(context: Context = BACKGROUND_CONTEXT): Promise<number> {
@@ -1766,6 +1934,10 @@ export class PrShepherd {
 				const conv = await this.harness.conversation(ref.conversationId, context);
 				await conv?.configure({ model }, context);
 			}
+			for (const run of Object.values(reg?.repoRuns ?? {})) {
+				const conv = await this.harness.conversation(run.conversationId, context);
+				await conv?.configure({ model }, context);
+			}
 		}
 	}
 
@@ -1793,11 +1965,19 @@ export class PrShepherd {
 			if (record.kind !== "pi.tool" || record.state.status !== "sleeping") continue;
 
 			const matchingSignal = record.state.signals?.find(
-				(s) => s.signal === PostReviewApproval.name || s.signal === PushChangesApproval.name,
+				(s) =>
+					s.signal === PostReviewApproval.name ||
+					s.signal === PushChangesApproval.name ||
+					s.signal === CreatePrApproval.name,
 			);
 			if (!matchingSignal) continue;
 
-			const kind: ApprovalKind = matchingSignal.signal === PushChangesApproval.name ? "push" : "review";
+			const kind: ApprovalKind =
+				matchingSignal.signal === PushChangesApproval.name
+					? "push"
+					: matchingSignal.signal === CreatePrApproval.name
+						? "create_pr"
+						: "review";
 
 			const input = record.input as ToolTaskInput | undefined;
 			if (input?.kind !== "model") continue;
@@ -1805,17 +1985,61 @@ export class PrShepherd {
 			const conv = await this.harness.conversation(record.conversationId, context);
 			if (!conv) continue;
 
-			const [assistantEntry, prState] = await Promise.all([
+			const [assistantEntry, prState, repoRunState] = await Promise.all([
 				conv.commit((tx) => tx.entry(AssistantEntry, input.assistant), context),
 				this.harness.snapshot(PrStateDoc, record.conversationId, context),
+				this.harness.snapshot(RepoRunDoc, record.conversationId, context),
 			]);
-			if (prState?.status === "closed") continue;
+			if (kind !== "create_pr" && prState?.status === "closed") continue;
+			if (kind === "create_pr" && repoRunState?.status === "aborted") continue;
 			const msg = assistantEntry?.model?.[0] as AssistantMessage | undefined;
 			const call = msg?.content.find(
 				(block): block is ToolCall => block.type === "toolCall" && block.id === input.callId,
 			);
 
-			if (kind === "push") {
+			if (kind === "create_pr") {
+				const callArgs = (call?.arguments ?? {}) as {
+					title?: string;
+					body?: string;
+					branchName?: string;
+					commitMessage?: string;
+					baseBranch?: string;
+					draft?: boolean;
+				};
+				const title = callArgs.title ?? "(untitled PR)";
+				const branchName = callArgs.branchName ?? "(no branch)";
+				const baseBranch = callArgs.baseBranch ?? repoRunState?.baseBranch ?? "main";
+				const commitMessage = callArgs.commitMessage ?? title;
+				const prDraft = Boolean(callArgs.draft);
+				const ownerRepo = repoRunState?.ownerRepo || "";
+				const runId = repoRunState?.id || String(record.conversationId);
+				const summaryLines = [
+					`Repository: ${ownerRepo || "(unknown)"}`,
+					`Branch: ${branchName} -> ${baseBranch}${prDraft ? " (draft)" : ""}`,
+					`Title: ${title}`,
+					`Commit message: ${commitMessage}`,
+					"",
+					callArgs.body ?? "(no PR description provided)",
+				];
+				approvals.push({
+					kind,
+					taskId: record.id,
+					conversationId: record.conversationId,
+					prKey: ownerRepo ? `${ownerRepo}#${runId}` : runId,
+					runId,
+					...(ownerRepo ? { ownerRepo } : {}),
+					prNumber: 0,
+					prTitle: title,
+					signalKey: matchingSignal.key,
+					event: "CREATE_PR",
+					body: summaryLines.join("\n"),
+					commitMessage,
+					branchName,
+					baseBranch,
+					prDraft,
+					until: record.state.until,
+				});
+			} else if (kind === "push") {
 				const callArgs = (call?.arguments ?? {}) as {
 					commitMessage?: string;
 					summary?: string;
@@ -1896,6 +2120,9 @@ export class PrShepherd {
 			readonly overrideEvent?: ReviewEvent;
 			readonly overrideBody?: string;
 			readonly overrideCommitMessage?: string;
+			readonly overrideTitle?: string;
+			readonly overrideBranchName?: string;
+			readonly overrideDraft?: boolean;
 		},
 		context: Context = BACKGROUND_CONTEXT,
 	): Promise<{ readonly approval: PendingApproval; readonly result: string }> {
@@ -1905,11 +2132,36 @@ export class PrShepherd {
 
 		const match =
 			approvals.find((a) => String(a.taskId) === trimmed) ??
+			approvals.find((a) => a.runId === trimmed) ??
 			approvals.find((a) => a.prKey === trimmed) ??
-			(Number.isFinite(num) ? approvals.find((a) => a.prNumber === num) : undefined);
+			(Number.isFinite(num) && num > 0 ? approvals.find((a) => a.prNumber === num) : undefined);
 
 		if (!match) {
 			throw new Error(`No pending approval found for "${identifier}".`);
+		}
+
+		if (match.kind === "create_pr") {
+			const payload: {
+				allow: boolean;
+				note?: string;
+				overrideTitle?: string;
+				overrideBody?: string;
+				overrideBranch?: string;
+				overrideCommitMessage?: string;
+				overrideDraft?: boolean;
+			} = {
+				allow: decision.allow,
+				...(decision.note !== undefined ? { note: decision.note } : {}),
+				...(decision.overrideTitle !== undefined ? { overrideTitle: decision.overrideTitle } : {}),
+				...(decision.overrideBody !== undefined ? { overrideBody: decision.overrideBody } : {}),
+				...(decision.overrideBranchName !== undefined ? { overrideBranch: decision.overrideBranchName } : {}),
+				...(decision.overrideCommitMessage !== undefined
+					? { overrideCommitMessage: decision.overrideCommitMessage }
+					: {}),
+				...(decision.overrideDraft !== undefined ? { overrideDraft: decision.overrideDraft } : {}),
+			};
+			const result = await this.harness.signal(match.taskId, CreatePrApproval, match.signalKey, payload, context);
+			return { approval: match, result };
 		}
 
 		if (match.kind === "push") {
@@ -2708,6 +2960,555 @@ export class PrShepherd {
 			context,
 		);
 		return { ref, findingId: findingInfo.id, delivery };
+	}
+
+	async resolveRepo(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<WatchedRepo> {
+		const repos = await this.listRepos(context);
+		if (repos.length === 0) {
+			throw new Error("No watched repositories configured.");
+		}
+		const trimmed = identifier.trim();
+		const lower = trimmed.toLowerCase();
+		const resolvedPath = path.resolve(trimmed);
+
+		const exact =
+			repos.find((r) => r.ownerRepo.toLowerCase() === lower) ??
+			repos.find((r) => r.localPath === trimmed || path.resolve(r.localPath) === resolvedPath);
+		if (exact) return exact;
+
+		const shortMatches = repos.filter((r) => {
+			const shortName = r.ownerRepo.includes("/") ? r.ownerRepo.split("/")[1]! : r.ownerRepo;
+			return shortName.toLowerCase() === lower;
+		});
+		if (shortMatches.length === 1) return shortMatches[0]!;
+		if (shortMatches.length > 1) {
+			throw new Error(
+				`Ambiguous repository "${identifier}" (matches ${shortMatches.map((r) => r.ownerRepo).join(", ")}). Use owner/repo.`,
+			);
+		}
+
+		const subMatches = repos.filter((r) => r.ownerRepo.toLowerCase().includes(lower));
+		if (subMatches.length === 1) return subMatches[0]!;
+
+		throw new Error(`Watched repository "${identifier}" not found.`);
+	}
+
+	async listRepoSkills(
+		repoIdentifier?: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{ readonly repo?: WatchedRepo; readonly skills: readonly DiscoveredSkill[] }> {
+		const repo = repoIdentifier ? await this.resolveRepo(repoIdentifier, context) : undefined;
+		const ov = repo ? resolveRepoOverride(this.config.repoOverrides, repo.ownerRepo) : undefined;
+		const skills = await discoverSkills({
+			...(repo ? { repoPath: repo.localPath } : {}),
+			...(this.config.skillDirs ? { skillDirs: this.config.skillDirs } : {}),
+			...(this.config.skillSources ? { skillSources: this.config.skillSources } : {}),
+			...(this.config.enabledSkills ? { enabledSkills: this.config.enabledSkills } : {}),
+			...(this.config.disabledSkills ? { disabledSkills: this.config.disabledSkills } : {}),
+			...(ov?.enabledSkills ? { repoEnabledSkills: ov.enabledSkills } : {}),
+			...(ov?.defaultSkills ? { defaultSkills: ov.defaultSkills } : {}),
+		});
+		return { ...(repo ? { repo } : {}), skills };
+	}
+
+	async startRepoRun(
+		repoIdentifier: string,
+		options: {
+			readonly prompt?: string;
+			readonly skills?: readonly string[];
+			readonly baseBranch?: string;
+			readonly ignoreBudget?: boolean;
+		},
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{ readonly ref: TrackedRepoRunRef; readonly state: RepoRunState }> {
+		if (!this.adapter.ensureRepoWorktree) {
+			throw new Error("Configured GitHub adapter does not support isolated repository worktrees.");
+		}
+		const repo = await this.resolveRepo(repoIdentifier, context);
+		const ov = resolveRepoOverride(this.config.repoOverrides, repo.ownerRepo);
+
+		const activeBudget = this.#budgetRef.current;
+		if (!options.ignoreBudget && activeBudget) {
+			const usage = await this.#getBudgetUsageSnapshot(undefined, context);
+			const budgetCheck = checkBudgetExceeded(activeBudget, usage);
+			if (budgetCheck.exceeded) {
+				throw new BudgetExceededError(budgetCheck);
+			}
+		}
+
+		const requestedSkillNames = options.skills !== undefined ? [...options.skills] : [...(ov?.defaultSkills ?? [])];
+		let loadedSkills: StoredLoadedSkill[] = [];
+		if (requestedSkillNames.length > 0) {
+			const { skills: discovered } = await this.listRepoSkills(repo.ownerRepo, context);
+			const loaded = await loadSelectedSkills(discovered, requestedSkillNames);
+			loadedSkills = loaded.map((s) => ({
+				name: s.name,
+				description: s.description,
+				baseDir: s.baseDir,
+				filePath: s.filePath,
+				body: s.body,
+			}));
+		}
+
+		const trimmedPrompt = options.prompt?.trim() ?? "";
+		const effectivePrompt =
+			trimmedPrompt ||
+			(loadedSkills.length > 0
+				? `Execute the selected skill(s): ${loadedSkills.map((s) => s.name).join(", ")}.`
+				: "");
+		if (!effectivePrompt) {
+			throw new Error("Provide a task prompt or select at least one skill to start a repo run.");
+		}
+
+		const baseBranch =
+			options.baseBranch?.trim() ||
+			ov?.defaultBranch?.trim() ||
+			(this.adapter.resolveDefaultBranch ? await this.adapter.resolveDefaultBranch(repo.localPath) : "main");
+
+		const reg = await this.harness.snapshot(ShepherdRegistryDoc, context);
+		let runId = `run-${crypto.randomBytes(3).toString("hex")}`;
+		while (reg?.repoRuns?.[runId]) {
+			runId = `run-${crypto.randomBytes(3).toString("hex")}`;
+		}
+
+		const wt = await this.adapter.ensureRepoWorktree({
+			localRepoPath: repo.localPath,
+			ownerRepo: repo.ownerRepo,
+			runId,
+			baseBranch,
+			worktreesDir: this.config.worktreesDir,
+		});
+
+		const nowMs = this.#now();
+		const skillNames = loadedSkills.map((s) => s.name);
+		const model = this.getDefaultModel(repo.ownerRepo);
+		const thinkingLevel = this.getThinkingLevel(repo.ownerRepo);
+
+		const conv = await this.harness.createConversation(
+			{
+				ownership: { kind: "ownerless" },
+				init: async (tx, id) => {
+					const doc = await tx.doc(RepoRunDoc, id);
+					doc.id = runId;
+					doc.ownerRepo = repo.ownerRepo;
+					doc.localRepoPath = repo.localPath;
+					doc.worktreePath = wt.worktreePath;
+					doc.baseBranch = baseBranch;
+					doc.baseSha = wt.baseSha;
+					doc.taskPrompt = effectivePrompt;
+					doc.skills = [...skillNames];
+					doc.loadedSkills = loadedSkills.map((s) => ({ ...s }));
+					doc.status = "running";
+					doc.createdAt = nowMs;
+					doc.updatedAt = nowMs;
+					doc.findings = [];
+				},
+			},
+			context,
+		);
+		await conv.configure(
+			{
+				model,
+				...(thinkingLevel ? { thinkingLevel } : {}),
+				cwd: wt.worktreePath,
+			},
+			context,
+		);
+
+		const ref: TrackedRepoRunRef = {
+			id: runId,
+			ownerRepo: repo.ownerRepo,
+			localRepoPath: repo.localPath,
+			worktreePath: wt.worktreePath,
+			baseBranch,
+			baseSha: wt.baseSha,
+			prompt: effectivePrompt,
+			skills: [...skillNames],
+			conversationId: conv.id,
+			status: "running",
+			createdAt: nowMs,
+			updatedAt: nowMs,
+		};
+
+		await this.#root.commit(async (tx) => {
+			const doc = await tx.doc(ShepherdRegistryDoc);
+			if (!doc.repoRuns) doc.repoRuns = {};
+			doc.repoRuns[runId] = ref;
+		}, context);
+
+		if (options.ignoreBudget) {
+			this.#budgetOverrideConversations.add(conv.id);
+		}
+
+		const initialPrompt = buildRepoRunInitialPrompt({
+			ownerRepo: repo.ownerRepo,
+			baseBranch,
+			baseSha: wt.baseSha,
+			skills: skillNames,
+			taskPrompt: effectivePrompt,
+		});
+
+		await conv.submit(
+			{
+				type: "input",
+				content: initialPrompt,
+				whenBusy: "followUp",
+			},
+			context,
+		);
+
+		const state: RepoRunState = (await this.harness.snapshot(RepoRunDoc, conv.id, context)) ?? {
+			id: runId,
+			ownerRepo: repo.ownerRepo,
+			localRepoPath: repo.localPath,
+			worktreePath: wt.worktreePath,
+			baseBranch,
+			baseSha: wt.baseSha,
+			taskPrompt: effectivePrompt,
+			skills: [...skillNames],
+			loadedSkills,
+			status: "running",
+			createdAt: nowMs,
+			updatedAt: nowMs,
+			findings: [],
+		};
+
+		this.#onEvent?.(
+			`Started repo run ${runId} on ${repo.ownerRepo} (${skillNames.length > 0 ? skillNames.join(", ") : "no skills"})`,
+		);
+		return { ref, state };
+	}
+
+	async listRepoRuns(
+		repoIdentifier?: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<RepoRunSummaryRow[]> {
+		const repo = repoIdentifier ? await this.resolveRepo(repoIdentifier, context) : undefined;
+		const snap = await this.getTuiSnapshot(context);
+		const runs = snap.repoRuns ?? [];
+		return repo ? runs.filter((r) => r.ref.ownerRepo === repo.ownerRepo) : runs;
+	}
+
+	async resolveRepoRun(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<TrackedRepoRunRef> {
+		const reg = await this.harness.snapshot(ShepherdRegistryDoc, context);
+		const runs = Object.values(reg?.repoRuns ?? {});
+		const trimmed = identifier.trim();
+		const exact =
+			runs.find((r) => r.id === trimmed) ??
+			runs.find((r) => String(r.conversationId) === trimmed) ??
+			runs.find((r) => `${r.ownerRepo}#${r.id}` === trimmed);
+		if (exact) return exact;
+
+		const prefixMatches = runs.filter((r) => r.id.startsWith(trimmed));
+		if (prefixMatches.length === 1) return prefixMatches[0]!;
+		if (prefixMatches.length > 1) {
+			throw new Error(
+				`Ambiguous repo run "${identifier}" (matches ${prefixMatches.map((r) => r.id).join(", ")}).`,
+			);
+		}
+		throw new Error(`Repo run "${identifier}" not found.`);
+	}
+
+	async getRepoRunDetails(
+		identifier: string,
+		context: Context = BACKGROUND_CONTEXT,
+		options?: {
+			readonly includeWorktreeChanges?: boolean;
+			readonly knownApprovals?: readonly PendingApproval[];
+		},
+	): Promise<RepoRunDetails & { readonly agentChanges?: WorktreeChangesResult }> {
+		const ref = await this.resolveRepoRun(identifier, context);
+		const conv = await this.harness.conversation(ref.conversationId, context);
+		if (!conv) throw new Error(`Conversation ${ref.conversationId} not found for repo run ${ref.id}`);
+
+		const [state, agent, usageState, live, page, approvals] = await Promise.all([
+			this.harness.snapshot(RepoRunDoc, ref.conversationId, context),
+			this.harness.snapshot(AgentDoc, ref.conversationId, context),
+			this.harness.snapshot(UsageDoc, ref.conversationId, context),
+			this.harness.snapshot(LiveDoc, ref.conversationId, context),
+			conv.entries({ order: "descending" }, 60, undefined, context),
+			options?.knownApprovals !== undefined
+				? Promise.resolve(options.knownApprovals)
+				: this.listPendingApprovals(context),
+		]);
+
+		const agentChanges =
+			options?.includeWorktreeChanges === false
+				? undefined
+				: await inspectWorktreeChanges({
+						worktreePath: ref.worktreePath,
+						baseHeadSha: state?.baseSha || ref.baseSha,
+					});
+
+		const recentMessages: TranscriptMessage[] = [];
+		const orderedEntries = [...page.items].reverse();
+		for (const entry of orderedEntries) {
+			for (const msg of entry.model ?? []) {
+				if (msg.role === "user") {
+					const rawText =
+						typeof msg.content === "string"
+							? msg.content
+							: msg.content.map((c) => (c.type === "text" ? c.text : "[image]")).join("");
+					const text = compactUserPrompt(rawText);
+					if (text) {
+						recentMessages.push({
+							role: "user",
+							text,
+							...(typeof msg.timestamp === "number" ? { timestamp: msg.timestamp } : {}),
+						});
+					}
+				} else if (msg.role === "assistant") {
+					const text = extractAssistantText(msg);
+					const toolSummaries = msg.content
+						.filter((b): b is ToolCall => b.type === "toolCall")
+						.map((call) => `→ ${formatToolCallSummary(call)}`);
+					const parts = [text, ...toolSummaries].filter(Boolean);
+					if (parts.length > 0) {
+						recentMessages.push({
+							role: "assistant",
+							text: parts.join("\n"),
+							...(typeof msg.timestamp === "number" ? { timestamp: msg.timestamp } : {}),
+						});
+					}
+				} else if (msg.role === "toolResult") {
+					const tr = msg as ToolResultMessage;
+					const preview = summarizeToolResult(tr);
+					recentMessages.push({
+						role: "tool",
+						toolName: tr.toolName,
+						isError: tr.isError,
+						...(typeof tr.durationMs === "number" ? { durationMs: tr.durationMs } : {}),
+						...(typeof tr.timestamp === "number" ? { timestamp: tr.timestamp } : {}),
+						text: preview,
+					});
+				}
+			}
+		}
+
+		const inferredReplies = extractFindingAgentReplies(orderedEntries);
+		const enrichedState: RepoRunState | undefined = state
+			? {
+					...state,
+					findings: state.findings.map((f) => {
+						if (f.agentResponse || !f.userResponse) return f;
+						const inferred = inferredReplies.get(f.id);
+						return inferred ? { ...f, agentResponse: inferred } : f;
+					}),
+				}
+			: undefined;
+
+		const pendingApproval = approvals.find((a) => a.conversationId === ref.conversationId);
+		return {
+			ref,
+			state: enrichedState,
+			...(agent?.model ? { model: agent.model } : {}),
+			usage: summarizeUsageState(usageState),
+			...(live ? { live } : {}),
+			recentMessages,
+			...(pendingApproval ? { pendingApproval } : {}),
+			...(agentChanges ? { agentChanges } : {}),
+		};
+	}
+
+	async getRepoRunChanges(
+		identifier: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{ readonly ref: TrackedRepoRunRef; readonly changes: WorktreeChangesResult }> {
+		const ref = await this.resolveRepoRun(identifier, context);
+		const state = await this.harness.snapshot(RepoRunDoc, ref.conversationId, context);
+		const changes = await inspectWorktreeChanges({
+			worktreePath: ref.worktreePath,
+			baseHeadSha: state?.baseSha || ref.baseSha,
+		});
+		return { ref, changes };
+	}
+
+	async steerRepoRun(
+		identifier: string,
+		prompt: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{ readonly ref: TrackedRepoRunRef; readonly mode: "woke_approval" | "steer" | "followUp" }> {
+		const ref = await this.resolveRepoRun(identifier, context);
+		const conv = await this.harness.conversation(ref.conversationId, context);
+		if (!conv) throw new Error(`Conversation ${ref.conversationId} not found for repo run ${ref.id}`);
+
+		const nowMs = this.#now();
+		await this.#root.commit(async (tx) => {
+			const doc = await tx.doc(RepoRunDoc, ref.conversationId);
+			doc.status = "running";
+			doc.updatedAt = nowMs;
+			const reg = await tx.doc(ShepherdRegistryDoc);
+			const tracked = reg.repoRuns?.[ref.id];
+			if (tracked) {
+				tracked.status = "running";
+				tracked.updatedAt = nowMs;
+			}
+		}, context);
+
+		const woke = await this.#dismissParkedApprovalForConv(
+			ref.conversationId,
+			`Human sent a new instruction:\n\n${prompt}`,
+			context,
+		);
+		if (woke) {
+			return { ref, mode: "woke_approval" };
+		}
+
+		const live = await this.harness.snapshot(LiveDoc, ref.conversationId, context);
+		const mode = live?.run ? "steer" : "followUp";
+		await conv.submit(
+			{
+				type: "input",
+				content: prompt,
+				whenBusy: "steer",
+			},
+			context,
+		);
+		return { ref, mode };
+	}
+
+	async answerRepoFinding(
+		runIdentifier: string,
+		findingId: string,
+		answer: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{
+		readonly ref: TrackedRepoRunRef;
+		readonly findingId: string;
+		readonly delivery: "woke_approval" | "steer" | "followUp";
+	}> {
+		const ref = await this.resolveRepoRun(runIdentifier, context);
+		const conv = await this.harness.conversation(ref.conversationId, context);
+		if (!conv) throw new Error(`Conversation ${ref.conversationId} not found for repo run ${ref.id}`);
+
+		const nowMs = this.#now();
+		const { findingInfo, otherOpen } = await conv.commit(async (tx) => {
+			const doc = await tx.doc(RepoRunDoc, ref.conversationId);
+			const target = doc.findings.find((f) => f.id === findingId);
+			if (!target) throw new Error(`Finding "${findingId}" not found on repo run ${ref.id}`);
+			target.userResponse = answer;
+			delete target.agentResponse;
+			doc.status = "running";
+			doc.updatedAt = nowMs;
+			const others = doc.findings
+				.filter((f) => f.id !== target.id && f.status === "open")
+				.map((f) => ({ id: f.id, severity: f.severity, title: f.title, file: f.file, line: f.line }));
+			return {
+				findingInfo: {
+					id: target.id,
+					severity: target.severity,
+					title: target.title,
+					file: target.file,
+					line: target.line,
+				},
+				otherOpen: others,
+			};
+		}, context);
+
+		const loc = findingInfo.file ? ` (${findingInfo.file}${findingInfo.line ? `:${findingInfo.line}` : ""})` : "";
+		const otherOpenBlock =
+			otherOpen.length > 0
+				? [
+						"",
+						"Other currently open findings on this repo run:",
+						...otherOpen.map((f) => {
+							const fLoc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
+							return `- ${f.id} [${f.severity}] "${f.title}"${fLoc}`;
+						}),
+					]
+				: [];
+		const prompt = [
+			`Human response submitted under finding ${findingInfo.id} [${findingInfo.severity}] "${findingInfo.title}"${loc}:`,
+			answer,
+			...otherOpenBlock,
+			"",
+			"Start working on this response immediately:",
+			"- Update all affected findings via `record_repo_report` (including a concise, self-contained `agentResponse` on each addressed finding).",
+			"- If the human asks to implement or fix something in the repository, make the edits directly in the isolated worktree, verify with tests/checks, update `record_repo_report`, and call `create_github_pr` (approval-gated) when ready to open a PR.",
+		].join("\n");
+
+		const woke = await this.#dismissParkedApprovalForConv(ref.conversationId, prompt, context);
+		if (woke) {
+			return { ref, findingId: findingInfo.id, delivery: "woke_approval" };
+		}
+
+		const live = await this.harness.snapshot(LiveDoc, ref.conversationId, context);
+		const delivery = live?.run ? "steer" : "followUp";
+		await conv.submit(
+			{
+				type: "input",
+				content: prompt,
+				whenBusy: "steer",
+			},
+			context,
+		);
+		return { ref, findingId: findingInfo.id, delivery };
+	}
+
+	async abortRepoRun(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<TrackedRepoRunRef> {
+		const ref = await this.resolveRepoRun(identifier, context);
+		await this.#dismissParkedApprovalForConv(ref.conversationId, "Human aborted this repo run.", context).catch(
+			() => {},
+		);
+		const conv = await this.harness.conversation(ref.conversationId, context);
+		if (conv) {
+			await conv.abort(context).catch(() => {});
+		}
+		const nowMs = this.#now();
+		await this.#root.commit(async (tx) => {
+			const doc = await tx.doc(RepoRunDoc, ref.conversationId);
+			doc.status = "aborted";
+			doc.updatedAt = nowMs;
+			const reg = await tx.doc(ShepherdRegistryDoc);
+			const tracked = reg.repoRuns?.[ref.id];
+			if (tracked) {
+				tracked.status = "aborted";
+				tracked.updatedAt = nowMs;
+			}
+		}, context);
+		return ref;
+	}
+
+	async deleteRepoRun(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<TrackedRepoRunRef> {
+		const ref = await this.resolveRepoRun(identifier, context);
+		await this.abortRepoRun(ref.id, context).catch(() => {});
+		await this.#root.commit(async (tx) => {
+			const reg = await tx.doc(ShepherdRegistryDoc);
+			if (reg.repoRuns) {
+				delete reg.repoRuns[ref.id];
+			}
+		}, context);
+		if (this.adapter.removeWorktree && ref.worktreePath) {
+			await this.adapter
+				.removeWorktree({ localRepoPath: ref.localRepoPath, worktreePath: ref.worktreePath })
+				.catch(() => {});
+		}
+		return ref;
+	}
+
+	async exportRepoRunMarkdown(
+		identifier: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{ readonly ref: TrackedRepoRunRef; readonly markdown: string }> {
+		const details = await this.getRepoRunDetails(identifier, context, { includeWorktreeChanges: false });
+		const markdown = formatRepoRunMarkdown({
+			ref: details.ref,
+			state: details.state,
+			pendingApproval: details.pendingApproval,
+		});
+		return { ref: details.ref, markdown };
+	}
+
+	async setRepoRunModel(
+		identifier: string,
+		model: ModelRef,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<TrackedRepoRunRef> {
+		const ref = await this.resolveRepoRun(identifier, context);
+		const conv = await this.harness.conversation(ref.conversationId, context);
+		if (!conv) throw new Error(`Conversation ${ref.conversationId} not found for repo run ${ref.id}`);
+		await conv.configure({ model }, context);
+		return ref;
 	}
 
 	async usage(context: Context = BACKGROUND_CONTEXT): Promise<UsageState> {

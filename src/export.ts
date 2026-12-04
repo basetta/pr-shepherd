@@ -1,11 +1,17 @@
 import type { PendingApproval } from "./shepherd.ts";
-import type { PrCiStatus, PrFinding, PrState, TrackedPrRef } from "./state.ts";
+import type { PrCiStatus, PrFinding, PrState, RepoRunState, TrackedPrRef, TrackedRepoRunRef } from "./state.ts";
 
 export interface FormatPrReviewMarkdownInput {
 	readonly ref: TrackedPrRef;
 	readonly state: PrState | undefined;
 	readonly pendingApproval?: PendingApproval;
 	readonly ciStatus?: PrCiStatus;
+}
+
+export interface FormatRepoRunMarkdownInput {
+	readonly ref: TrackedRepoRunRef;
+	readonly state: RepoRunState | undefined;
+	readonly pendingApproval?: PendingApproval;
 }
 
 const SEVERITY_ORDER: Record<PrFinding["severity"], number> = {
@@ -166,5 +172,85 @@ export function formatApprovalMarkdown(approval: PendingApproval): string {
 			lines.push(`- \`${c.path}:${c.line}\`: ${c.body.trim()}`);
 		}
 	}
+	return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function formatRepoRunMarkdown(input: FormatRepoRunMarkdownInput): string {
+	const { ref, state, pendingApproval } = input;
+	const lines: string[] = [];
+
+	lines.push(`# Repo Run ${ref.id} — ${ref.ownerRepo}`);
+	lines.push("");
+	lines.push(`- **Repository:** ${ref.ownerRepo}`);
+	lines.push(`- **Base:** \`${ref.baseBranch}\` @ \`${ref.baseSha.slice(0, 12)}\``);
+	lines.push(`- **Status:** ${state?.status ?? ref.status}`);
+	lines.push(`- **Skills:** ${ref.skills.length > 0 ? ref.skills.join(", ") : "(none)"}`);
+	lines.push(`- **Task:** ${ref.prompt}`);
+	if (state?.createdPr) {
+		lines.push(
+			`- **Created PR:** ${state.createdPr.url || state.createdPr.branch} (${state.createdPr.title}${state.createdPr.draft ? " [DRAFT]" : ""})`,
+		);
+	}
+
+	if (state?.summary?.trim()) {
+		lines.push("");
+		lines.push("## Summary");
+		lines.push("");
+		lines.push(state.summary.trim());
+	}
+
+	const findings = [...(state?.findings ?? [])].sort((a, b) => {
+		const statusOrder = (s: PrFinding["status"]) => (s === "open" ? 0 : s === "resolved" ? 1 : 2);
+		const ds = statusOrder(a.status) - statusOrder(b.status);
+		if (ds !== 0) return ds;
+		return (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9);
+	});
+
+	const openCount = findings.filter((f) => f.status === "open").length;
+	lines.push("");
+	lines.push(`## Findings (${openCount} open / ${findings.length} total)`);
+	lines.push("");
+
+	if (findings.length === 0) {
+		lines.push("_No findings recorded._");
+	} else {
+		for (const f of findings) {
+			const loc = f.file ? ` — \`${f.file}${f.line ? `:${f.line}` : ""}\`` : "";
+			lines.push(`### [${f.severity.toUpperCase()}] ${f.id}: ${f.title} (${f.status})${loc}`);
+			lines.push("");
+			lines.push(f.details.trim());
+			if (f.userResponse?.trim()) {
+				lines.push("");
+				lines.push(`> **Your reply:** ${f.userResponse.trim().replace(/\n/g, "\n> ")}`);
+			}
+			if (f.agentResponse?.trim()) {
+				lines.push("");
+				lines.push(`> **Agent reply:** ${f.agentResponse.trim().replace(/\n/g, "\n> ")}`);
+			}
+			lines.push("");
+		}
+	}
+
+	if (state?.reportMarkdown?.trim()) {
+		lines.push("## Detailed Report");
+		lines.push("");
+		lines.push(state.reportMarkdown.trim());
+		lines.push("");
+	}
+
+	if (pendingApproval && pendingApproval.kind === "create_pr") {
+		lines.push("## Pending PR Creation Approval");
+		lines.push("");
+		lines.push(`- **Branch:** \`${pendingApproval.branchName ?? "(unset)"}\` → \`${pendingApproval.baseBranch ?? ref.baseBranch}\``);
+		if (pendingApproval.prTitle) lines.push(`- **Title:** ${pendingApproval.prTitle}`);
+		if (pendingApproval.prDraft) lines.push(`- **Draft:** yes`);
+		if (pendingApproval.commitMessage) lines.push(`- **Commit Message:** ${pendingApproval.commitMessage}`);
+		if (pendingApproval.body.trim()) {
+			lines.push("");
+			lines.push(pendingApproval.body.trim());
+		}
+		lines.push("");
+	}
+
 	return `${lines.join("\n").trimEnd()}\n`;
 }

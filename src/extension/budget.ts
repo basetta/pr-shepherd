@@ -2,13 +2,14 @@ import type { BudgetConfig } from "../config.ts";
 
 export interface BudgetUsageSnapshot {
 	readonly prCostUsd?: number;
+	readonly runCostUsd?: number;
 	readonly dailyCostUsd?: number;
 	readonly sessionCostUsd?: number;
 }
 
 export interface BudgetCheckResult {
 	readonly exceeded: boolean;
-	readonly scope?: "session" | "daily" | "pr";
+	readonly scope?: "session" | "daily" | "pr" | "run";
 	readonly currentUsd?: number;
 	readonly limitUsd?: number;
 	readonly reason?: string;
@@ -77,6 +78,24 @@ export function checkBudgetExceeded(
 		};
 	}
 
+	if (usage.runCostUsd !== undefined) {
+		const runLimit =
+			typeof budget.maxCostPerRun === "number" && Number.isFinite(budget.maxCostPerRun) && budget.maxCostPerRun > 0
+				? budget.maxCostPerRun
+				: typeof budget.maxCostPerPr === "number" && Number.isFinite(budget.maxCostPerPr) && budget.maxCostPerPr > 0
+					? budget.maxCostPerPr
+					: undefined;
+		if (runLimit !== undefined && usage.runCostUsd >= runLimit) {
+			return {
+				exceeded: true,
+				scope: "run",
+				currentUsd: usage.runCostUsd,
+				limitUsd: runLimit,
+				reason: `Repo run budget reached (${formatBudgetUsd(usage.runCostUsd)} / ${formatBudgetUsd(runLimit)} max_cost_per_run)`,
+			};
+		}
+	}
+
 	const prCost = usage.prCostUsd ?? 0;
 	if (
 		typeof budget.maxCostPerPr === "number" &&
@@ -102,6 +121,7 @@ export function formatBudgetInline(budget: BudgetConfig | undefined): string {
 	if (budget.maxSessionCost !== undefined) parts.push(`session=${budget.maxSessionCost}`);
 	if (budget.maxDailyCost !== undefined) parts.push(`daily=${budget.maxDailyCost}`);
 	if (budget.maxCostPerPr !== undefined) parts.push(`pr=${budget.maxCostPerPr}`);
+	if (budget.maxCostPerRun !== undefined) parts.push(`run=${budget.maxCostPerRun}`);
 	return parts.join(" ");
 }
 
@@ -121,6 +141,7 @@ export function parseBudgetInput(
 	let maxSessionCost: number | undefined;
 	let maxDailyCost: number | undefined;
 	let maxCostPerPr: number | undefined;
+	let maxCostPerRun: number | undefined;
 
 	const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
 	for (const token of tokens) {
@@ -154,18 +175,24 @@ export function parseBudgetInput(
 			maxDailyCost = parsedVal;
 		} else if (key === "pr" || key === "p" || key === "max_cost_per_pr") {
 			maxCostPerPr = parsedVal;
+		} else if (key === "run" || key === "r" || key === "max_cost_per_run") {
+			maxCostPerRun = parsedVal;
 		} else {
 			return {
 				ok: false,
-				error: `Unknown budget key "${key}". Use session=, daily=, or pr=.`,
+				error: `Unknown budget key "${key}". Use session=, daily=, pr=, or run=.`,
 			};
 		}
 	}
 
 	const next: BudgetConfig | undefined =
-		maxSessionCost !== undefined || maxDailyCost !== undefined || maxCostPerPr !== undefined
+		maxSessionCost !== undefined ||
+		maxDailyCost !== undefined ||
+		maxCostPerPr !== undefined ||
+		maxCostPerRun !== undefined
 			? {
 					...(maxCostPerPr !== undefined ? { maxCostPerPr } : {}),
+					...(maxCostPerRun !== undefined ? { maxCostPerRun } : {}),
 					...(maxDailyCost !== undefined ? { maxDailyCost } : {}),
 					...(maxSessionCost !== undefined ? { maxSessionCost } : {}),
 				}
