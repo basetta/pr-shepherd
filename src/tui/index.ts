@@ -377,7 +377,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		const cur = activeModelForPicker();
 		const list = filteredModels();
 		const idx = list.findIndex((m) => m.provider === cur.provider && m.modelId === cur.modelId);
-		modelPickerIndex = idx >= 0 ? idx : 0;
+		modelPickerIndex = Math.max(idx, 0);
 		mode = "models";
 		render();
 	};

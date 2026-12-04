@@ -191,7 +191,7 @@ export function registerCustomProviders(
 		const builtModels: Model<Api>[] = [];
 
 		for (const m of cfg.models) {
-			if (!m || !m.id) continue;
+			if (!m?.id) continue;
 			const apiName = (m.api ?? cfg.api ?? "openai-completions") as Api;
 			const factory = API_FACTORIES[apiName];
 			if (!factory) continue;

@@ -26,7 +26,7 @@
     "prepack": "npm run build",
     "changelog": "node tools/update-changelog.ts --regenerate",
     "screenshots": "node tools/generate-screenshots.ts",
-    "lint": "biome lint",
+		"lint": "biome lint --error-on-warnings",
     "format": "biome format --write",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",

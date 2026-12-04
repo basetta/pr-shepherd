@@ -1,4 +1,4 @@
-import { defineTool, type JsonObject, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineTool, type JsonObject } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { GitHubAdapter } from "../git.ts";
 import {
@@ -13,7 +13,7 @@ import {
 } from "../state.ts";
 import type { PrShepherdExtensionOptions } from "./types.ts";
 
-export function createPrShepherdTools(options: PrShepherdExtensionOptions): ToolRegistration<any, any, any>[] {
+export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 	const grepFilesTool = defineTool({
 		name: "grep_files",
 		description: "Search the PR worktree using git grep (read-only). Great for finding callers, usages, and tests.",
@@ -110,7 +110,7 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions): Tool
 		replay: "safe",
 		execute: async (args, api, context) => {
 			const state = await api.snapshot(PrStateDoc, api.conversationId, context);
-			if (!state || !state.worktreePath) {
+			if (!state?.worktreePath) {
 				return { output: [{ type: "text", text: "This conversation is not bound to a PR worktree." }], isError: true };
 			}
 			const diff = await options.adapter.getPrDiff({
@@ -147,7 +147,7 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions): Tool
 		replay: "safe",
 		execute: async (_args, api, context) => {
 			const state = await api.snapshot(PrStateDoc, api.conversationId, context);
-			if (!state || !state.localRepoPath || !state.number) {
+			if (!state?.localRepoPath || !state.number) {
 				return { output: [{ type: "text", text: "This conversation is not bound to a PR." }], isError: true };
 			}
 			const text = await options.adapter.getPrChecksAndComments(state.localRepoPath, state.number, state.ownerRepo);
@@ -255,7 +255,7 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions): Tool
 		// Intentionally NOT replay: "safe" because posting to GitHub has an external side effect.
 		execute: async (args, api, context) => {
 			const state = await api.snapshot(PrStateDoc, api.conversationId, context);
-			if (!state || !state.localRepoPath || !state.number) {
+			if (!state?.localRepoPath || !state.number) {
 				return { output: [{ type: "text", text: "This conversation is not bound to a PR." }], isError: true };
 			}
 			const sigKey = approvalSignalKey(args as JsonObject);
@@ -319,7 +319,7 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions): Tool
 		// Intentionally NOT replay: "safe" because git push has an external side effect.
 		execute: async (args, api, context) => {
 			const state = await api.snapshot(PrStateDoc, api.conversationId, context);
-			if (!state || !state.worktreePath || !state.headRef) {
+			if (!state?.worktreePath || !state.headRef) {
 				return { output: [{ type: "text", text: "This conversation is not bound to a PR worktree." }], isError: true };
 			}
 			const sigKey = approvalSignalKey(args as JsonObject);
@@ -389,7 +389,7 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions): Tool
 		}),
 		execute: async (args, api, context) => {
 			const state = await api.snapshot(PrStateDoc, api.conversationId, context);
-			if (!state || !state.worktreePath || !state.headRef) {
+			if (!state?.worktreePath || !state.headRef) {
 				return { output: [{ type: "text", text: "This conversation is not bound to a PR worktree." }], isError: true };
 			}
 			if (state.forkedFromPrKey) {

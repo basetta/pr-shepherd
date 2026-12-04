@@ -3,9 +3,7 @@ import {
 	hook,
 	section,
 	ToolTask,
-	type Extension,
 	type JsonObject,
-	type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import { approvalSignalKey, PostReviewApproval, PrStateDoc, PushChangesApproval } from "../state.ts";
@@ -22,10 +20,7 @@ export { checkBlockedBashCommand, isDirectGitPushCommand } from "./guards.ts";
 export { buildPrContextSection, buildReviewPrompt, buildReviewRubric } from "./prompts.ts";
 export type { PollerCheckpoint, PollerInput, PrShepherdExtensionOptions } from "./types.ts";
 
-export function createPrShepherdExtension(options: PrShepherdExtensionOptions): {
-	readonly extension: Extension<ToolRegistration<any, any, any>>;
-	readonly pollerTask: ReturnType<typeof createPollerTask>;
-} {
+export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 	const pollerTask = createPollerTask(options);
 	const customTools = createPrShepherdTools(options);
 
@@ -111,7 +106,7 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions): 
 
 					if (call.name === "push_pr_changes") {
 						const pr = await api.snapshot(PrStateDoc, api.conversationId, context);
-						if (!pr || !pr.key || !pr.headRef) {
+						if (!pr?.key || !pr.headRef) {
 							return { block: "Cannot push changes: this conversation is not bound to a tracked PR." };
 						}
 						if (pr.forkedFromPrKey) {

@@ -1076,7 +1076,7 @@ export function parseCliConfig(
 		env.PR_SHEPHERD_POLL_MS,
 		typeof file.pollIntervalMs === "number" && file.pollIntervalMs > 0 ? Math.floor(file.pollIntervalMs) : 60 * 1000,
 	);
-	let approvalTtlMs = parsePositiveInt(
+	const approvalTtlMs = parsePositiveInt(
 		env.PR_SHEPHERD_APPROVAL_TTL_MS,
 		typeof file.approvalTtlMs === "number" && file.approvalTtlMs > 0
 			? Math.floor(file.approvalTtlMs)
@@ -1197,7 +1197,7 @@ export function parseCliConfig(
 			}
 		} else if (arg === "--model") {
 			const next = argv[++i];
-			if (next && next.includes("/")) {
+			if (next?.includes("/")) {
 				const slash = next.indexOf("/");
 				model = { provider: next.slice(0, slash), modelId: next.slice(slash + 1) };
 				detection = { model, configured: true, source: "--model flag" };

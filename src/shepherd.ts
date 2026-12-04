@@ -1679,7 +1679,7 @@ export class PrShepherd {
 			const kind: ApprovalKind = matchingSignal.signal === PushChangesApproval.name ? "push" : "review";
 
 			const input = record.input as ToolTaskInput | undefined;
-			if (!input || input.kind !== "model") continue;
+			if (input?.kind !== "model") continue;
 
 			const conv = await this.harness.conversation(record.conversationId, context);
 			if (!conv) continue;
