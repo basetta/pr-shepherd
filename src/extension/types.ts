@@ -1,8 +1,9 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ConversationId, ModelRef } from "@earendil-works/pi-durable";
-import type { PrFilterConfig } from "../config.ts";
+import type { BudgetConfig, PrFilterConfig } from "../config.ts";
 import type { GitHubAdapter } from "../git.ts";
+import type { BudgetUsageSnapshot } from "./budget.ts";
 
 export interface PrShepherdExtensionOptions {
 	readonly adapter: GitHubAdapter;
@@ -13,6 +14,11 @@ export interface PrShepherdExtensionOptions {
 	readonly postComments?: (ownerRepo?: string) => boolean;
 	readonly maxConcurrentReviews?: number;
 	readonly maxOpenPrs?: number;
+	readonly budget?: BudgetConfig;
+	readonly getBudgetUsage?: (
+		conversationId: ConversationId | undefined,
+		context: Context,
+	) => Promise<BudgetUsageSnapshot>;
 	readonly filters?: PrFilterConfig;
 	readonly filtersForRepo?: (ownerRepo: string) => PrFilterConfig | undefined;
 	readonly defaultModel: (ownerRepo?: string) => ModelRef;

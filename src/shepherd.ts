@@ -27,13 +27,19 @@ import {
 	mergePrFilters,
 	resolveRepoOverride,
 	resolveRepoReviewPrompt,
+	type BudgetConfig,
 	type ConfigValueSource,
 	type PrFilterConfig,
 	type RepoOverrideConfig,
 	type ShepherdConfig,
 	type ShepherdConfigSources,
 } from "./config.ts";
-import { buildReviewPrompt, createPrShepherdExtension } from "./extension.ts";
+import {
+	buildReviewPrompt,
+	checkBudgetExceeded,
+	createPrShepherdExtension,
+	type BudgetCheckResult,
+} from "./extension.ts";
 import { formatPrReviewMarkdown } from "./export.ts";
 import {
 	createCliGitHubAdapter,
@@ -194,6 +200,7 @@ export interface AgentsOverview {
 	readonly awaitingApprovalCount: number;
 	readonly stalledCount?: number;
 	readonly maxConcurrentReviews?: number;
+	readonly budget?: BudgetConfig;
 	readonly polling: boolean;
 }
 
@@ -520,6 +527,19 @@ export class PrShepherd {
 			},
 			maxConcurrentReviews: options.config.maxConcurrentReviews,
 			maxOpenPrs: options.config.maxOpenPrs,
+			budget: options.config.budget,
+			getBudgetUsage: async (conversationId, ctx) => {
+				const h = harnessRef.current;
+				if (!h) return { prCostUsd: 0, sessionCostUsd: 0 };
+				const [rawSession, rawPr] = await Promise.all([
+					h.usage(ctx),
+					conversationId ? h.snapshot(UsageDoc, conversationId, ctx) : Promise.resolve(undefined),
+				]);
+				return {
+					sessionCostUsd: summarizeUsageState(rawSession).totalCost,
+					prCostUsd: summarizeUsageState(rawPr).totalCost,
+				};
+			},
 			filters: options.config.filters,
 			filtersForRepo: (ownerRepo) => {
 				const ov = resolveRepoOverride(options.config.repoOverrides, ownerRepo);
@@ -1115,6 +1135,7 @@ export class PrShepherd {
 			awaitingApprovalCount: summary.awaitingApprovalConversationIds.size,
 			stalledCount,
 			maxConcurrentReviews: this.config.maxConcurrentReviews ?? 3,
+			...(this.config.budget ? { budget: this.config.budget } : {}),
 			polling: summary.polling,
 		};
 
@@ -1240,12 +1261,55 @@ export class PrShepherd {
 		return cleared;
 	}
 
-	async reviewPr(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<TrackedPrRef> {
-		return await this.reviewPrNow(identifier, context);
+	getBudget(): BudgetConfig | undefined {
+		return this.config.budget;
 	}
 
-	async reviewPrNow(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<TrackedPrRef> {
+	async getBudgetStatus(
+		identifier?: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<BudgetCheckResult> {
+		if (!this.config.budget) return { exceeded: false };
+		const convId = identifier ? (await this.resolvePr(identifier, context)).conversationId : undefined;
+		const [rawSession, rawPr] = await Promise.all([
+			this.harness.usage(context),
+			convId ? this.harness.snapshot(UsageDoc, convId, context) : Promise.resolve(undefined),
+		]);
+		return checkBudgetExceeded(this.config.budget, {
+			sessionCostUsd: summarizeUsageState(rawSession).totalCost,
+			prCostUsd: summarizeUsageState(rawPr).totalCost,
+		});
+	}
+
+	async reviewPr(
+		identifier: string,
+		context: Context = BACKGROUND_CONTEXT,
+		options?: { readonly ignoreBudget?: boolean },
+	): Promise<TrackedPrRef> {
+		return await this.reviewPrNow(identifier, context, options);
+	}
+
+	async reviewPrNow(
+		identifier: string,
+		context: Context = BACKGROUND_CONTEXT,
+		options?: { readonly ignoreBudget?: boolean },
+	): Promise<TrackedPrRef> {
 		const ref = await this.resolvePr(identifier, context);
+		if (!options?.ignoreBudget && this.config.budget) {
+			const [rawSession, rawPr] = await Promise.all([
+				this.harness.usage(context),
+				this.harness.snapshot(UsageDoc, ref.conversationId, context),
+			]);
+			const budgetCheck = checkBudgetExceeded(this.config.budget, {
+				sessionCostUsd: summarizeUsageState(rawSession).totalCost,
+				prCostUsd: summarizeUsageState(rawPr).totalCost,
+			});
+			if (budgetCheck.exceeded) {
+				throw new Error(
+					`${budgetCheck.reason}. Increase [budget] in config.toml or restart with a higher limit.`,
+				);
+			}
+		}
 		const conv = await this.harness.conversation(ref.conversationId, context);
 		if (!conv) throw new Error(`Conversation ${ref.conversationId} not found for ${ref.key}`);
 

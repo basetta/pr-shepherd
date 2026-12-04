@@ -80,9 +80,20 @@ export function renderAgentsPane(
 			: []),
 		...(stalledCount > 0 ? [`${MAGENTA}${stalledCount} stalled${RESET}`] : []),
 	];
+	const budget = overview.budget;
+	const sessCap = budget?.maxSessionCost;
+	const prCap = budget?.maxCostPerPr;
+	const sessColor =
+		sessCap && sess.totalCost >= sessCap
+			? RED
+			: sessCap && sess.totalCost >= sessCap * 0.8
+				? YELLOW
+				: GREEN;
+	const sessCapPart = sessCap ? `/${formatCost(sessCap)}` : "";
+	const prCapPart = prCap ? ` ${DIM}· cap ${formatCost(prCap)}/PR${RESET}` : "";
 	lines.push(
 		truncateAnsi(
-			` ${BOLD}Agents & Cost${RESET}   ${filterChip}   ${slotSummaryParts.join(` ${DIM}·${RESET} `)}   ${GREEN}${BOLD}Total: ${formatCost(sess.totalCost)}${RESET} ${DIM}(${formatTokens(sess.totalTokens)} tok: in ${formatTokens(sess.inputTokens)} / out ${formatTokens(sess.outputTokens)}${sess.cacheReadTokens > 0 ? ` / cache ${formatTokens(sess.cacheReadTokens)}` : ""})${RESET}`,
+			` ${BOLD}Agents & Cost${RESET}   ${filterChip}   ${slotSummaryParts.join(` ${DIM}·${RESET} `)}   ${sessColor}${BOLD}Total: ${formatCost(sess.totalCost)}${sessCapPart}${RESET}${prCapPart} ${DIM}(${formatTokens(sess.totalTokens)} tok: in ${formatTokens(sess.inputTokens)} / out ${formatTokens(sess.outputTokens)}${sess.cacheReadTokens > 0 ? ` / cache ${formatTokens(sess.cacheReadTokens)}` : ""})${RESET}`,
 			cols,
 		),
 	);
@@ -222,10 +233,16 @@ export function renderAgentsPane(
 					: `${FG_MUTED}${padRight(tokRaw, colTokens)}${RESET}`;
 
 			const costRaw = agent.usage.totalCost > 0 || agent.usage.totalTokens > 0 ? formatCost(agent.usage.totalCost) : "-";
+			const overPrCap = Boolean(prCap && agent.usage.totalCost >= prCap);
+			const nearPrCap = Boolean(prCap && !overPrCap && agent.usage.totalCost >= prCap * 0.8);
 			const costCol =
-				agent.usage.totalCost > 0
-					? `${GREEN}${BOLD}${padRight(costRaw, colCost)}${RESET}`
-					: `${FG_MUTED}${padRight(costRaw, colCost)}${RESET}`;
+				overPrCap
+					? `${RED}${BOLD}${padRight(costRaw, colCost)}${RESET}`
+					: nearPrCap
+						? `${YELLOW}${BOLD}${padRight(costRaw, colCost)}${RESET}`
+						: agent.usage.totalCost > 0
+							? `${GREEN}${BOLD}${padRight(costRaw, colCost)}${RESET}`
+							: `${FG_MUTED}${padRight(costRaw, colCost)}${RESET}`;
 
 			const activityText = agent.retrying
 				? `retry #${agent.retrying.attempt}: ${agent.retrying.error}`

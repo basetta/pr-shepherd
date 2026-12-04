@@ -17,7 +17,7 @@ import {
 	resolveRepoOverride,
 	writeStarterConfig,
 } from "../src/config.ts";
-import { buildReviewPrompt, shouldAutoReviewPr } from "../src/extension.ts";
+import { buildReviewPrompt, checkBudgetExceeded, shouldAutoReviewPr } from "../src/extension.ts";
 import type { GitHubAdapter } from "../src/git.ts";
 import { PrShepherd } from "../src/shepherd.ts";
 import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
@@ -778,6 +778,61 @@ test("skip_own_prs config parsing, shouldAutoReviewPr with viewerLogin, and self
 			viewerLogin: "alice",
 		});
 		assert.doesNotMatch(peerPrompt, /pre-merge self-check/);
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("[budget] config parsing (TOML, env, CLI), writeStarterConfig, and checkBudgetExceeded", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-budget-cfg-"));
+	try {
+		const cfgPath = path.join(tmpDir, "config.toml");
+		await fs.writeFile(
+			cfgPath,
+			[
+				"[budget]",
+				"max_cost_per_pr = 0.75",
+				"max_session_cost = 4.50",
+			].join("\n"),
+			"utf8",
+		);
+
+		const { data: loaded } = loadConfigFile({ configPath: cfgPath });
+		assert.deepEqual(loaded.budget, { maxCostPerPr: 0.75, maxSessionCost: 4.5 });
+
+		// Env overrides TOML, CLI overrides env
+		const fromEnv = parseCliConfig(["--config", cfgPath], {
+			PR_SHEPHERD_MAX_COST_PER_PR: "1.25",
+		});
+		assert.deepEqual(fromEnv.config.budget, { maxCostPerPr: 1.25, maxSessionCost: 4.5 });
+
+		const fromCli = parseCliConfig(
+			["--config", cfgPath, "--max-cost-per-pr", "0.40", "--max-session-cost", "2.00"],
+			{ PR_SHEPHERD_MAX_COST_PER_PR: "1.25", PR_SHEPHERD_MAX_SESSION_COST: "10.0" },
+		);
+		assert.deepEqual(fromCli.config.budget, { maxCostPerPr: 0.4, maxSessionCost: 2.0 });
+
+		// writeStarterConfig writes [budget] section
+		const starterPath = path.join(tmpDir, "starter.toml");
+		writeStarterConfig(starterPath, fromCli.config, { force: true });
+		const starterText = await fs.readFile(starterPath, "utf8");
+		assert.match(starterText, /\[budget\]/);
+		assert.match(starterText, /max_cost_per_pr = 0\.4/);
+		assert.match(starterText, /max_session_cost = 2/);
+
+		// checkBudgetExceeded logic
+		assert.equal(checkBudgetExceeded(undefined, { prCostUsd: 99, sessionCostUsd: 99 }).exceeded, false);
+		assert.equal(checkBudgetExceeded({ maxCostPerPr: 0.5, maxSessionCost: 2.0 }, { prCostUsd: 0.49, sessionCostUsd: 1.99 }).exceeded, false);
+
+		const prExceeded = checkBudgetExceeded({ maxCostPerPr: 0.5, maxSessionCost: 2.0 }, { prCostUsd: 0.5, sessionCostUsd: 1.2 });
+		assert.equal(prExceeded.exceeded, true);
+		assert.equal(prExceeded.scope, "pr");
+		assert.match(prExceeded.reason ?? "", /PR budget reached \(\$0\.50 \/ \$0\.50 max_cost_per_pr\)/);
+
+		const sessExceeded = checkBudgetExceeded({ maxCostPerPr: 0.5, maxSessionCost: 2.0 }, { prCostUsd: 0.6, sessionCostUsd: 2.1 });
+		assert.equal(sessExceeded.exceeded, true);
+		assert.equal(sessExceeded.scope, "session");
+		assert.match(sessExceeded.reason ?? "", /Session budget reached \(\$2\.10 \/ \$2\.00 max_session_cost\)/);
 	} finally {
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}

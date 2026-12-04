@@ -24,6 +24,13 @@ export interface SelectableModel {
 	readonly tag: string;
 }
 
+export interface BudgetConfig {
+	/** Maximum cumulative USD spend allowed for a single PR conversation. */
+	readonly maxCostPerPr?: number;
+	/** Maximum cumulative USD spend allowed across the entire session/DB. */
+	readonly maxSessionCost?: number;
+}
+
 export interface PrFilterConfig {
 	readonly autoReview?: boolean;
 	/** Skip auto-reviewing PRs already approved on GitHub by another reviewer (default: true). */
@@ -86,6 +93,7 @@ export interface ShepherdConfigFile {
 	readonly includeDrafts?: boolean;
 	readonly maxConcurrentReviews?: number;
 	readonly maxOpenPrs?: number;
+	readonly budget?: BudgetConfig;
 	readonly filters?: PrFilterConfig;
 	readonly repoOverrides?: Record<string, RepoOverrideConfig>;
 	readonly notify?: boolean;
@@ -118,6 +126,7 @@ export interface ShepherdConfig {
 	readonly includeDrafts: boolean;
 	readonly maxConcurrentReviews?: number;
 	readonly maxOpenPrs?: number;
+	readonly budget?: BudgetConfig;
 	readonly filters?: PrFilterConfig;
 	readonly repoOverrides?: Readonly<Record<string, RepoOverrideConfig>>;
 	readonly notify?: boolean;
@@ -451,6 +460,10 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		raw.filters && typeof raw.filters === "object" && !Array.isArray(raw.filters)
 			? (raw.filters as Record<string, unknown>)
 			: undefined;
+	const budgetTable =
+		raw.budget && typeof raw.budget === "object" && !Array.isArray(raw.budget)
+			? (raw.budget as Record<string, unknown>)
+			: undefined;
 
 	const dbPath = pickString(raw.db_path, raw.dbPath, storage?.db_path, storage?.dbPath);
 	const worktreesDir = pickString(raw.worktrees_dir, raw.worktreesDir, storage?.worktrees_dir, storage?.worktreesDir);
@@ -480,6 +493,25 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		poller?.max_open_prs,
 		poller?.maxOpenPrs,
 	);
+	const maxCostPerPr = pickNumber(
+		budgetTable?.max_cost_per_pr,
+		budgetTable?.maxCostPerPr,
+		raw.max_cost_per_pr,
+		raw.maxCostPerPr,
+	);
+	const maxSessionCost = pickNumber(
+		budgetTable?.max_session_cost,
+		budgetTable?.maxSessionCost,
+		raw.max_session_cost,
+		raw.maxSessionCost,
+	);
+	const budget: BudgetConfig | undefined =
+		maxCostPerPr !== undefined || maxSessionCost !== undefined
+			? {
+					...(maxCostPerPr !== undefined ? { maxCostPerPr } : {}),
+					...(maxSessionCost !== undefined ? { maxSessionCost } : {}),
+				}
+			: undefined;
 	const autoReview = pickBool(
 		filtersTable?.auto_review,
 		filtersTable?.autoReview,
@@ -596,6 +628,7 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		...(includeDrafts !== undefined ? { includeDrafts } : {}),
 		...(maxConcurrentReviews !== undefined ? { maxConcurrentReviews } : {}),
 		...(maxOpenPrs !== undefined ? { maxOpenPrs } : {}),
+		...(budget !== undefined ? { budget } : {}),
 		...(filters !== undefined ? { filters } : {}),
 		...(repoOverrides !== undefined ? { repoOverrides } : {}),
 		...(notify !== undefined ? { notify } : {}),
@@ -843,6 +876,17 @@ export function writeStarterConfig(
 			? `ignore_labels = ${formatStrArray(filters.ignoreLabels)}`
 			: '# ignore_labels = ["wip", "do-not-review"]',
 	];
+	const budget = current?.budget;
+	const budgetLines = [
+		"# Optional: cost guardrails in USD (auto-reviews skip & running agents stop when exceeded)",
+		budget ? "[budget]" : "# [budget]",
+		budget?.maxCostPerPr !== undefined
+			? `max_cost_per_pr = ${budget.maxCostPerPr}`
+			: "# max_cost_per_pr = 0.50",
+		budget?.maxSessionCost !== undefined
+			? `max_session_cost = ${budget.maxSessionCost}`
+			: "# max_session_cost = 5.00",
+	];
 
 	const tomlText = [
 		"# PR Shepherd configuration (TOML)",
@@ -873,6 +917,8 @@ export function writeStarterConfig(
 		reposBlock,
 		"",
 		...filtersLines,
+		"",
+		...budgetLines,
 		"",
 		"# Optional: define custom OpenAI/Anthropic/Gemini-compatible proxy providers directly here",
 		"# [providers.my-proxy]",
@@ -1032,6 +1078,8 @@ export function parseCliConfig(
 		env.PR_SHEPHERD_MAX_OPEN_PRS,
 		typeof file.maxOpenPrs === "number" && file.maxOpenPrs > 0 ? Math.floor(file.maxOpenPrs) : 200,
 	);
+	let maxCostPerPr = parseOptionalPositiveFloat(env.PR_SHEPHERD_MAX_COST_PER_PR) ?? file.budget?.maxCostPerPr;
+	let maxSessionCost = parseOptionalPositiveFloat(env.PR_SHEPHERD_MAX_SESSION_COST) ?? file.budget?.maxSessionCost;
 	let autoReviewFilter: boolean | undefined = file.filters?.autoReview;
 	const envAutoReview = parseOptionalBool(env.PR_SHEPHERD_AUTO_REVIEW);
 	if (envAutoReview !== undefined) {
@@ -1109,6 +1157,14 @@ export function parseCliConfig(
 		} else if (arg === "--max-open-prs") {
 			const next = argv[++i];
 			if (next) maxOpenPrs = parsePositiveInt(next, maxOpenPrs);
+		} else if (arg === "--max-cost-per-pr") {
+			const next = argv[++i];
+			const parsed = parseOptionalPositiveFloat(next);
+			if (parsed !== undefined) maxCostPerPr = parsed;
+		} else if (arg === "--max-session-cost") {
+			const next = argv[++i];
+			const parsed = parseOptionalPositiveFloat(next);
+			if (parsed !== undefined) maxSessionCost = parsed;
 		} else if (arg === "--notify") {
 			notify = true;
 		} else if (arg === "--pi-agent-dir") {
@@ -1143,6 +1199,14 @@ export function parseCliConfig(
 	if (dbPathExplicit && !worktreesExplicit) {
 		worktreesDir = path.join(path.dirname(dbPath), "worktrees");
 	}
+
+	const budget: BudgetConfig | undefined =
+		maxCostPerPr !== undefined || maxSessionCost !== undefined
+			? {
+					...(maxCostPerPr !== undefined ? { maxCostPerPr } : {}),
+					...(maxSessionCost !== undefined ? { maxSessionCost } : {}),
+				}
+			: undefined;
 
 	const filters: PrFilterConfig | undefined =
 		autoReviewFilter !== undefined ||
@@ -1209,6 +1273,7 @@ export function parseCliConfig(
 			includeDrafts,
 			maxConcurrentReviews,
 			maxOpenPrs,
+			...(budget ? { budget } : {}),
 			...(filters ? { filters } : {}),
 			...(resolvedRepoOverrides ? { repoOverrides: resolvedRepoOverrides } : {}),
 			notify,
@@ -1307,6 +1372,12 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
 	if (!value) return fallback;
 	const parsed = Number.parseInt(value, 10);
 	return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parseOptionalPositiveFloat(value: string | undefined): number | undefined {
+	if (!value) return undefined;
+	const parsed = Number.parseFloat(value.trim());
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 function parseOptionalBool(value: string | undefined): boolean | undefined {

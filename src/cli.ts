@@ -59,6 +59,8 @@ Options:
   --notify                   Enable desktop + bell notifications
   --model <provider>/<id>    Override default model
   --thinking <level>         Set reasoning effort (off|minimal|low|medium|high|xhigh|max)
+  --max-cost-per-pr <usd>    Cap cumulative USD spend per PR conversation
+  --max-session-cost <usd>   Cap cumulative USD spend across the session
   --pi-agent-dir <dir>       Directory containing Pi settings.json/models.json/auth.json
   --skip-preflight           Skip interactive startup preflight prompt on auth/repo errors
   --repl                     Launch in line-based command REPL instead of TUI`);
@@ -74,6 +76,8 @@ const VALUE_FLAGS = new Set([
 	"--poll-ms",
 	"--max-concurrency",
 	"--max-open-prs",
+	"--max-cost-per-pr",
+	"--max-session-cost",
 	"--pi-agent-dir",
 	"--thinking",
 	"--thinking-level",
@@ -608,6 +612,14 @@ async function runRepl(options: {
 							);
 							console.log(`  pollIntervalMs:       ${shepherd.config.pollIntervalMs}`);
 							console.log(`  maxConcurrentReviews: ${shepherd.config.maxConcurrentReviews ?? 3}`);
+							if (shepherd.config.budget) {
+								const b = shepherd.config.budget;
+								const parts = [
+									...(b.maxCostPerPr !== undefined ? [`max_cost_per_pr=$${b.maxCostPerPr.toFixed(2)}`] : []),
+									...(b.maxSessionCost !== undefined ? [`max_session_cost=$${b.maxSessionCost.toFixed(2)}`] : []),
+								];
+								if (parts.length > 0) console.log(`  budget: ${parts.join(", ")}`);
+							}
 							console.log(`  includeDrafts:        ${shepherd.config.includeDrafts}`);
 							console.log(`  notify:               ${Boolean(shepherd.config.notify)}`);
 							console.log(

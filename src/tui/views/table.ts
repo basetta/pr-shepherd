@@ -455,14 +455,17 @@ export function renderPrTable(
 	now = Date.now(),
 	emptyHint?: string,
 	viewerLogin?: string,
+	selectedKeys?: ReadonlySet<string>,
 ): string[] {
 	const lines: string[] = [];
 
+	const hasMultiSelect = Boolean(selectedKeys && selectedKeys.size > 0);
 	const showFindings = cols >= 84;
 	const showRepo = cols >= 66;
 	const showAge = cols >= 58;
 	const showAuthor = cols >= 106;
 
+	const colSelect = hasMultiSelect ? 4 : 0;
 	const colPr = 6;
 	const colRepo = showRepo ? Math.min(18, Math.max(10, Math.floor(cols * 0.18))) : 0;
 	const colStatus = 11;
@@ -472,6 +475,7 @@ export function renderPrTable(
 	const colAuthor = showAuthor ? 12 : 0;
 	const fixedWidth =
 		2 +
+		colSelect +
 		colPr +
 		1 +
 		(showRepo ? colRepo + 1 : 0) +
@@ -485,6 +489,7 @@ export function renderPrTable(
 	const colTitle = Math.max(10, cols - fixedWidth);
 
 	const headerParts = [
+		...(hasMultiSelect ? [padRight("SEL", 3)] : []),
 		padRight("PR", colPr),
 		...(showRepo ? [padRight("REPO", colRepo)] : []),
 		padRight("STATUS", colStatus),
@@ -639,7 +644,15 @@ export function renderPrTable(
 		const titleStyled = `${styledPrefixes.length > 0 ? `${styledPrefixes.join(" ")} ` : ""}${titleColor}${row.ref.title}${RESET}`;
 		const titleStr = padAnsiRight(truncateAnsi(titleStyled, colTitle), colTitle);
 
+		const isMarked = hasMultiSelect && Boolean(selectedKeys?.has(row.ref.key));
+		const selectStr = hasMultiSelect
+			? isMarked
+				? `${CYAN}${BOLD}[✓]${RESET}`
+				: `${FG_MUTED}[ ]${RESET}`
+			: "";
+
 		const rowParts = [
+			...(hasMultiSelect ? [selectStr] : []),
 			prStr,
 			...(showRepo ? [repoStr] : []),
 			statusColored,

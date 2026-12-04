@@ -129,8 +129,9 @@ const LEFT_HELP_SECTIONS: readonly HelpSection[] = [
 			{ key: "1–7  8–9", desc: "All/Attn/Active/CI/Ready/Human/Bots + Mine/Req" },
 			{ key: "Tab/S-Tab/v", desc: "Cycle PR filter pills" },
 			{ key: "t / R / S", desc: "Cycle status / repository / sort order" },
+			{ key: "Space / A", desc: "Toggle PR multi-select / select all visible", accent: "cyan" },
 			{ key: "/", desc: "Live search (filters PRs as you type)" },
-			{ key: "Esc", desc: "Clear search first, then all filters" },
+			{ key: "Esc", desc: "Clear selection -> search -> all filters" },
 		],
 	},
 	{
@@ -583,7 +584,13 @@ export function renderHelpPane(
 	return compositeFloatingBox(bg, box, cols, { minTop: 0, dimStartRow: 0 });
 }
 
-export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boolean, cols = 120): string {
+export function renderKeyLegend(
+	mode: ViewMode,
+	tab: DetailTab,
+	hasApproval: boolean,
+	cols = 120,
+	selectedCount = 0,
+): string {
 	let items: KeycapItem[];
 	if (mode === "models") {
 		items = [
@@ -616,19 +623,32 @@ export function renderKeyLegend(mode: ViewMode, tab: DetailTab, hasApproval: boo
 			{ key: "?", label: "help" },
 		];
 	} else if (mode === "table") {
-		items = [
-			{ key: "Enter", label: "inspect", accent: GREEN },
-			{ key: "/", label: "search" },
-			{ key: "1-7", label: "filter" },
-			{ key: "t/R/S", label: "status/repo/sort" },
-			{ key: "a", label: "approve", accent: GREEN },
-			...(hasApproval ? [{ key: "x", label: "reject", accent: RED }] : []),
-			{ key: "i", label: "CI" },
-			{ key: "g", label: "agents" },
-			{ key: "z", label: "zoom" },
-			{ key: "L", label: "log" },
-			{ key: "?", label: "help" },
-		];
+		items =
+			selectedCount > 0
+				? [
+						{ key: "Space/A", label: `select (${selectedCount})`, accent: CYAN },
+						{ key: "r", label: "batch review", accent: CYAN },
+						{ key: "a", label: "batch approve", accent: GREEN },
+						{ key: "s", label: "batch steer" },
+						{ key: "U", label: "batch rebase" },
+						{ key: "K", label: "batch abort", accent: RED },
+						{ key: "y/o", label: "copy/open" },
+						{ key: "Esc", label: "clear sel" },
+					]
+				: [
+						{ key: "Enter", label: "inspect", accent: GREEN },
+						{ key: "Space/A", label: "select" },
+						{ key: "/", label: "search" },
+						{ key: "1-7", label: "filter" },
+						{ key: "t/R/S", label: "status/repo/sort" },
+						{ key: "a", label: "approve", accent: GREEN },
+						...(hasApproval ? [{ key: "x", label: "reject", accent: RED }] : []),
+						{ key: "i", label: "CI" },
+						{ key: "g", label: "agents" },
+						{ key: "z", label: "zoom" },
+						{ key: "L", label: "log" },
+						{ key: "?", label: "help" },
+					];
 	} else {
 		const tabSpecific: KeycapItem[] =
 			tab === "findings"

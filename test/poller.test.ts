@@ -1385,3 +1385,123 @@ test("actionable review threads: addressPrComment, replyToPrComment, and toggleR
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("[budget] guardrails skip auto-review once session/PR cap is reached and block manual review unless overridden", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-budget-poller-"));
+	try {
+		const repoPath = path.join(tmpDir, "repo");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const { prSha: sha1 } = await createTempGitRepo(repoPath);
+
+		let openPrs = [
+			{
+				number: 801,
+				title: "First PR consumes session budget",
+				author: "alice",
+				headRefName: "feat/one",
+				baseRefName: "main",
+				headRefOid: sha1,
+				url: "https://github.com/acme/budget/pull/801",
+				isDraft: false,
+				updatedAt: new Date().toISOString(),
+			},
+		];
+
+		const adapter: GitHubAdapter = {
+			resolveOwnerRepo: async () => "acme/budget",
+			listOpenPrs: async () => openPrs,
+			ensureWorktree: async () => repoPath,
+			getPrDiff: async () => ({
+				mode: "full",
+				range: "main...HEAD",
+				changedFiles: "",
+				stat: "",
+				diff: "",
+				truncated: false,
+				totalChars: 0,
+			}),
+			getPrChecksAndComments: async () => "ok",
+			postReview: async () => "ok",
+			pushPrChanges: async ({ baseHeadSha }) => ({ pushedSha: baseHeadSha, committed: false, output: "noop" }),
+		};
+
+		const faux = fauxProvider({
+			provider: "faux",
+			models: [{ id: "claude-sonnet-4-6" }],
+		});
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([
+			fauxAssistantMessage("Reviewed PR #801 in full detail to register real token usage and estimated USD cost."),
+			fauxAssistantMessage("Forced override review for PR #802."),
+		]);
+
+		const events: string[] = [];
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 60 * 60 * 1000,
+					includeDrafts: false,
+					budget: { maxCostPerPr: 0.0005, maxSessionCost: 0.0005 },
+					model: { provider: "faux", modelId: "claude-sonnet-4-6" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+				onEvent: (msg) => events.push(msg),
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => {
+				const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+				return rows.length === 1 && !rows[0]!.busy;
+			});
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			const statusAfterFirst = await shepherd.getBudgetStatus("801", BACKGROUND_CONTEXT);
+			assert.equal(statusAfterFirst.exceeded, true);
+			assert.equal(statusAfterFirst.scope, "session");
+
+			// Add PR #802 and trigger a poll — it should be tracked as queued (NOT auto-reviewed)
+			openPrs = [
+				...openPrs,
+				{
+					number: 802,
+					title: "Second PR blocked by session budget",
+					author: "bob",
+					headRefName: "feat/two",
+					baseRefName: "main",
+					headRefOid: sha1,
+					url: "https://github.com/acme/budget/pull/802",
+					isDraft: false,
+					updatedAt: new Date().toISOString(),
+				},
+			];
+			await shepherd.triggerPoll("budget-test", BACKGROUND_CONTEXT);
+			await waitUntil(async () => (await shepherd.listPrs(BACKGROUND_CONTEXT)).length === 2);
+
+			const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+			const pr802 = rows.find((r) => r.ref.number === 802);
+			assert.ok(pr802);
+			assert.equal(pr802.state?.status, "queued");
+			assert.ok(events.some((e) => e.includes("Session budget reached")));
+
+			// Manual reviewPrNow rejects when budget exceeded, unless ignoreBudget: true
+			await assert.rejects(() => shepherd.reviewPrNow("802", BACKGROUND_CONTEXT), /Session budget reached/);
+			await shepherd.reviewPrNow("802", BACKGROUND_CONTEXT, { ignoreBudget: true });
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+			const snap = await shepherd.getTuiSnapshot(BACKGROUND_CONTEXT);
+			assert.deepEqual(snap.overview.budget, { maxCostPerPr: 0.0005, maxSessionCost: 0.0005 });
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

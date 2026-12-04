@@ -2665,3 +2665,231 @@ test("Phase 3: inline push diff preview in 2:Approval, side-by-side diff in 4:Ch
 	fakeInput.write("\x03");
 	await tuiPromise;
 });
+
+test("Phase 5: multi-select Space/A batch workflows in PR table and [budget] display", async () => {
+	const makeRow = (num: number, title: string, cost: number): PrSummaryRow => ({
+		ref: {
+			key: `acme/web#${num}`,
+			ownerRepo: "acme/web",
+			localRepoPath: "/tmp/web",
+			number: num,
+			title,
+			author: "alice",
+			headRef: `feat/${num}`,
+			baseRef: "main",
+			headSha: `sha${num}000000`,
+			url: `https://github.com/acme/web/pull/${num}`,
+			isDraft: false,
+			updatedAt: new Date().toISOString(),
+			conversationId: num as ConversationId,
+			lastSubmittedSha: "",
+			worktreePath: "",
+		},
+		state: {
+			key: `acme/web#${num}`,
+			ownerRepo: "acme/web",
+			localRepoPath: "/tmp/web",
+			number: num,
+			title,
+			author: "alice",
+			headRef: `feat/${num}`,
+			baseRef: "main",
+			headSha: `sha${num}000000`,
+			url: `https://github.com/acme/web/pull/${num}`,
+			worktreePath: "",
+			status: "queued",
+			findings: [],
+			postedReviews: [],
+		},
+		model: DEFAULT_MODEL,
+		usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 150, totalCost: cost, byModel: [] },
+		busy: false,
+		awaitingApproval: false,
+	});
+
+	const r1 = makeRow(901, "Batch PR One", 0.35);
+	const r2 = makeRow(902, "Batch PR Two", 0.65);
+
+	// 1. renderPrTable displays [✓] / [ ] selection markers when selectedKeys is non-empty
+	const tableText = stripAnsi(
+		renderPrTable(
+			[r1, r2],
+			0,
+			0,
+			"⠋",
+			100,
+			8,
+			() => {},
+			Date.now(),
+			undefined,
+			undefined,
+			new Set([r1.ref.key]),
+		).join("\n"),
+	);
+	assert.match(tableText, /SEL\s+PR/);
+	assert.match(tableText, /\[✓\]\s+#901/);
+	assert.match(tableText, /\[ \]\s+#902/);
+
+	// 2. renderAgentsPane displays budget caps (/ $1.00 and cap $0.50/PR)
+	const agentsOverview = {
+		agents: [
+			{
+				conversationId: 901 as ConversationId,
+				prKey: r1.ref.key,
+				prNumber: 901,
+				label: "#901",
+				title: r1.ref.title,
+				status: "idle" as const,
+				prStatus: "queued" as const,
+				model: DEFAULT_MODEL,
+				activity: "queued",
+				usage: r1.usage!,
+			},
+			{
+				conversationId: 902 as ConversationId,
+				prKey: r2.ref.key,
+				prNumber: 902,
+				label: "#902",
+				title: r2.ref.title,
+				status: "idle" as const,
+				prStatus: "queued" as const,
+				model: DEFAULT_MODEL,
+				activity: "queued",
+				usage: r2.usage!,
+			},
+		],
+		sessionUsage: { inputTokens: 200, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 300, totalCost: 1.0, byModel: [] },
+		workingCount: 0,
+		awaitingApprovalCount: 0,
+		stalledCount: 0,
+		maxConcurrentReviews: 3,
+		budget: { maxCostPerPr: 0.5, maxSessionCost: 1.0 },
+		polling: false,
+	};
+	const agentsPaneText = stripAnsi(
+		renderAgentsPane(
+			agentsOverview,
+			agentsOverview.agents,
+			0,
+			0,
+			"all",
+			DEFAULT_MODEL,
+			new Map(),
+			"⠋",
+			Date.now(),
+			140,
+			16,
+			() => {},
+		).join("\n"),
+	);
+	assert.match(agentsPaneText, /Total: \$1\.00\/\$1\.00/);
+	assert.match(agentsPaneText, /cap \$0\.5000\/PR/);
+
+	// 3. Interactive TUI: Space toggles + advances, A toggles all, batch r reviews both, batch K + y aborts both, header shows ⚠ $1.00/$1.00
+	const reviewedKeys: string[] = [];
+	const abortedKeys: string[] = [];
+	const steeredCalls: Array<{ key: string; msg: string }> = [];
+
+	const fakeInput = new PassThrough() as PassThrough & { isTTY?: boolean; setRawMode?: (m: boolean) => void };
+	fakeInput.isTTY = true;
+	fakeInput.setRawMode = () => {};
+	const frames: string[] = [];
+	const fakeOutput = new PassThrough() as PassThrough & { isTTY?: boolean; columns?: number; rows?: number };
+	fakeOutput.isTTY = true;
+	fakeOutput.columns = 120;
+	fakeOutput.rows = 30;
+	fakeOutput.on("data", (chunk) => frames.push(chunk.toString("utf8")));
+	const inertWatch = () => ({ value: { docs: {}, tasks: {} }, start() {}, async stop() {} });
+
+	const fakeShepherd = {
+		harness: { watchDoc: async () => inertWatch(), watchTaskGraph: async () => inertWatch() },
+		getDefaultModel: () => DEFAULT_MODEL,
+		getThinkingLevel: () => undefined,
+		setThinkingLevel: async () => {},
+		getPostComments: () => false,
+		getTuiSnapshot: async () => ({
+			rows: [r1, r2],
+			repos: [{ ownerRepo: "acme/web", localPath: "/tmp/web", addedAt: Date.now() }],
+			approvals: [],
+			activity: {
+				workingCount: 0,
+				awaitingApprovalCount: 0,
+				maxConcurrentReviews: 3,
+				polling: false,
+				workingConversationIds: new Set<ConversationId>(),
+				workingAgents: [],
+			},
+			overview: agentsOverview,
+		}),
+		reviewPrNow: async (prKey: string) => {
+			reviewedKeys.push(prKey);
+			return prKey === r1.ref.key ? r1.ref : r2.ref;
+		},
+		abortPr: async (prKey: string) => {
+			abortedKeys.push(prKey);
+			return prKey === r1.ref.key ? r1.ref : r2.ref;
+		},
+		steerPr: async (prKey: string, msg: string) => {
+			steeredCalls.push({ key: prKey, msg });
+			return { ref: prKey === r1.ref.key ? r1.ref : r2.ref, mode: "followUp" as const };
+		},
+	} as unknown as PrShepherd;
+
+	const tuiPromise = runInteractiveTui({
+		shepherd: fakeShepherd,
+		models: { getModels: () => [], getModel: () => undefined, getAvailable: async () => [] } as unknown as Models,
+		piConfig: { agentDir: "/tmp", loadedProviders: [], authProviders: [], enabledModels: [] } as LoadedPiConfig,
+		currentModel: () => DEFAULT_MODEL,
+		onModelChanged: () => {},
+		input: fakeInput as unknown as NodeJS.ReadStream,
+		output: fakeOutput as unknown as NodeJS.WriteStream,
+	});
+
+	await new Promise((r) => setTimeout(r, 60));
+	// Header shows over-budget warning badge
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /⚠ \$1\.00\/\$1\.00/);
+
+	// Space selects #901 and moves to #902; Space again selects #902
+	fakeInput.write(" ");
+	await new Promise((r) => setTimeout(r, 40));
+	fakeInput.write(" ");
+	await new Promise((r) => setTimeout(r, 40));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /2 selected/);
+
+	// Esc clears selection (Node readline waits ~500ms to disambiguate bare Escape from ANSI escape sequences)
+	fakeInput.write("\x1b");
+	await new Promise((r) => setTimeout(r, 560));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Cleared PR selection/);
+
+	// 'A' selects all visible PRs, then 'r' triggers batch review for both
+	fakeInput.write("A");
+	await new Promise((r) => setTimeout(r, 40));
+	fakeInput.write("r");
+	await new Promise((r) => setTimeout(r, 80));
+	assert.deepEqual(reviewedKeys, [r1.ref.key, r2.ref.key]);
+
+	// 'A' + 'K' + 'y' triggers batch abort with confirmation
+	fakeInput.write("A");
+	await new Promise((r) => setTimeout(r, 40));
+	fakeInput.write("K");
+	await new Promise((r) => setTimeout(r, 40));
+	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Abort active agent runs\/approvals on 2 selected PR\(s\)\?/);
+	fakeInput.write("y");
+	await new Promise((r) => setTimeout(r, 80));
+	assert.deepEqual(abortedKeys, [r1.ref.key, r2.ref.key]);
+
+	// 'A' + 's' + text + Enter steers both selected PRs
+	fakeInput.write("A");
+	await new Promise((r) => setTimeout(r, 40));
+	fakeInput.write("s");
+	await new Promise((r) => setTimeout(r, 40));
+	fakeInput.write("focus on security\r");
+	await new Promise((r) => setTimeout(r, 80));
+	assert.deepEqual(steeredCalls, [
+		{ key: r1.ref.key, msg: "focus on security" },
+		{ key: r2.ref.key, msg: "focus on security" },
+	]);
+
+	fakeInput.write("\x03");
+	await tuiPromise;
+});

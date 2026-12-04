@@ -156,6 +156,11 @@ ignore_authors = ["dependabot[bot]", "renovate[bot]"]
 # include_labels = []
 ignore_labels = ["wip", "do-not-review"]
 
+# Optional cost guardrails (USD) — skips auto-reviews & stops tool loops when reached
+[budget]
+max_cost_per_pr = 0.50
+max_session_cost = 5.00
+
 # Per-repository overrides
 [repo."acme/critical-api"]
 model = "anthropic/claude-opus-4-6"
@@ -222,6 +227,7 @@ Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked s
 | Keys | Action |
 |---|---|
 | `PgUp` / `PgDn` (`Ctrl+U` / `Ctrl+D`, `Home` / `End`, `u` / `Space`) | Fast-scroll lists, finding replies, approval drafts, diffs, CI logs, comments, or logs |
+| `Space` / `A` / `Esc` (PR table) | Multi-select PRs (`Space` toggles & advances, `A` selects all visible, `Esc` clears) for batch `r` review, `a` approve, `s` steer, `U` rebase, `K` abort, `y` copy URLs, `o` open |
 | `D` / `v` / `i` | Jump to `4:Changes` (jumps directly to finding file from `1:Findings`; `v` toggles PR Diff vs Agent Edits) / Jump to `5:CI` |
 | `d` | Cycle finding status (`open` → `dismissed` → `resolved`) |
 | `K` / `X` | Abort active agent run or parked approval / Discard uncommitted worktree edits (both confirm `[y/N]`) |

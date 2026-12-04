@@ -204,6 +204,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let searchQuery = "";
 	let selectedPrIndex = 0;
 	let prScrollOffset = 0;
+	const selectedPrKeys = new Set<string>();
 	let zoomPane = false;
 	let selectedFindingIndex = 0;
 	let findingScrollOffset = 0;
@@ -736,6 +737,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			const currentSelectedKey = selectedRow()?.ref.key;
 
 			rows = nextRows;
+			if (selectedPrKeys.size > 0) {
+				const liveKeys = new Set(nextRows.map((r) => r.ref.key));
+				for (const key of selectedPrKeys) {
+					if (!liveKeys.has(key)) selectedPrKeys.delete(key);
+				}
+			}
 			repoCount = repos.length;
 			watchedRepoNames = repos.map((r) => r.ownerRepo);
 			if (snapshotViewerLogin) {
@@ -865,7 +872,18 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			pendingApprovals.length > 0
 				? ` ${YELLOW}${BOLD}◆ ${pendingApprovals.length} approval${pendingApprovals.length === 1 ? "" : "s"}${RESET}${BG_HEADER}`
 				: "";
-		const costBadge = ` ${GREEN}${formatCost(agentsOverview.sessionUsage.totalCost)}${RESET}${BG_HEADER}`;
+		const sessionCost = agentsOverview.sessionUsage.totalCost;
+		const sessionCap = agentsOverview.budget?.maxSessionCost;
+		const costColor =
+			sessionCap && sessionCost >= sessionCap
+				? `${RED}${BOLD}`
+				: sessionCap && sessionCost >= sessionCap * 0.8
+					? `${YELLOW}${BOLD}`
+					: GREEN;
+		const costText = sessionCap
+			? `${sessionCost >= sessionCap ? "⚠ " : ""}${formatCost(sessionCost)}/${formatCost(sessionCap)}`
+			: formatCost(sessionCost);
+		const costBadge = ` ${costColor}${costText}${RESET}${BG_HEADER}`;
 		const curThinking = options.shepherd.getThinkingLevel();
 		const thinkingBadge = curThinking ? ` ${CYAN}thinking:${curThinking}${RESET}${BG_HEADER}` : "";
 		const commentsBadge = !options.shepherd.getPostComments() ? ` ${YELLOW}local-only${RESET}${BG_HEADER}` : "";
@@ -1064,6 +1082,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					now,
 					emptyHint,
 					viewerLogin,
+					selectedPrKeys,
 				);
 				const rightContent = renderTablePreviewPane(
 					currentRow,
@@ -1078,8 +1097,16 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				);
 
 				const leftPanel = renderPanel({
-					title: `Pull Requests (${list.length})`,
-					rightTitle: sortMode !== "default" ? `sort:${sortMode}` : undefined,
+					title:
+						selectedPrKeys.size > 0
+							? `Pull Requests (${list.length}) · ${selectedPrKeys.size} selected`
+							: `Pull Requests (${list.length})`,
+					rightTitle:
+						selectedPrKeys.size > 0
+							? "r:rev · a:appr · s:steer · K:abort · Esc:clear"
+							: sortMode !== "default"
+								? `sort:${sortMode}`
+								: undefined,
 					lines: leftContent,
 					width: leftW,
 					height: tableAreaHeight,
@@ -1112,11 +1139,20 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					now,
 					emptyHint,
 					viewerLogin,
+					selectedPrKeys,
 				);
 				lines.push(
 					...renderPanel({
-						title: `Pull Requests (${list.length})`,
-						rightTitle: zoomPane ? "zoomed · z:split" : undefined,
+						title:
+							selectedPrKeys.size > 0
+								? `Pull Requests (${list.length}) · ${selectedPrKeys.size} selected`
+								: `Pull Requests (${list.length})`,
+						rightTitle:
+							selectedPrKeys.size > 0
+								? "r:review · a:approve · s:steer · K:abort · Esc:clear"
+								: zoomPane
+									? "zoomed · z:split"
+									: undefined,
 						lines: tableContent,
 						width: cols,
 						height: tableHeight,
@@ -1250,7 +1286,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		const statusPrefix = busyAction ? `${CYAN}${spin} ${RESET}` : "";
 		lines.push(`${FG_BORDER}${"─".repeat(cols)}${RESET}`);
 		if (promptState) {
-			const isConfirm = promptState.kind === "confirm-abort" || promptState.kind === "confirm-reset";
+			const isConfirm =
+				promptState.kind === "confirm-abort" ||
+				promptState.kind === "confirm-reset" ||
+				promptState.kind === "confirm-batch-abort" ||
+				promptState.kind === "confirm-batch-rebase";
 			if (isConfirm) {
 				lines.push(truncateAnsi(` ${RED}${BOLD}${promptState.label}${RESET} ${YELLOW}[y/N]${RESET}`, cols));
 				lines.push(` ${FG_MUTED}y: confirm   n / Enter / Esc: cancel${RESET}`);
@@ -1266,7 +1306,18 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		} else {
 			const cleanStatus = statusMessage.replace(/[\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
 			lines.push(truncateAnsi(` ${statusPrefix}${cleanStatus}`, cols));
-			lines.push(truncateAnsi(renderKeyLegend(mode, detailTab, Boolean(currentApproval), cols), cols));
+			lines.push(
+				truncateAnsi(
+					renderKeyLegend(
+						mode,
+						detailTab,
+						Boolean(currentApproval),
+						cols,
+						mode === "table" ? selectedPrKeys.size : 0,
+					),
+					cols,
+				),
+			);
 		}
 
 		let renderedLines = lines.slice(0, termRows);
@@ -1631,6 +1682,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			state.kind !== "reject" &&
 			state.kind !== "address-comment" &&
 			state.kind !== "approve-pr" &&
+			state.kind !== "batch-approve-pr" &&
 			state.kind !== "close-pr" &&
 			state.kind !== "merge-pr" &&
 			state.kind !== "rebase-pr"
@@ -1789,6 +1841,96 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				}
 				return `${GREEN}Posted reply on ${res.ref.key} (${res.comments.comments.length} comment(s)).${RESET}`;
 			});
+		} else if (state.kind === "batch-steer" && state.targetPrKeys && state.targetPrKeys.length > 0) {
+			const keys = [...state.targetPrKeys];
+			selectedPrKeys.clear();
+			runAsyncAction(`Steering ${keys.length} selected PR(s)...`, async () => {
+				let ok = 0;
+				const errors: string[] = [];
+				for (const prKey of keys) {
+					try {
+						await options.shepherd.steerPr(prKey, text, BACKGROUND_CONTEXT);
+						ok++;
+					} catch (err) {
+						errors.push(`${prKey}: ${err instanceof Error ? err.message : String(err)}`);
+					}
+				}
+				return errors.length > 0
+					? `${YELLOW}Steered ${ok}/${keys.length} PR(s) (${errors.length} failed: ${errors[0]}).${RESET}`
+					: `${GREEN}Steered ${ok} PR(s) — agents working.${RESET}`;
+			});
+		} else if (state.kind === "batch-approve-pr" && state.targetPrKeys && state.targetPrKeys.length > 0) {
+			const keys = [...state.targetPrKeys];
+			selectedPrKeys.clear();
+			runAsyncAction(`Approving ${keys.length} selected PR(s) on GitHub...`, async () => {
+				let ok = 0;
+				const errors: string[] = [];
+				for (const prKey of keys) {
+					try {
+						await options.shepherd.approvePr(prKey, text, BACKGROUND_CONTEXT);
+						ok++;
+					} catch (err) {
+						errors.push(`${prKey}: ${err instanceof Error ? err.message : String(err)}`);
+					}
+				}
+				return errors.length > 0
+					? `${YELLOW}Approved ${ok}/${keys.length} PR(s) on GitHub (${errors.length} failed: ${errors[0]}).${RESET}`
+					: `${GREEN}Approved ${ok} PR(s) on GitHub.${RESET}`;
+			});
+		} else if (state.kind === "confirm-batch-abort" && state.targetPrKeys && state.targetPrKeys.length > 0) {
+			if (!/^y(es)?$/i.test(text)) {
+				statusMessage = "Cancelled batch abort.";
+				render();
+				return;
+			}
+			const keys = [...state.targetPrKeys];
+			selectedPrKeys.clear();
+			runAsyncAction(`Aborting ${keys.length} selected PR(s)...`, async () => {
+				let ok = 0;
+				const errors: string[] = [];
+				for (const prKey of keys) {
+					try {
+						await options.shepherd.abortPr(prKey, BACKGROUND_CONTEXT);
+						ok++;
+					} catch (err) {
+						errors.push(`${prKey}: ${err instanceof Error ? err.message : String(err)}`);
+					}
+				}
+				return errors.length > 0
+					? `${YELLOW}Aborted ${ok}/${keys.length} PR(s) (${errors.length} failed: ${errors[0]}).${RESET}`
+					: `${YELLOW}Aborted ${ok} selected PR(s).${RESET}`;
+			});
+		} else if (state.kind === "confirm-batch-rebase" && state.targetPrKeys && state.targetPrKeys.length > 0) {
+			if (!/^y(es)?$/i.test(text)) {
+				statusMessage = "Cancelled batch rebase.";
+				render();
+				return;
+			}
+			const keys = [...state.targetPrKeys];
+			selectedPrKeys.clear();
+			runAsyncAction(`Rebasing ${keys.length} selected PR(s)...`, async () => {
+				let rebased = 0;
+				let upToDate = 0;
+				let conflicts = 0;
+				const errors: string[] = [];
+				for (const prKey of keys) {
+					try {
+						const res = await options.shepherd.rebasePr(prKey, { askAgentOnConflict: true }, BACKGROUND_CONTEXT);
+						if (res.result.status === "rebased") rebased++;
+						else if (res.result.status === "up_to_date") upToDate++;
+						else conflicts++;
+					} catch (err) {
+						errors.push(`${prKey}: ${err instanceof Error ? err.message : String(err)}`);
+					}
+				}
+				const parts = [
+					...(rebased > 0 ? [`${rebased} rebased`] : []),
+					...(upToDate > 0 ? [`${upToDate} up-to-date`] : []),
+					...(conflicts > 0 ? [`${conflicts} handed to agent`] : []),
+					...(errors.length > 0 ? [`${errors.length} failed`] : []),
+				];
+				return `${errors.length > 0 ? YELLOW : GREEN}Batch rebase (${keys.length}): ${parts.join(", ") || "done"}.${RESET}`;
+			});
 		}
 	};
 
@@ -1824,7 +1966,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 				// Inline text prompt input handling
 				if (promptState) {
-					const isConfirmPrompt = promptState.kind === "confirm-abort" || promptState.kind === "confirm-reset";
+					const isConfirmPrompt =
+						promptState.kind === "confirm-abort" ||
+						promptState.kind === "confirm-reset" ||
+						promptState.kind === "confirm-batch-abort" ||
+						promptState.kind === "confirm-batch-rebase";
 					if (isConfirmPrompt) {
 						if (str === "y" || str === "Y") {
 							const active = promptState;
@@ -2516,7 +2662,48 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						render();
 						return;
 					}
+					if (str === " " || key.name === "space") {
+						if (current) {
+							if (selectedPrKeys.has(current.ref.key)) {
+								selectedPrKeys.delete(current.ref.key);
+							} else {
+								selectedPrKeys.add(current.ref.key);
+							}
+							if (selectedPrIndex < list.length - 1) {
+								selectedPrIndex++;
+							}
+							statusMessage =
+								selectedPrKeys.size > 0
+									? `${CYAN}Selected ${selectedPrKeys.size} PR(s)${RESET} ${DIM}(r:review · a:approve · s:steer · U:rebase · K:abort · Esc:clear)${RESET}`
+									: "Cleared PR selection.";
+							render();
+							scheduleDetailRefresh();
+						}
+						return;
+					}
+					if (str === "A") {
+						if (list.length > 0) {
+							const allVisibleSelected = list.every((r) => selectedPrKeys.has(r.ref.key));
+							if (allVisibleSelected) {
+								for (const r of list) selectedPrKeys.delete(r.ref.key);
+							} else {
+								for (const r of list) selectedPrKeys.add(r.ref.key);
+							}
+							statusMessage =
+								selectedPrKeys.size > 0
+									? `${CYAN}Selected ${selectedPrKeys.size} PR(s)${RESET} ${DIM}(r:review · a:approve · s:steer · U:rebase · K:abort · Esc:clear)${RESET}`
+									: "Cleared PR selection.";
+							render();
+						}
+						return;
+					}
 					if (key.name === "escape") {
+						if (selectedPrKeys.size > 0) {
+							selectedPrKeys.clear();
+							statusMessage = "Cleared PR selection.";
+							render();
+							return;
+						}
 						if (searchQuery) {
 							searchQuery = "";
 							selectedPrIndex = 0;
@@ -3065,6 +3252,124 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							return `${CYAN}Agent drafting GitHub comment for ${res.findingId} on ${res.ref.key} (${res.mode}) — check 2:Approval to approve/edit.${RESET}`;
 						});
 						return;
+					}
+				}
+
+				// Batch actions when 1+ PRs are multi-selected in table view
+				if (mode === "table" && selectedPrKeys.size > 0) {
+					const batchRows = rows.filter((r) => selectedPrKeys.has(r.ref.key));
+					const batchKeys = batchRows.map((r) => r.ref.key);
+					if (batchKeys.length > 0) {
+						if (str === "r") {
+							selectedPrKeys.clear();
+							runAsyncAction(`Starting reviews for ${batchKeys.length} selected PR(s)...`, async () => {
+								let ok = 0;
+								const errors: string[] = [];
+								for (const prKey of batchKeys) {
+									try {
+										await options.shepherd.reviewPrNow(prKey, BACKGROUND_CONTEXT);
+										ok++;
+									} catch (err) {
+										errors.push(`${prKey}: ${err instanceof Error ? err.message : String(err)}`);
+									}
+								}
+								return errors.length > 0
+									? `${YELLOW}Queued ${ok}/${batchKeys.length} PR(s) (${errors.length} failed: ${errors[0]}).${RESET}`
+									: `${CYAN}Queued reviews for ${ok} selected PR(s).${RESET}`;
+							});
+							return;
+						}
+						if (str === "a") {
+							const batchApprovals = batchRows
+								.map((r) => pendingApprovalFor(r))
+								.filter((a): a is PendingApproval => Boolean(a));
+							if (batchApprovals.length > 0) {
+								selectedPrKeys.clear();
+								runAsyncAction(`Approving ${batchApprovals.length} pending approval(s)...`, async () => {
+									let ok = 0;
+									const errors: string[] = [];
+									for (const appr of batchApprovals) {
+										try {
+											await options.shepherd.decideApproval(
+												String(appr.taskId),
+												{ allow: true },
+												BACKGROUND_CONTEXT,
+											);
+											ok++;
+										} catch (err) {
+											errors.push(`${appr.prKey}: ${err instanceof Error ? err.message : String(err)}`);
+										}
+									}
+									return errors.length > 0
+										? `${YELLOW}Approved ${ok}/${batchApprovals.length} pending approval(s) (${errors.length} failed: ${errors[0]}).${RESET}`
+										: `${GREEN}Approved ${ok} pending approval(s).${RESET}`;
+								});
+							} else {
+								promptState = {
+									kind: "batch-approve-pr",
+									label: `Approve ${batchKeys.length} selected PR(s) on GitHub (optional comment, Enter to approve)`,
+									targetPrKeys: batchKeys,
+									value: "",
+								};
+								render();
+							}
+							return;
+						}
+						if (str === "s") {
+							promptState = {
+								kind: "batch-steer",
+								label: `Steer / message ${batchKeys.length} selected PR(s)`,
+								targetPrKeys: batchKeys,
+								value: "",
+							};
+							render();
+							return;
+						}
+						if (str === "K") {
+							promptState = {
+								kind: "confirm-batch-abort",
+								label: `Abort active agent runs/approvals on ${batchKeys.length} selected PR(s)?`,
+								targetPrKeys: batchKeys,
+								value: "",
+							};
+							render();
+							return;
+						}
+						if (str === "U") {
+							promptState = {
+								kind: "confirm-batch-rebase",
+								label: `Rebase ${batchKeys.length} selected PR(s) onto their base branches & force-push with lease?`,
+								targetPrKeys: batchKeys,
+								value: "",
+							};
+							render();
+							return;
+						}
+						if (str === "y") {
+							const urls = batchRows.map((r) => r.ref.url).join("\n");
+							const res = copyToClipboard(urls);
+							statusMessage = res.ok
+								? `${GREEN}Copied ${batchRows.length} PR URL(s) to clipboard.${RESET}`
+								: `${RED}${res.error ?? "Clipboard copy failed."}${RESET}`;
+							render();
+							return;
+						}
+						if (str === "o") {
+							selectedPrKeys.clear();
+							runAsyncAction(`Opening ${batchKeys.length} selected PR(s) in browser...`, async () => {
+								let ok = 0;
+								for (const prKey of batchKeys) {
+									try {
+										await options.shepherd.openPr(prKey, BACKGROUND_CONTEXT);
+										ok++;
+									} catch {
+										// keep opening remaining PRs
+									}
+								}
+								return `${GREEN}Opened ${ok}/${batchKeys.length} PR(s) in browser.${RESET}`;
+							});
+							return;
+						}
 					}
 				}
 

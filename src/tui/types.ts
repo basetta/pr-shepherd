@@ -54,9 +54,14 @@ export interface InputPromptState {
 		| "merge-pr"
 		| "rebase-pr"
 		| "confirm-abort"
-		| "confirm-reset";
+		| "confirm-reset"
+		| "batch-steer"
+		| "batch-approve-pr"
+		| "confirm-batch-abort"
+		| "confirm-batch-rebase";
 	readonly label: string;
 	readonly targetPrKey?: string;
+	readonly targetPrKeys?: readonly string[];
 	readonly targetTaskId?: string;
 	readonly targetFindingId?: string;
 	readonly targetCommentId?: string;

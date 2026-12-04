@@ -11,6 +11,7 @@ import {
 	type TrackedPrRef,
 	type WatchedRepo,
 } from "../state.ts";
+import { checkBudgetExceeded } from "./budget.ts";
 import { shouldAutoReviewPr } from "./filters.ts";
 import { buildReviewPrompt } from "./prompts.ts";
 import type { PollerCheckpoint, PollerInput, PrShepherdExtensionOptions } from "./types.ts";
@@ -392,11 +393,7 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 							continue;
 						}
 
-						const effectiveFilters = options.filtersForRepo
-							? options.filtersForRepo(repo.ownerRepo)
-							: options.filters;
-						const filterDecision = shouldAutoReviewPr(pr, effectiveFilters, { viewerLogin });
-						if (!filterDecision.autoReview) {
+						const trackAsQueued = async (reason: string): Promise<void> => {
 							if (!existing) {
 								await runtime.commit(async (tx) => {
 									const reg = await tx.doc(ShepherdRegistryDoc);
@@ -423,9 +420,7 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 									);
 									return undefined;
 								}, context);
-								options.onEvent?.(
-									`Tracked ${prKey} as queued (${filterDecision.reason ?? "filtered"}); press r or run review to start`,
-								);
+								options.onEvent?.(`Tracked ${prKey} as queued (${reason}); press r or run review to start`);
 							} else {
 								const shaMoved = existing.headSha !== pr.headRefOid;
 								await syncMetadataIfChanged(existing);
@@ -435,12 +430,29 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 										prDoc.status = "queued";
 										return undefined;
 									}, context);
-									options.onEvent?.(
-										`Updated queued PR ${prKey} @ ${pr.headRefOid.slice(0, 8)} (${filterDecision.reason ?? "filtered"})`,
-									);
+									options.onEvent?.(`Updated queued PR ${prKey} @ ${pr.headRefOid.slice(0, 8)} (${reason})`);
 								}
 							}
+						};
+
+						const effectiveFilters = options.filtersForRepo
+							? options.filtersForRepo(repo.ownerRepo)
+							: options.filters;
+						const filterDecision = shouldAutoReviewPr(pr, effectiveFilters, { viewerLogin });
+						if (!filterDecision.autoReview) {
+							await trackAsQueued(filterDecision.reason ?? "filtered");
 							continue;
+						}
+
+						if (options.budget && options.getBudgetUsage) {
+							const budgetCheck = checkBudgetExceeded(
+								options.budget,
+								await options.getBudgetUsage(existing?.conversationId, context),
+							);
+							if (budgetCheck.exceeded) {
+								await trackAsQueued(budgetCheck.reason ?? "budget exceeded");
+								continue;
+							}
 						}
 
 						if (maxConcurrent > 0 && activeWorking >= maxConcurrent) {

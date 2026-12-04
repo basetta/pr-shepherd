@@ -9,12 +9,14 @@ import {
 } from "@earendil-works/pi-durable";
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import { approvalSignalKey, PostReviewApproval, PrStateDoc, PushChangesApproval } from "../state.ts";
-import { checkBlockedBashCommand, } from "./guards.ts";
+import { checkBudgetExceeded } from "./budget.ts";
+import { checkBlockedBashCommand } from "./guards.ts";
 import { createPollerTask } from "./poller.ts";
 import { buildPrContextSection, buildReviewRubric } from "./prompts.ts";
 import { createPrShepherdTools } from "./tools.ts";
 import type { PrShepherdExtensionOptions } from "./types.ts";
 
+export { checkBudgetExceeded, type BudgetCheckResult, type BudgetUsageSnapshot } from "./budget.ts";
 export { isPrApprovedOnGitHub, shouldAutoReviewPr } from "./filters.ts";
 export { checkBlockedBashCommand, isDirectGitPushCommand } from "./guards.ts";
 export { buildPrContextSection, buildReviewPrompt, buildReviewRubric } from "./prompts.ts";
@@ -52,6 +54,19 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions): 
 		hooks: [
 			hook(ToolTask, {
 				beforeTool: async (call, api, context) => {
+					if (call.name !== "record_findings" && options.budget && options.getBudgetUsage) {
+						const budgetCheck = checkBudgetExceeded(
+							options.budget,
+							await options.getBudgetUsage(api.conversationId, context),
+						);
+						if (budgetCheck.exceeded) {
+							options.onEvent?.(`Budget guardrail blocked ${call.name}: ${budgetCheck.reason}`);
+							return {
+								block: `${budgetCheck.reason}. Stop running further tools, save any findings you already have via \`record_findings\`, and wrap up concisely.`,
+							};
+						}
+					}
+
 					if (call.name === "bash") {
 						const cmd =
 							typeof (call.arguments as { command?: unknown }).command === "string"
