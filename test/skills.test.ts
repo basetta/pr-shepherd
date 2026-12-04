@@ -211,3 +211,155 @@ test("config.toml parses [skills], per-repo default_branch/enabled_skills/defaul
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("discoverSkills finds skills from installed Pi packages/extensions and enabled Claude Code plugins", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-plugin-skills-"));
+	try {
+		const homeDir = path.join(tmpDir, "home");
+		const repoA = path.join(tmpDir, "repo-a");
+		const repoB = path.join(tmpDir, "repo-b");
+		const piDir = path.join(homeDir, ".pi", "agent");
+		await fs.mkdir(repoA, { recursive: true });
+		await fs.mkdir(repoB, { recursive: true });
+
+		const writeSkill = async (dir: string, name: string, desc: string, body = "BODY") => {
+			await fs.mkdir(dir, { recursive: true });
+			await fs.writeFile(
+				path.join(dir, "SKILL.md"),
+				`---\nname: ${name}\ndescription: ${desc}\n---\n${body}\n`,
+				"utf8",
+			);
+		};
+
+		// Repo-local .pi/skills
+		await writeSkill(path.join(repoA, ".pi", "skills", "repo-pi-skill"), "repo-pi-skill", "Repo Pi skill");
+
+		// Pi direct skill (should beat package skill of same name)
+		await writeSkill(path.join(piDir, "skills", "shared-pi"), "shared-pi", "Direct Pi wins");
+
+		// Pi git package declaring package.json pi.skills (pointing to symlinked skill dir)
+		const gitPkg = path.join(piDir, "git", "github.com", "acme", "team-plugins");
+		await writeSkill(path.join(gitPkg, "real-skills", "supply-chain"), "supply-chain", "From git package");
+		await writeSkill(path.join(gitPkg, "real-skills", "shared-pi"), "shared-pi", "From git package (shadowed)");
+		await fs.mkdir(path.join(gitPkg, "pi-skills"), { recursive: true });
+		await fs.symlink(
+			path.join(gitPkg, "real-skills", "supply-chain"),
+			path.join(gitPkg, "pi-skills", "supply-chain"),
+		);
+		await fs.symlink(
+			path.join(gitPkg, "real-skills", "shared-pi"),
+			path.join(gitPkg, "pi-skills", "shared-pi"),
+		);
+		await fs.writeFile(
+			path.join(gitPkg, "package.json"),
+			JSON.stringify({ name: "team-plugins", pi: { skills: ["./pi-skills"] } }),
+			"utf8",
+		);
+
+		// Pi npm package with default skills/ dir (no pi.skills field) + version suffix in settings
+		const npmPkg = path.join(piDir, "npm", "node_modules", "@acme", "pi-ext");
+		await writeSkill(path.join(npmPkg, "skills", "diagram"), "diagram", "From npm package");
+		await fs.writeFile(path.join(npmPkg, "package.json"), JSON.stringify({ name: "@acme/pi-ext" }), "utf8");
+
+		// Pi npm package explicitly opted out with skills: []
+		const mutedPkg = path.join(piDir, "npm", "node_modules", "muted-pkg");
+		await writeSkill(path.join(mutedPkg, "skills", "muted-skill"), "muted-skill", "Should be skipped");
+
+		// Pi extension under <piDir>/extensions/<ext>/skills
+		await writeSkill(path.join(piDir, "extensions", "my-ext", "skills", "ext-skill"), "ext-skill", "From Pi extension");
+
+		// Pi settings.json top-level extra skill file
+		await writeSkill(path.join(piDir, "extra", "single"), "extra-single", "From settings.skills");
+
+		await fs.writeFile(
+			path.join(piDir, "settings.json"),
+			JSON.stringify({
+				skills: ["./extra/single/SKILL.md"],
+				packages: [
+					"git:github.com/acme/team-plugins@main",
+					"npm:@acme/pi-ext@1.2.3",
+					{ source: "npm:muted-pkg", skills: [] },
+				],
+			}),
+			"utf8",
+		);
+
+		// Claude Code plugins: active version vs stale cached version, disabled plugin, project-scoped plugin, custom plugin.json skills
+		const claudeDir = path.join(homeDir, ".claude");
+		const activePlugin = path.join(claudeDir, "plugins", "cache", "mkt", "dev-essentials", "new-sha");
+		const stalePlugin = path.join(claudeDir, "plugins", "cache", "mkt", "dev-essentials", "old-sha");
+		const disabledPlugin = path.join(claudeDir, "plugins", "cache", "mkt", "disabled-one", "1.0.0");
+		const projectPlugin = path.join(claudeDir, "plugins", "cache", "mkt", "project-only", "1.0.0");
+		const customManifestPlugin = path.join(claudeDir, "plugins", "cache", "mkt", "custom-manifest", "1.0.0");
+
+		await writeSkill(path.join(activePlugin, "skills", "claude-plugin-skill"), "claude-plugin-skill", "Active SHA");
+		await writeSkill(path.join(stalePlugin, "skills", "stale-only"), "stale-only", "Stale SHA should not load");
+		await writeSkill(path.join(disabledPlugin, "skills", "disabled-skill"), "disabled-skill", "Disabled plugin");
+		await writeSkill(path.join(projectPlugin, "skills", "proj-skill"), "proj-skill", "Project-scoped skill");
+		await writeSkill(path.join(customManifestPlugin, "custom-skills", "manifest-skill"), "manifest-skill", "Custom plugin.json path");
+		await fs.mkdir(path.join(customManifestPlugin, ".claude-plugin"), { recursive: true });
+		await fs.writeFile(
+			path.join(customManifestPlugin, ".claude-plugin", "plugin.json"),
+			JSON.stringify({ name: "custom-manifest", skills: ["./custom-skills"] }),
+			"utf8",
+		);
+
+		await fs.mkdir(path.join(claudeDir, "plugins"), { recursive: true });
+		await fs.writeFile(
+			path.join(claudeDir, "settings.json"),
+			JSON.stringify({
+				enabledPlugins: {
+					"dev-essentials@mkt": true,
+					"disabled-one@mkt": false,
+					"custom-manifest@mkt": true,
+				},
+			}),
+			"utf8",
+		);
+		await fs.writeFile(
+			path.join(claudeDir, "plugins", "installed_plugins.json"),
+			JSON.stringify({
+				version: 2,
+				plugins: {
+					"dev-essentials@mkt": [{ scope: "user", installPath: activePlugin }],
+					"disabled-one@mkt": [{ scope: "user", installPath: disabledPlugin }],
+					"project-only@mkt": [{ scope: "project", projectPath: repoA, installPath: projectPlugin }],
+					"custom-manifest@mkt": [{ scope: "user", installPath: customManifestPlugin }],
+				},
+			}),
+			"utf8",
+		);
+
+		// Repo A sees repo-pi-skill, all Pi package/extension skills, enabled Claude user plugins, AND project-only plugin for repoA
+		const skillsA = discoverSkills({ repoPath: repoA, piAgentDir: piDir, homeDir, env: {} });
+		const namesA = skillsA.map((s) => `${s.name}:${s.source}`);
+		assert.ok(namesA.includes("repo-pi-skill:repo"));
+		assert.ok(namesA.includes("shared-pi:pi"));
+		assert.equal(skillsA.find((s) => s.name === "shared-pi")?.description, "Direct Pi wins");
+		assert.ok(namesA.includes("supply-chain:pi"));
+		assert.ok(namesA.includes("diagram:pi"));
+		assert.ok(namesA.includes("ext-skill:pi"));
+		assert.ok(namesA.includes("extra-single:pi"));
+		assert.ok(namesA.includes("claude-plugin-skill:claude"));
+		assert.ok(namesA.includes("manifest-skill:claude"));
+		assert.ok(namesA.includes("proj-skill:claude"));
+		assert.ok(!namesA.some((n) => n.startsWith("muted-skill:")));
+		assert.ok(!namesA.some((n) => n.startsWith("stale-only:")));
+		assert.ok(!namesA.some((n) => n.startsWith("disabled-skill:")));
+
+		// Repo B does NOT get repoA's project-scoped plugin, and can locally disable dev-essentials via .claude/settings.local.json
+		await fs.mkdir(path.join(repoB, ".claude"), { recursive: true });
+		await fs.writeFile(
+			path.join(repoB, ".claude", "settings.local.json"),
+			JSON.stringify({ enabledPlugins: { "dev-essentials@mkt": false } }),
+			"utf8",
+		);
+		const skillsB = discoverSkills({ repoPath: repoB, piAgentDir: piDir, homeDir, env: {} });
+		const namesB = skillsB.map((s) => s.name);
+		assert.ok(!namesB.includes("proj-skill"));
+		assert.ok(!namesB.includes("claude-plugin-skill"));
+		assert.ok(namesB.includes("manifest-skill"));
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

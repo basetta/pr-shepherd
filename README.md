@@ -267,11 +267,11 @@ Inspect all route handlers and middleware for missing auth checks...
 ```
 
 - **Metadata-only discovery**: PR Shepherd scans configured sources in strict precedence order (higher overrides lower on case-insensitive `name` collision) and indexes only `name`, `description`, `source`, and file path — **zero skill bodies are auto-loaded into agent context**.
-  1. `repo` — `<repo>/.agents/skills`, `<repo>/.claude/skills`, `<repo>/.pr-shepherd/skills`
-  2. `config` — custom paths listed in `[skills].skill_dirs`
+  1. `repo` — `<repo>/.agents/skills`, `<repo>/.claude/skills`, `<repo>/.pi/skills`, `<repo>/.pr-shepherd/skills`
+  2. `config` — custom paths listed in `[skills].skill_dirs` (or `--skill-dir` / `PR_SHEPHERD_SKILL_DIRS`)
   3. `user` — `~/.config/pr-shepherd/skills`
-  4. `pi` — `<pi_agent_dir>/skills` (`~/.pi/agent/skills`)
-  5. `claude` — `~/.claude/skills`
+  4. `pi` — `<pi_agent_dir>/skills`, installed Pi `packages` (`git:` / `npm:` / local in `settings.json`, honoring `package.json` `pi.skills` and `<pkg>/skills`), and `<pi_agent_dir>/extensions/*/skills`
+  5. `claude` — `~/.claude/skills` and enabled Claude Code plugins from `~/.claude/plugins/installed_plugins.json` (honoring `enabledPlugins` and `user`/`project` scopes)
 - **Explicit lazy loading**: Full `SKILL.md` bodies are read from disk **only** for the 0, 1, or N skills you select when launching a run (via the TUI Fuzzy Skill Picker or `--skill` in the REPL).
 - **Filtering & defaults**: Configure `[skills]` (`skill_dirs`, `skill_sources`, `enabled_skills`, `disabled_skills`) globally and `[repo."owner/repo"]` (`default_branch`, `enabled_skills`, `default_skills`) per repository in `config.toml`. Any `default_skills` appear pre-checked in the TUI Skill Picker and can be toggled before launching.
 

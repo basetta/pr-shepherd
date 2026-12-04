@@ -196,6 +196,16 @@ export function loadSkillContent(skill: DiscoveredSkill): LoadedSkill {
 }
 
 function scanSkillFilesInDir(rootDir: string, maxDepth = MAX_SCAN_DEPTH): string[] {
+	try {
+		const stat = fs.statSync(rootDir);
+		if (stat.isFile()) {
+			return path.basename(rootDir).toUpperCase() === "SKILL.MD" ? [rootDir] : [];
+		}
+		if (!stat.isDirectory()) return [];
+	} catch {
+		return [];
+	}
+
 	const results: string[] = [];
 	const visitedRealDirs = new Set<string>();
 
@@ -262,14 +272,264 @@ function defaultUserSkillsDir(env: NodeJS.ProcessEnv, homeDir: string): string {
 	return path.join(base, "pr-shepherd", "skills");
 }
 
-function defaultPiSkillsDir(piAgentDir: string | undefined, env: NodeJS.ProcessEnv, homeDir: string): string {
-	if (piAgentDir?.trim()) return path.join(piAgentDir.trim(), "skills");
+function readJsonFileSafe(filePath: string): unknown {
+	try {
+		if (!fs.existsSync(filePath)) return undefined;
+		return JSON.parse(fs.readFileSync(filePath, "utf8"));
+	} catch {
+		return undefined;
+	}
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function expandHomePath(raw: string, baseDir: string, homeDir: string): string {
+	const trimmed = raw.trim();
+	if (trimmed === "~") return homeDir;
+	if (trimmed.startsWith("~/")) return path.join(homeDir, trimmed.slice(2));
+	return path.resolve(baseDir, trimmed);
+}
+
+function sameResolvedPath(a: string, b: string): boolean {
+	const ra = path.resolve(a);
+	const rb = path.resolve(b);
+	if (ra === rb) return true;
+	try {
+		return fs.realpathSync(ra) === fs.realpathSync(rb);
+	} catch {
+		return false;
+	}
+}
+
+function stripTrailingGlob(pattern: string): string {
+	return pattern
+		.replace(/\/+\*\*\/+SKILL\.md$/i, "")
+		.replace(/\/+\*\*\/+\*\.md$/i, "")
+		.replace(/\/+\*\*\/\*$/i, "")
+		.replace(/\/+\*\*$/i, "")
+		.replace(/\/+\*$/i, "");
+}
+
+function resolveDeclaredSkillPaths(pkgRoot: string, declared: unknown, homeDir: string): string[] {
+	const rawList = typeof declared === "string" ? [declared] : Array.isArray(declared) ? declared : [];
+	const resolved: string[] = [];
+	for (const entry of rawList) {
+		if (typeof entry !== "string") continue;
+		const trimmed = entry.trim();
+		if (!trimmed || trimmed.startsWith("!")) continue;
+		const cleaned = stripTrailingGlob(trimmed);
+		if (!cleaned) continue;
+		resolved.push(expandHomePath(cleaned, pkgRoot, homeDir));
+	}
+	return resolved;
+}
+
+function pushUniqueDir(target: string[], seen: Set<string>, dir: string): void {
+	const resolved = path.resolve(dir);
+	if (seen.has(resolved)) return;
+	seen.add(resolved);
+	target.push(resolved);
+}
+
+function resolvePiPackageDir(spec: string, piAgentDir: string, homeDir: string): string | undefined {
+	const trimmed = spec.trim();
+	if (!trimmed) return undefined;
+	if (trimmed.startsWith("npm:")) {
+		const rawPkg = trimmed.slice(4).trim();
+		if (!rawPkg) return undefined;
+		let pkgName = rawPkg;
+		if (rawPkg.startsWith("@")) {
+			const versionAt = rawPkg.indexOf("@", 1);
+			if (versionAt > 0) pkgName = rawPkg.slice(0, versionAt);
+		} else {
+			const versionAt = rawPkg.indexOf("@");
+			if (versionAt > 0) pkgName = rawPkg.slice(0, versionAt);
+		}
+		return pkgName ? path.join(piAgentDir, "npm", "node_modules", pkgName) : undefined;
+	}
+	if (trimmed.startsWith("git:")) {
+		let rawGit = trimmed.slice(4).trim();
+		if (!rawGit) return undefined;
+		// Strip trailing @ref (only after the last '/' so git@host:owner/repo is preserved)
+		const lastSlash = rawGit.lastIndexOf("/");
+		const refAt = rawGit.indexOf("@", lastSlash + 1);
+		if (refAt > lastSlash) rawGit = rawGit.slice(0, refAt);
+		// Normalize URL forms: https://host/org/repo.git, ssh://git@host/org/repo.git, git@host:org/repo.git
+		rawGit = rawGit.replace(/^https?:\/\//i, "").replace(/^ssh:\/\/(?:[^@]+@)?/i, "");
+		const scpMatch = rawGit.match(/^(?:[^@]+@)?([^:/]+):(.+)$/);
+		if (scpMatch) {
+			rawGit = `${scpMatch[1]}/${scpMatch[2]}`;
+		}
+		rawGit = rawGit.replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
+		return rawGit ? path.join(piAgentDir, "git", ...rawGit.split("/").filter(Boolean)) : undefined;
+	}
+	return expandHomePath(trimmed, piAgentDir, homeDir);
+}
+
+function collectPackageSkillDirs(pkgDir: string, homeDir: string, target: string[], seen: Set<string>): void {
+	if (!fs.existsSync(pkgDir)) return;
+	const pkgJson = readJsonFileSafe(path.join(pkgDir, "package.json"));
+	const piManifest = isRecord(pkgJson) && isRecord(pkgJson.pi) ? pkgJson.pi : undefined;
+	const declared = piManifest ? resolveDeclaredSkillPaths(pkgDir, piManifest.skills, homeDir) : [];
+	if (declared.length > 0) {
+		for (const dir of declared) {
+			if (fs.existsSync(dir)) pushUniqueDir(target, seen, dir);
+		}
+	}
+	const defaultSkills = path.join(pkgDir, "skills");
+	if (fs.existsSync(defaultSkills)) {
+		pushUniqueDir(target, seen, defaultSkills);
+	}
+}
+
+function defaultPiAgentDir(piAgentDir: string | undefined, env: NodeJS.ProcessEnv, homeDir: string): string {
+	if (piAgentDir?.trim()) {
+		const trimmed = piAgentDir.trim();
+		return trimmed.startsWith("~/") ? path.join(homeDir, trimmed.slice(2)) : path.resolve(trimmed);
+	}
 	const envDir = env.PI_CODING_AGENT_DIR?.trim();
 	if (envDir) {
-		const expanded = envDir.startsWith("~/") ? path.join(homeDir, envDir.slice(2)) : path.resolve(envDir);
-		return path.join(expanded, "skills");
+		return envDir.startsWith("~/") ? path.join(homeDir, envDir.slice(2)) : path.resolve(envDir);
 	}
-	return path.join(homeDir, ".pi", "agent", "skills");
+	return path.join(homeDir, ".pi", "agent");
+}
+
+function discoverPiSkillDirs(piAgentDir: string, homeDir: string): string[] {
+	const dirs: string[] = [];
+	const seen = new Set<string>();
+
+	// 1. Direct user Pi skills take highest priority within the `pi` source
+	pushUniqueDir(dirs, seen, path.join(piAgentDir, "skills"));
+
+	// 2. Settings-configured skill paths & installed Pi packages (git / npm / local)
+	const settings = readJsonFileSafe(path.join(piAgentDir, "settings.json"));
+	if (isRecord(settings)) {
+		for (const dir of resolveDeclaredSkillPaths(piAgentDir, settings.skills, homeDir)) {
+			if (fs.existsSync(dir)) pushUniqueDir(dirs, seen, dir);
+		}
+		if (Array.isArray(settings.packages)) {
+			for (const entry of settings.packages) {
+				let source: string | undefined;
+				let explicitSkills: unknown;
+				if (typeof entry === "string") {
+					source = entry;
+				} else if (isRecord(entry) && typeof entry.source === "string") {
+					source = entry.source;
+					explicitSkills = entry.skills;
+				}
+				if (!source) continue;
+				// Explicit `skills: []` opts this package out of skill loading
+				if (Array.isArray(explicitSkills) && explicitSkills.length === 0) continue;
+				const pkgDir = resolvePiPackageDir(source, piAgentDir, homeDir);
+				if (!pkgDir || !fs.existsSync(pkgDir)) continue;
+				let addedExplicit = false;
+				if (explicitSkills !== undefined) {
+					for (const dir of resolveDeclaredSkillPaths(pkgDir, explicitSkills, homeDir)) {
+						if (fs.existsSync(dir)) {
+							pushUniqueDir(dirs, seen, dir);
+							addedExplicit = true;
+						}
+					}
+				}
+				if (!addedExplicit) {
+					collectPackageSkillDirs(pkgDir, homeDir, dirs, seen);
+				}
+			}
+		}
+	}
+
+	// 3. Extensions under <piAgentDir>/extensions/<ext>
+	const extensionsDir = path.join(piAgentDir, "extensions");
+	if (fs.existsSync(extensionsDir)) {
+		let entries: fs.Dirent[] = [];
+		try {
+			entries = fs.readdirSync(extensionsDir, { withFileTypes: true });
+		} catch {
+			entries = [];
+		}
+		entries.sort((a, b) => a.name.localeCompare(b.name));
+		for (const entry of entries) {
+			if (IGNORED_DIRS.has(entry.name)) continue;
+			const full = path.join(extensionsDir, entry.name);
+			let isDir = entry.isDirectory();
+			if (!isDir && entry.isSymbolicLink()) {
+				try {
+					isDir = fs.statSync(full).isDirectory();
+				} catch {
+					isDir = false;
+				}
+			}
+			if (!isDir) continue;
+			collectPackageSkillDirs(full, homeDir, dirs, seen);
+		}
+	}
+
+	return dirs;
+}
+
+function readClaudeEnabledPlugins(homeDir: string, repoPath?: string): Map<string, boolean> {
+	const enabled = new Map<string, boolean>();
+	const settingsPaths = [path.join(homeDir, ".claude", "settings.json")];
+	if (repoPath?.trim()) {
+		const rp = path.resolve(repoPath);
+		settingsPaths.push(path.join(rp, ".claude", "settings.json"), path.join(rp, ".claude", "settings.local.json"));
+	}
+	for (const settingsPath of settingsPaths) {
+		const parsed = readJsonFileSafe(settingsPath);
+		if (!isRecord(parsed) || !isRecord(parsed.enabledPlugins)) continue;
+		for (const [pluginId, value] of Object.entries(parsed.enabledPlugins)) {
+			if (typeof value === "boolean") {
+				enabled.set(pluginId, value);
+			}
+		}
+	}
+	return enabled;
+}
+
+function discoverClaudeSkillDirs(homeDir: string, repoPath?: string): string[] {
+	const dirs: string[] = [];
+	const seen = new Set<string>();
+
+	// 1. Direct ~/.claude/skills takes highest priority within the `claude` source
+	pushUniqueDir(dirs, seen, path.join(homeDir, ".claude", "skills"));
+
+	// 2. Installed & enabled Claude Code plugins from ~/.claude/plugins/installed_plugins.json
+	const installed = readJsonFileSafe(path.join(homeDir, ".claude", "plugins", "installed_plugins.json"));
+	if (!isRecord(installed) || !isRecord(installed.plugins)) return dirs;
+
+	const enabledPlugins = readClaudeEnabledPlugins(homeDir, repoPath);
+	const pluginIds = Object.keys(installed.plugins).sort((a, b) => a.localeCompare(b));
+
+	for (const pluginId of pluginIds) {
+		if (enabledPlugins.get(pluginId) === false) continue;
+		const rawEntries = installed.plugins[pluginId];
+		const entries = Array.isArray(rawEntries) ? rawEntries : isRecord(rawEntries) ? [rawEntries] : [];
+		for (const entry of entries) {
+			if (!isRecord(entry) || typeof entry.installPath !== "string" || !entry.installPath.trim()) continue;
+			const scope = typeof entry.scope === "string" ? entry.scope.trim().toLowerCase() : "user";
+			if (scope === "project" || scope === "local") {
+				if (!repoPath?.trim() || typeof entry.projectPath !== "string" || !entry.projectPath.trim()) continue;
+				if (!sameResolvedPath(entry.projectPath, repoPath)) continue;
+			}
+			const installDir = expandHomePath(entry.installPath, homeDir, homeDir);
+			if (!fs.existsSync(installDir)) continue;
+
+			const manifest = readJsonFileSafe(path.join(installDir, ".claude-plugin", "plugin.json"));
+			if (isRecord(manifest) && manifest.skills !== undefined) {
+				for (const dir of resolveDeclaredSkillPaths(installDir, manifest.skills, homeDir)) {
+					if (fs.existsSync(dir)) pushUniqueDir(dirs, seen, dir);
+				}
+			}
+			const defaultSkillsDir = path.join(installDir, "skills");
+			if (fs.existsSync(defaultSkillsDir)) {
+				pushUniqueDir(dirs, seen, defaultSkillsDir);
+			}
+		}
+	}
+
+	return dirs;
 }
 
 /**
@@ -294,6 +554,7 @@ export function discoverSkills(options: DiscoverSkillsOptions = {}): DiscoveredS
 			dirs: [
 				path.join(rp, ".agents", "skills"),
 				path.join(rp, ".claude", "skills"),
+				path.join(rp, ".pi", "skills"),
 				path.join(rp, ".pr-shepherd", "skills"),
 			],
 		});
@@ -311,15 +572,16 @@ export function discoverSkills(options: DiscoverSkillsOptions = {}): DiscoveredS
 		});
 	}
 	if (activeSources.has("pi")) {
+		const piDir = defaultPiAgentDir(options.piAgentDir, env, homeDir);
 		sourceRoots.push({
 			source: "pi",
-			dirs: [defaultPiSkillsDir(options.piAgentDir, env, homeDir)],
+			dirs: discoverPiSkillDirs(piDir, homeDir),
 		});
 	}
 	if (activeSources.has("claude")) {
 		sourceRoots.push({
 			source: "claude",
-			dirs: [path.join(homeDir, ".claude", "skills")],
+			dirs: discoverClaudeSkillDirs(homeDir, options.repoPath),
 		});
 	}
 
