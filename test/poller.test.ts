@@ -192,6 +192,174 @@ test("PR Shepherd: poller removes closed/merged PRs, aborts parked approvals, an
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("PR Shepherd poller: ready→draft flip pauses an open PR instead of destroying it, then resumes when marked ready", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-draft-flip-"));
+	try {
+		const { repoPath, prSha } = await createTempGitRepo(tmpDir);
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+
+		const makePr = (number: number, title: string, isDraft: boolean, updatedAt: string): GitHubPrSummary => ({
+			number,
+			title,
+			author: "alice",
+			url: `https://github.com/acme/demo/pull/${number}`,
+			baseRefName: "main",
+			headRefName: `feat/pr-${number}`,
+			headRefOid: prSha,
+			isDraft,
+			updatedAt,
+		});
+
+		let openPrs: GitHubPrSummary[] = [
+			makePr(301, "Will return to draft", false, "2026-12-04T11:00:00Z"),
+			makePr(302, "Will be closed", false, "2026-12-04T11:01:00Z"),
+		];
+		const removedWorktrees: string[] = [];
+		const events: string[] = [];
+
+		const adapter: GitHubAdapter = {
+			async resolveOwnerRepo() {
+				return "acme/demo";
+			},
+			async listOpenPrs() {
+				return openPrs;
+			},
+			async ensureWorktree() {
+				return repoPath;
+			},
+			async removeWorktree({ worktreePath }) {
+				removedWorktrees.push(worktreePath);
+			},
+			async getPrDiff() {
+				return { mode: "full", range: `main..${prSha}`, changedFiles: "auth.ts", diff: "+ok", truncated: false };
+			},
+			async getPrChecksAndComments() {
+				return "OK";
+			},
+			async postReview() {
+				return "posted";
+			},
+			async pushPrChanges({ baseHeadSha }) {
+				return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+			},
+		};
+
+		const reply = (transcript: { messages?: unknown }) => {
+			const text = JSON.stringify(transcript.messages ?? transcript);
+			if (text.includes("promoted from Draft to Ready")) {
+				return fauxAssistantMessage("Re-reviewed #301 after it was marked ready.");
+			}
+			if (text.includes("#302")) return fauxAssistantMessage("Reviewed #302.");
+			return fauxAssistantMessage("Reviewed #301.");
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "reviewer-1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([reply, reply, reply, reply]);
+
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 24 * 60 * 60 * 1000,
+					includeDrafts: false,
+					postComments: false,
+					model: { provider: "faux", modelId: "reviewer-1" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+				onEvent: (msg) => events.push(msg),
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			await waitUntil(async () => {
+				const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+				return rows.length === 2 && rows.every((row) => !row.busy);
+			});
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			const before = await shepherd.listPrs(BACKGROUND_CONTEXT);
+			const pr301Before = before.find((row) => row.ref.number === 301)!;
+			const conversationId = pr301Before.ref.conversationId;
+			const worktreePath = pr301Before.ref.worktreePath;
+			assert.equal(pr301Before.ref.isDraft, false);
+			assert.notEqual(pr301Before.state?.status, "closed");
+
+			// #301 is still open, but the author flipped it back to draft.
+			// #302 actually closed. A never-tracked draft (#303) must stay untracked.
+			openPrs = [
+				makePr(301, "Will return to draft", true, "2026-12-04T12:00:00Z"),
+				makePr(303, "Brand new draft", true, "2026-12-04T12:00:00Z"),
+			];
+			await shepherd.triggerPoll("ready-to-draft", BACKGROUND_CONTEXT);
+			await waitUntil(async () => {
+				const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+				return rows.length === 1 && rows[0]!.ref.number === 301 && rows[0]!.ref.isDraft === true;
+			});
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			const pausedRows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+			assert.equal(pausedRows.length, 1);
+			const paused = pausedRows[0]!;
+			assert.equal(paused.ref.number, 301);
+			assert.equal(paused.ref.isDraft, true);
+			assert.equal(paused.state?.isDraft, true);
+			assert.notEqual(paused.state?.status, "closed");
+			assert.equal(paused.ref.conversationId, conversationId);
+			assert.equal(paused.ref.worktreePath, worktreePath);
+			assert.deepEqual(removedWorktrees, [repoPath]);
+			assert.ok(events.some((event) => event.includes("Removed closed/merged PR acme/demo#302")));
+			assert.ok(!events.some((event) => event.includes("Removed closed/merged PR acme/demo#301")));
+			assert.ok(
+				events.some((event) =>
+					event.includes("acme/demo#301 returned to draft; pausing review until it is marked ready"),
+				),
+			);
+			assert.ok(!events.some((event) => event.includes("acme/demo#303")));
+
+			const pausedDetails = await shepherd.getPrDetails("301", BACKGROUND_CONTEXT);
+			assert.equal(pausedDetails.recentMessages.filter((message) => message.role === "assistant").length, 1);
+
+			openPrs = [makePr(301, "Will return to draft", false, "2026-12-04T12:05:00Z")];
+			await shepherd.triggerPoll("draft-to-ready", BACKGROUND_CONTEXT);
+			await waitUntil(async () => {
+				const details = await shepherd.getPrDetails("301", BACKGROUND_CONTEXT);
+				return details.recentMessages.filter((message) => message.role === "assistant").length >= 2;
+			});
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+
+			const resumedRows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+			assert.equal(resumedRows.length, 1);
+			assert.equal(resumedRows[0]!.ref.number, 301);
+			assert.equal(resumedRows[0]!.ref.isDraft, false);
+			assert.equal(resumedRows[0]!.state?.isDraft, false);
+			assert.notEqual(resumedRows[0]!.state?.status, "closed");
+			assert.equal(resumedRows[0]!.ref.conversationId, conversationId);
+			assert.equal(resumedRows[0]!.ref.worktreePath, worktreePath);
+			assert.deepEqual(removedWorktrees, [repoPath]);
+			assert.ok(events.some((event) => event.includes("acme/demo#301 marked ready for review (draft → ready)")));
+			const resumed = await shepherd.getPrDetails("301", BACKGROUND_CONTEXT);
+			assert.ok(
+				resumed.recentMessages.some(
+					(message) => message.role === "user" && message.text.includes("promoted from Draft to Ready for Review"),
+				),
+			);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+
 test("PR Shepherd poller: pagination limit protects open PRs from false eviction and verifies via getPrState", async () => {
 	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-limit-"));
 	try {

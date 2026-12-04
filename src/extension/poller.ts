@@ -226,11 +226,10 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 					const openPrs = pollRes.openPrs;
 
 					const possiblyTruncated = openPrs.length >= maxOpenPrs;
-					const activeOpenKeys = new Set<string>();
-					for (const pr of openPrs) {
-						if (pr.isDraft && !options.includeDrafts) continue;
-						activeOpenKeys.add(makePrKey(repo.ownerRepo, pr.number));
-					}
+					// `listOpenPrs` already returns every open PR, drafts included.
+					// Draft eligibility is applied later. Dropping drafts from this set
+					// makes a ready→draft flip look closed and destroys its conversation.
+					const activeOpenKeys = new Set(openPrs.map((pr) => makePrKey(repo.ownerRepo, pr.number)));
 
 					const preReg = await runtime.snapshot(ShepherdRegistryDoc, context);
 					const stalePrs = Object.values(preReg?.prs ?? {}).filter(
@@ -281,7 +280,6 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 					const repoReg = removedAnyStale ? await runtime.snapshot(ShepherdRegistryDoc, context) : preReg;
 					for (const pr of openPrs) {
 						if (runtime.signal.aborted) return;
-						if (pr.isDraft && !options.includeDrafts) continue;
 
 						const prKey = makePrKey(repo.ownerRepo, pr.number);
 						const existing = repoReg?.prs[prKey];
@@ -387,6 +385,20 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 								options.onEvent?.(`New GitHub comment(s) on ${prKey} (+${newCommentDelta}, total ${pr.commentCount})`);
 							}
 						};
+
+						// Still open, but not eligible for auto-review. Keep an already-tracked
+						// PR (ready → draft) and its worktree; pick the review back up when it
+						// is marked ready. Never-tracked drafts stay untracked.
+						if (pr.isDraft && !options.includeDrafts) {
+							if (existing) {
+								const returnedToDraft = !existing.isDraft;
+								await syncMetadataIfChanged(existing);
+								if (returnedToDraft) {
+									options.onEvent?.(`${prKey} returned to draft; pausing review until it is marked ready`);
+								}
+							}
+							continue;
+						}
 
 						const draftPromotedToReady = Boolean(existing?.isDraft && !pr.isDraft);
 						if (draftPromotedToReady) {
