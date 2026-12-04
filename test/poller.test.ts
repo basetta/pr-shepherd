@@ -1505,3 +1505,149 @@ test("[budget] guardrails skip auto-review once session/PR cap is reached and bl
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("Phase 6: draft-to-ready auto-review trigger, opt-in auto_investigate_ci, and usageByRepo", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-phase6-"));
+	try {
+		const { repoPath, prSha: sha1 } = await createTempGitRepo(tmpDir);
+		const worktreesDir = path.join(tmpDir, "worktrees");
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+
+		let isDraft = true;
+		let ciOverall: "pending" | "fail" = "pending";
+		let ciFailedNames: string[] = [];
+		let ciStatusFetches = 0;
+
+		const adapter: GitHubAdapter = {
+			resolveOwnerRepo: async () => "acme/core",
+			listOpenPrs: async () => [
+				{
+					number: 850,
+					title: "Draft PR later promoted and CI fails",
+					author: "alice",
+					headRefName: "feat/phase6",
+					baseRefName: "main",
+					headRefOid: sha1,
+					url: "https://github.com/acme/core/pull/850",
+					isDraft,
+					ciOverall,
+					ciFailedCount: ciFailedNames.length,
+					ciFailedNames,
+					updatedAt: new Date().toISOString(),
+				},
+			],
+			ensureWorktree: async () => repoPath,
+			getPrDiff: async () => ({
+				mode: "full",
+				range: "main...HEAD",
+				changedFiles: "",
+				stat: "",
+				diff: "",
+				truncated: false,
+				totalChars: 0,
+			}),
+			getPrChecksAndComments: async () => "ok",
+			getPrCiStatus: async () => {
+				ciStatusFetches++;
+				return {
+					overall: "fail",
+					total: 1,
+					passed: 0,
+					failed: 1,
+					pending: 0,
+					checks: [
+						{
+							name: "unit-tests",
+							bucket: "fail",
+							state: "FAILURE",
+							failureLog: "AssertionError: expected 2 to equal 3 in test/math.test.ts",
+						},
+					],
+					fetchedAt: Date.now(),
+				};
+			},
+			postReview: async () => "ok",
+			pushPrChanges: async ({ baseHeadSha }) => ({ pushedSha: baseHeadSha, committed: false, output: "noop" }),
+		};
+
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "claude-sonnet-4-6" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		faux.setResponses([
+			fauxAssistantMessage("Initial draft review done."),
+			fauxAssistantMessage("Ready-for-review full pass complete."),
+			fauxAssistantMessage("Diagnosed failing unit-tests check in test/math.test.ts."),
+		]);
+
+		const events: string[] = [];
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath,
+					worktreesDir,
+					pollIntervalMs: 60 * 60 * 1000,
+					approvalTtlMs: 60 * 60 * 1000,
+					includeDrafts: true,
+					autoInvestigateCi: true,
+					model: { provider: "faux", modelId: "claude-sonnet-4-6" },
+					initialRepos: [repoPath],
+				},
+				models,
+				adapter,
+				onEvent: (msg) => events.push(msg),
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		try {
+			// 1. Initial draft review completes
+			await waitUntil(async () => {
+				const rows = await shepherd.listPrs(BACKGROUND_CONTEXT);
+				return rows.length === 1 && !rows[0]!.busy;
+			});
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+			assert.equal((await shepherd.getPrDetails("850", BACKGROUND_CONTEXT)).recentMessages.filter((m) => m.role === "assistant").length, 1);
+
+			// 2. Promote draft -> ready on the SAME headSha -> triggers a full readiness review
+			isDraft = false;
+			await shepherd.triggerPoll("draft-to-ready", BACKGROUND_CONTEXT);
+			await waitUntil(async () => {
+				const d = await shepherd.getPrDetails("850", BACKGROUND_CONTEXT);
+				return d.recentMessages.filter((m) => m.role === "assistant").length >= 2;
+			});
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+			assert.ok(events.some((e) => e.includes("marked ready for review (draft → ready)")));
+			const afterReady = await shepherd.getPrDetails("850", BACKGROUND_CONTEXT);
+			assert.ok(afterReady.recentMessages.some((m) => m.role === "user" && m.text.includes("promoted from Draft to Ready for Review")));
+
+			// 3. CI flips to fail -> auto_investigate_ci fetches logs & steers agent once (idempotent on repeat poll)
+			ciOverall = "fail";
+			ciFailedNames = ["unit-tests"];
+			await shepherd.triggerPoll("ci-fail", BACKGROUND_CONTEXT);
+			await waitUntil(async () => {
+				const d = await shepherd.getPrDetails("850", BACKGROUND_CONTEXT);
+				return d.recentMessages.filter((m) => m.role === "assistant").length >= 3;
+			});
+			await shepherd.harness.waitForIdle(BACKGROUND_CONTEXT);
+			assert.equal(ciStatusFetches, 1);
+			assert.ok(events.some((e) => e.includes("Auto-investigating CI failure on acme/core#850")));
+
+			// Polling again with unchanged failed checks does NOT double-trigger
+			await shepherd.triggerPoll("ci-fail-repeat", BACKGROUND_CONTEXT);
+			await new Promise((r) => setTimeout(r, 80));
+			assert.equal(ciStatusFetches, 1);
+
+			// 4. TUI snapshot exposes per-repo spend breakdown
+			const snap = await shepherd.getTuiSnapshot(BACKGROUND_CONTEXT);
+			assert.ok(snap.overview.usageByRepo && snap.overview.usageByRepo.length === 1);
+			assert.equal(snap.overview.usageByRepo[0]!.ownerRepo, "acme/core");
+			assert.equal(snap.overview.usageByRepo[0]!.repoShort, "core");
+			assert.equal(snap.overview.usageByRepo[0]!.prCount, 1);
+			assert.ok(snap.overview.usageByRepo[0]!.totalCost > 0);
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

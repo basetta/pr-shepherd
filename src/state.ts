@@ -108,6 +108,8 @@ export type TrackedPrRef = {
 	commentCount?: number;
 	lastSeenCommentCount?: number;
 	hasUnreadComments?: boolean;
+	/** Signature of the last (headSha + sorted failed check names) auto-investigated for CI failure. */
+	lastAutoInvestigatedCiKey?: string;
 };
 
 export type ShepherdRegistryState = {

@@ -837,3 +837,49 @@ test("[budget] config parsing (TOML, env, CLI), writeStarterConfig, and checkBud
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("auto_investigate_ci config parsing (TOML, per-repo override, env, CLI) and draftPromotedToReady prompt", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-autoci-cfg-"));
+	try {
+		const cfgPath = path.join(tmpDir, "config.toml");
+		await fs.writeFile(
+			cfgPath,
+			[
+				"auto_investigate_ci = false",
+				"",
+				'[repo."acme/flaky"]',
+				"auto_investigate_ci = true",
+			].join("\n"),
+			"utf8",
+		);
+		const { data: loaded } = loadConfigFile({ configPath: cfgPath });
+		assert.equal(loaded.autoInvestigateCi, false);
+		assert.equal(resolveRepoOverride(loaded.repoOverrides, "acme/flaky")?.autoInvestigateCi, true);
+
+		const envEnabled = parseCliConfig(["--config", cfgPath], { PR_SHEPHERD_AUTO_INVESTIGATE_CI: "true" });
+		assert.equal(envEnabled.config.autoInvestigateCi, true);
+
+		const cliDisabled = parseCliConfig(["--config", cfgPath, "--no-auto-investigate-ci"], {
+			PR_SHEPHERD_AUTO_INVESTIGATE_CI: "true",
+		});
+		assert.equal(cliDisabled.config.autoInvestigateCi, undefined);
+
+		const cliEnabled = parseCliConfig(["--config", cfgPath, "--auto-investigate-ci"], {});
+		assert.equal(cliEnabled.config.autoInvestigateCi, true);
+
+		const readyPrompt = buildReviewPrompt({
+			ownerRepo: "acme/web",
+			number: 42,
+			title: "Draft becomes ready",
+			author: "alice",
+			baseRef: "main",
+			headRef: "feat/ready",
+			headSha: "1111222233334444",
+			previousSha: "1111222233334444",
+			draftPromotedToReady: true,
+		});
+		assert.match(readyPrompt, /promoted from Draft to Ready for Review/);
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});

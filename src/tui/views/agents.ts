@@ -273,8 +273,10 @@ export function renderAgentsPane(
 	if (detailHeight > 0) {
 		lines.push(`${FG_BORDER}${"─".repeat(cols)}${RESET}`);
 		const active = list[selectedIndex];
-		const reserveSessionLine = sess.byModel.length > 0 ? 1 : 0;
-		const detailLimit = height - reserveSessionLine;
+		const repoBreakdown = (overview.usageByRepo ?? []).filter((r) => r.totalCost > 0 || r.totalTokens > 0 || r.prCount > 0);
+		const showRepoLine = repoBreakdown.length > 0 && detailHeight >= 6;
+		const reserveSessionLines = (sess.byModel.length > 0 ? 1 : 0) + (showRepoLine ? 1 : 0);
+		const detailLimit = height - reserveSessionLines;
 
 		if (active) {
 			const m = active.model ?? defaultModel;
@@ -348,6 +350,18 @@ export function renderAgentsPane(
 					.join("  ·  ");
 				lines.push(truncateAnsi(` ${DIM}Models used on this PR:${RESET} ${perModel}`, cols));
 			}
+		}
+
+		if (showRepoLine && lines.length < height) {
+			const repoTotalCost = repoBreakdown.reduce((sum, r) => sum + r.totalCost, 0);
+			const byRepoStr = repoBreakdown
+				.slice(0, 4)
+				.map((entry) => {
+					const pct = repoTotalCost > 0 ? `${Math.round((entry.totalCost / repoTotalCost) * 100)}% · ` : "";
+					return `${CYAN}${entry.repoShort}${RESET} ${GREEN}${formatCost(entry.totalCost)}${RESET} ${DIM}(${pct}${entry.prCount} PR${entry.prCount === 1 ? "" : "s"})${RESET}`;
+				})
+				.join(`  ${DIM}|${RESET}  `);
+			lines.push(truncateAnsi(` ${BOLD}Spend by repo:${RESET} ${byRepoStr}`, cols));
 		}
 
 		if (sess.byModel.length > 0 && lines.length < height) {

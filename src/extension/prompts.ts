@@ -19,6 +19,7 @@ export function buildReviewPrompt(pr: {
 	readonly previousSha?: string;
 	readonly postComments?: boolean;
 	readonly viewerLogin?: string;
+	readonly draftPromotedToReady?: boolean;
 }): string {
 	const shortSha = pr.headSha.slice(0, 8);
 	const allowComments = pr.postComments === true;
@@ -29,8 +30,11 @@ export function buildReviewPrompt(pr: {
 	const ownPrHint = isOwnPr
 		? `Note: This PR is authored by the signed-in user (@${pr.viewerLogin}). Act as a proactive pre-merge self-check and CI-fix partner — flag real bugs, edge cases, missing tests, or CI failures directly without lecturing.`
 		: undefined;
+	const draftReadyHint = pr.draftPromotedToReady
+		? "Note: This PR was just promoted from Draft to Ready for Review — perform a thorough full readiness review."
+		: undefined;
 
-	if (pr.previousSha && pr.previousSha !== pr.headSha) {
+	if (pr.previousSha && pr.previousSha !== pr.headSha && !pr.draftPromotedToReady) {
 		return [
 			`New commits arrived on PR #${pr.number} (${pr.ownerRepo}): "${pr.title}".`,
 			`HEAD moved from ${pr.previousSha.slice(0, 8)} to ${shortSha} (${pr.headRef} -> ${pr.baseRef}).`,
@@ -48,8 +52,13 @@ export function buildReviewPrompt(pr: {
 		? "   - This looks like a dependency/bot PR: inspect the exact version bump (patch/minor/major) and lockfile changes, `grep_files` for every import/usage/config of the upgraded package(s) in this repo, and check whether breaking API changes, removed options, runtime/Node constraints, or CI failures affect this codebase."
 		: "   - Never judge from diff hunks alone: read the full modified files with `read`, trace callers/callees/types/tests with `grep_files`, and verify every hypothesis against actual repository code before raising a finding.";
 
+	const headerLine = pr.draftPromotedToReady
+		? `Please review PR #${pr.number} (${pr.ownerRepo}) — promoted from Draft to Ready for Review: "${pr.title}" by @${pr.author} (${pr.headRef} -> ${pr.baseRef}, HEAD ${shortSha}).`
+		: `Please review PR #${pr.number} (${pr.ownerRepo}): "${pr.title}" by @${pr.author} (${pr.headRef} -> ${pr.baseRef}, HEAD ${shortSha}).`;
+
 	return [
-		`Please review PR #${pr.number} (${pr.ownerRepo}): "${pr.title}" by @${pr.author} (${pr.headRef} -> ${pr.baseRef}, HEAD ${shortSha}).`,
+		headerLine,
+		...(draftReadyHint ? [draftReadyHint] : []),
 		...(ownPrHint ? [ownPrHint] : []),
 		"1. Call `get_pr_diff` and `get_pr_checks` to inspect the commits, changed files, diff, PR description, CI status/failure logs, and existing GitHub review/inline comments.",
 		"2. Investigate thoroughly in the PR worktree before concluding:",

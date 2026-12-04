@@ -61,6 +61,7 @@ Options:
   --thinking <level>         Set reasoning effort (off|minimal|low|medium|high|xhigh|max)
   --max-cost-per-pr <usd>    Cap cumulative USD spend per PR conversation
   --max-session-cost <usd>   Cap cumulative USD spend across the session
+  --auto-investigate-ci      Auto-steer PR agent with failure logs when CI fails (opt-in)
   --pi-agent-dir <dir>       Directory containing Pi settings.json/models.json/auth.json
   --skip-preflight           Skip interactive startup preflight prompt on auth/repo errors
   --repl                     Launch in line-based command REPL instead of TUI`);
@@ -612,6 +613,9 @@ async function runRepl(options: {
 							);
 							console.log(`  pollIntervalMs:       ${shepherd.config.pollIntervalMs}`);
 							console.log(`  maxConcurrentReviews: ${shepherd.config.maxConcurrentReviews ?? 3}`);
+							if (shepherd.config.autoInvestigateCi) {
+								console.log(`  autoInvestigateCi: true`);
+							}
 							if (shepherd.config.budget) {
 								const b = shepherd.config.budget;
 								const parts = [

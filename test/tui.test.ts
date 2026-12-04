@@ -2759,6 +2759,10 @@ test("Phase 5: multi-select Space/A batch workflows in PR table and [budget] dis
 			},
 		],
 		sessionUsage: { inputTokens: 200, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 300, totalCost: 1.0, byModel: [] },
+		usageByRepo: [
+			{ ownerRepo: "acme/api", repoShort: "api", prCount: 3, totalTokens: 220, totalCost: 0.7 },
+			{ ownerRepo: "acme/web", repoShort: "web", prCount: 2, totalTokens: 80, totalCost: 0.3 },
+		],
 		workingCount: 0,
 		awaitingApprovalCount: 0,
 		stalledCount: 0,
@@ -2784,6 +2788,7 @@ test("Phase 5: multi-select Space/A batch workflows in PR table and [budget] dis
 	);
 	assert.match(agentsPaneText, /Total: \$1\.00\/\$1\.00/);
 	assert.match(agentsPaneText, /cap \$0\.5000\/PR/);
+	assert.match(agentsPaneText, /Spend by repo:.*api \$0\.7000 \(70% · 3 PRs\).*web \$0\.3000 \(30% · 2 PRs\)/);
 
 	// 3. Interactive TUI: Space toggles + advances, A toggles all, batch r reviews both, batch K + y aborts both, header shows ⚠ $1.00/$1.00
 	const reviewedKeys: string[] = [];

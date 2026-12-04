@@ -193,9 +193,18 @@ export interface AgentRunRow {
 	readonly usage: UsageSummary;
 }
 
+export interface RepoUsageSummary {
+	readonly ownerRepo: string;
+	readonly repoShort: string;
+	readonly prCount: number;
+	readonly totalTokens: number;
+	readonly totalCost: number;
+}
+
 export interface AgentsOverview {
 	readonly agents: readonly AgentRunRow[];
 	readonly sessionUsage: UsageSummary;
+	readonly usageByRepo?: readonly RepoUsageSummary[];
 	readonly workingCount: number;
 	readonly awaitingApprovalCount: number;
 	readonly stalledCount?: number;
@@ -514,6 +523,7 @@ export class PrShepherd {
 				options.config.configSources?.postComments ?? (options.config.explicitPostComments ? "config.toml" : "auto"),
 		};
 		const harnessRef: { current?: Harness } = {};
+		const shepherdRef: { current?: PrShepherd } = {};
 
 		const { extension, pollerTask } = createPrShepherdExtension({
 			adapter,
@@ -524,6 +534,15 @@ export class PrShepherd {
 			postComments: (ownerRepo) => {
 				const ov = resolveRepoOverride(options.config.repoOverrides, ownerRepo);
 				return ov?.postComments !== undefined ? ov.postComments : postCommentsRef.current;
+			},
+			autoInvestigateCi: (ownerRepo) => {
+				const ov = resolveRepoOverride(options.config.repoOverrides, ownerRepo);
+				return ov?.autoInvestigateCi !== undefined ? ov.autoInvestigateCi : Boolean(options.config.autoInvestigateCi);
+			},
+			investigateCiFailure: async (prKey, ctx) => {
+				const s = shepherdRef.current;
+				if (!s) return;
+				await s.investigateCiFailure(prKey, ctx);
 			},
 			maxConcurrentReviews: options.config.maxConcurrentReviews,
 			maxOpenPrs: options.config.maxOpenPrs,
@@ -676,6 +695,7 @@ export class PrShepherd {
 			postCommentsRef,
 			configSources,
 		);
+		shepherdRef.current = shepherd;
 
 		for (const repoPath of options.config.initialRepos) {
 			await shepherd.addRepo(repoPath, context);
@@ -1128,9 +1148,35 @@ export class PrShepherd {
 			return (b.prNumber ?? 0) - (a.prNumber ?? 0);
 		});
 
+		const repoUsageMap = new Map<string, { prCount: number; totalTokens: number; totalCost: number }>();
+		for (const row of rows) {
+			const ownerRepo = row.ref.ownerRepo;
+			const cur = repoUsageMap.get(ownerRepo) ?? { prCount: 0, totalTokens: 0, totalCost: 0 };
+			cur.prCount += 1;
+			cur.totalTokens += row.usage?.totalTokens ?? 0;
+			cur.totalCost += row.usage?.totalCost ?? 0;
+			repoUsageMap.set(ownerRepo, cur);
+		}
+		const usageByRepo: RepoUsageSummary[] = [...repoUsageMap.entries()]
+			.map(([ownerRepo, stats]) => ({
+				ownerRepo,
+				repoShort: ownerRepo.includes("/") ? ownerRepo.split("/")[1]! : ownerRepo,
+				prCount: stats.prCount,
+				totalTokens: stats.totalTokens,
+				totalCost: stats.totalCost,
+			}))
+			.sort(
+				(a, b) =>
+					b.totalCost - a.totalCost ||
+					b.totalTokens - a.totalTokens ||
+					b.prCount - a.prCount ||
+					a.ownerRepo.localeCompare(b.ownerRepo),
+			);
+
 		const overview: AgentsOverview = {
 			agents,
 			sessionUsage: summarizeUsageState(rawSessionUsage),
+			...(usageByRepo.length > 0 ? { usageByRepo } : {}),
 			workingCount: summary.workingConversationIds.size,
 			awaitingApprovalCount: summary.awaitingApprovalConversationIds.size,
 			stalledCount,

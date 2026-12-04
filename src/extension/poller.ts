@@ -388,8 +388,56 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 							}
 						};
 
-						if (existing && existing.lastSubmittedSha === pr.headRefOid) {
+						const draftPromotedToReady = Boolean(existing?.isDraft && !pr.isDraft);
+						if (draftPromotedToReady) {
+							options.onEvent?.(`${prKey} marked ready for review (draft → ready)`);
+						}
+
+						if (existing && existing.lastSubmittedSha === pr.headRefOid && !draftPromotedToReady) {
 							await syncMetadataIfChanged(existing);
+							if (
+								pr.ciOverall === "fail" &&
+								options.autoInvestigateCi?.(repo.ownerRepo) &&
+								options.investigateCiFailure
+							) {
+								const ciFailSig = `${pr.headRefOid}:${[...(nextFailedNames ?? [])].sort().join(",")}`;
+								if (existing.lastAutoInvestigatedCiKey !== ciFailSig) {
+									if (maxConcurrent > 0 && activeWorking >= maxConcurrent) {
+										deferredByConcurrency = true;
+									} else {
+										const budgetCheck =
+											options.budget && options.getBudgetUsage
+												? checkBudgetExceeded(
+														options.budget,
+														await options.getBudgetUsage(existing.conversationId, context),
+													)
+												: { exceeded: false };
+										if (budgetCheck.exceeded) {
+											options.onEvent?.(
+												`Skipped auto_investigate_ci for ${prKey}: ${budgetCheck.reason ?? "budget exceeded"}`,
+											);
+										} else {
+											await runtime.commit(async (tx) => {
+												const reg = await tx.doc(ShepherdRegistryDoc);
+												const tracked = reg.prs[prKey];
+												if (tracked) tracked.lastAutoInvestigatedCiKey = ciFailSig;
+												return undefined;
+											}, context);
+											try {
+												await options.investigateCiFailure(prKey, context);
+												activeWorking += 1;
+												options.onEvent?.(
+													`Auto-investigating CI failure on ${prKey}: ${(nextFailedNames ?? []).join(", ") || "check failed"}`,
+												);
+											} catch (err) {
+												options.onEvent?.(
+													`Auto CI investigation failed for ${prKey}: ${err instanceof Error ? err.message : String(err)}`,
+												);
+											}
+										}
+									}
+								}
+							}
 							continue;
 						}
 
@@ -546,12 +594,18 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 							const dismissed = await options
 								.dismissStaleApproval(
 									conversationId,
-									`Superseded: PR HEAD moved to ${pr.headRefOid.slice(0, 8)}. Re-reviewing latest commit.`,
+									draftPromotedToReady
+										? "PR was promoted from Draft to Ready for Review. Re-reviewing for merge readiness."
+										: `Superseded: PR HEAD moved to ${pr.headRefOid.slice(0, 8)}. Re-reviewing latest commit.`,
 									context,
 								)
 								.catch(() => false);
 							if (dismissed) {
-								options.onEvent?.(`Dismissed stale approval on ${prKey} for new commit ${pr.headRefOid.slice(0, 8)}`);
+								options.onEvent?.(
+									draftPromotedToReady
+										? `Dismissed draft approval on ${prKey} (promoted draft → ready)`
+										: `Dismissed stale approval on ${prKey} for new commit ${pr.headRefOid.slice(0, 8)}`,
+								);
 							}
 						}
 
@@ -569,10 +623,18 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 							previousSha,
 							postComments: options.postComments ? options.postComments(repo.ownerRepo) : false,
 							viewerLogin,
+							...(draftPromotedToReady ? { draftPromotedToReady: true } : {}),
 						});
 
 						await conv.submit(
-							{ type: "input", content: prompt, requestId: `review:${prKey}:${pr.headRefOid}`, whenBusy: "followUp" },
+							{
+								type: "input",
+								content: prompt,
+								requestId: draftPromotedToReady
+									? `review:${prKey}:${pr.headRefOid}:ready`
+									: `review:${prKey}:${pr.headRefOid}`,
+								whenBusy: "followUp",
+							},
 							context,
 						);
 

@@ -47,6 +47,7 @@ export interface RepoOverrideConfig {
 	readonly model?: ModelRef;
 	readonly thinkingLevel?: ModelThinkingLevel;
 	readonly postComments?: boolean;
+	readonly autoInvestigateCi?: boolean;
 	readonly filters?: PrFilterConfig;
 	readonly reviewPrompt?: string;
 	readonly reviewPromptFile?: string;
@@ -91,6 +92,7 @@ export interface ShepherdConfigFile {
 	readonly pollIntervalMs?: number;
 	readonly approvalTtlMs?: number;
 	readonly includeDrafts?: boolean;
+	readonly autoInvestigateCi?: boolean;
 	readonly maxConcurrentReviews?: number;
 	readonly maxOpenPrs?: number;
 	readonly budget?: BudgetConfig;
@@ -124,6 +126,7 @@ export interface ShepherdConfig {
 	readonly pollIntervalMs: number;
 	readonly approvalTtlMs: number;
 	readonly includeDrafts: boolean;
+	readonly autoInvestigateCi?: boolean;
 	readonly maxConcurrentReviews?: number;
 	readonly maxOpenPrs?: number;
 	readonly budget?: BudgetConfig;
@@ -481,6 +484,12 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		review?.approvalTtlMs,
 	);
 	const includeDrafts = pickBool(raw.include_drafts, raw.includeDrafts, review?.include_drafts, review?.includeDrafts);
+	const autoInvestigateCi = pickBool(
+		raw.auto_investigate_ci,
+		raw.autoInvestigateCi,
+		review?.auto_investigate_ci,
+		review?.autoInvestigateCi,
+	);
 	const maxConcurrentReviews = pickNumber(
 		raw.max_concurrent_reviews,
 		raw.maxConcurrentReviews,
@@ -626,6 +635,7 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		...(pollIntervalMs !== undefined ? { pollIntervalMs } : {}),
 		...(approvalTtlMs !== undefined ? { approvalTtlMs } : {}),
 		...(includeDrafts !== undefined ? { includeDrafts } : {}),
+		...(autoInvestigateCi !== undefined ? { autoInvestigateCi } : {}),
 		...(maxConcurrentReviews !== undefined ? { maxConcurrentReviews } : {}),
 		...(maxOpenPrs !== undefined ? { maxOpenPrs } : {}),
 		...(budget !== undefined ? { budget } : {}),
@@ -672,6 +682,7 @@ function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideC
 		const thinkingLevel =
 			rawThinking && VALID_THINKING_LEVELS.has(rawThinking) ? (rawThinking as ModelThinkingLevel) : undefined;
 		const postComments = pickBool(entry.post_comments, entry.postComments);
+		const autoInvestigateCi = pickBool(entry.auto_investigate_ci, entry.autoInvestigateCi);
 		const reviewPrompt = pickString(entry.review_prompt, entry.reviewPrompt);
 		const reviewPromptFile = pickString(entry.review_prompt_file, entry.reviewPromptFile);
 
@@ -740,6 +751,7 @@ function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideC
 			model !== undefined ||
 			thinkingLevel !== undefined ||
 			postComments !== undefined ||
+			autoInvestigateCi !== undefined ||
 			filters !== undefined ||
 			reviewPrompt !== undefined ||
 			reviewPromptFile !== undefined
@@ -748,6 +760,7 @@ function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideC
 				...(model !== undefined ? { model } : {}),
 				...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
 				...(postComments !== undefined ? { postComments } : {}),
+				...(autoInvestigateCi !== undefined ? { autoInvestigateCi } : {}),
 				...(filters !== undefined ? { filters } : {}),
 				...(reviewPrompt !== undefined ? { reviewPrompt } : {}),
 				...(reviewPromptFile !== undefined ? { reviewPromptFile } : {}),
@@ -904,6 +917,9 @@ export function writeStarterConfig(
 		`poll_interval_ms = ${pollIntervalMs}`,
 		`approval_ttl_ms = ${approvalTtlMs}`,
 		`include_drafts = ${includeDrafts}`,
+		current?.autoInvestigateCi
+			? `auto_investigate_ci = true`
+			: "# auto_investigate_ci = false # opt-in: auto-steer agent with logs when CI fails",
 		`max_concurrent_reviews = ${maxConcurrentReviews}`,
 		`notify = ${notify}`,
 		"",
@@ -1068,6 +1084,8 @@ export function parseCliConfig(
 	);
 	const envIncludeDrafts = parseOptionalBool(env.PR_SHEPHERD_INCLUDE_DRAFTS);
 	let includeDrafts = envIncludeDrafts ?? Boolean(file.includeDrafts);
+	const envAutoInvestigateCi = parseOptionalBool(env.PR_SHEPHERD_AUTO_INVESTIGATE_CI);
+	let autoInvestigateCi = envAutoInvestigateCi ?? Boolean(file.autoInvestigateCi);
 	let maxConcurrentReviews = parsePositiveInt(
 		env.PR_SHEPHERD_MAX_CONCURRENCY,
 		typeof file.maxConcurrentReviews === "number" && file.maxConcurrentReviews > 0
@@ -1188,6 +1206,10 @@ export function parseCliConfig(
 			}
 		} else if (arg === "--include-drafts") {
 			includeDrafts = true;
+		} else if (arg === "--auto-investigate-ci") {
+			autoInvestigateCi = true;
+		} else if (arg === "--no-auto-investigate-ci") {
+			autoInvestigateCi = false;
 		} else if (arg === "--no-auto-review") {
 			autoReviewFilter = false;
 		} else if (arg === "--auto-review") {
@@ -1271,6 +1293,7 @@ export function parseCliConfig(
 			pollIntervalMs,
 			approvalTtlMs,
 			includeDrafts,
+			...(autoInvestigateCi ? { autoInvestigateCi: true } : {}),
 			maxConcurrentReviews,
 			maxOpenPrs,
 			...(budget ? { budget } : {}),

@@ -12,6 +12,8 @@ export interface PrShepherdExtensionOptions {
 	readonly approvalTtlMs: number;
 	readonly includeDrafts: boolean;
 	readonly postComments?: (ownerRepo?: string) => boolean;
+	readonly autoInvestigateCi?: (ownerRepo?: string) => boolean;
+	readonly investigateCiFailure?: (prKey: string, context: Context) => Promise<void>;
 	readonly maxConcurrentReviews?: number;
 	readonly maxOpenPrs?: number;
 	readonly budget?: BudgetConfig;

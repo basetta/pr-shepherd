@@ -161,6 +161,9 @@ ignore_labels = ["wip", "do-not-review"]
 max_cost_per_pr = 0.50
 max_session_cost = 5.00
 
+# Optional: automatically steer the PR agent with failure logs when CI fails (default: false)
+# auto_investigate_ci = false
+
 # Per-repository overrides
 [repo."acme/critical-api"]
 model = "anthropic/claude-opus-4-6"
@@ -190,6 +193,14 @@ max_tokens = 16384
 ```
 
 </details>
+
+### Budget & Cost Calculation
+
+When `[budget]` is configured (`max_cost_per_pr` / `max_session_cost`, or `--max-cost-per-pr` / `--max-session-cost`):
+
+- **Scope**: `max_cost_per_pr` caps cumulative USD spend on a single PR conversation; `max_session_cost` caps cumulative USD spend across all conversations stored in the SQLite database.
+- **How USD cost is calculated**: Each model turn records input, output, cache-read, and cache-write token counts in SQLite (`UsageDoc`). Cost uses `pi-ai`'s configured provider/model pricing first (including any custom `cost = { input, output, cache_read, cache_write }` per 1M tokens under `[providers.*.models]`). For proxies that report `$0` cost, `pr-shepherd` automatically estimates USD spend from token counts using per-1M-token family defaults (Claude Opus `$15/$75`, Sonnet `$3/$15`, Haiku `$0.80/$4`, GPT `$2.50/$10`, GPT mini/nano `$0.40/$1.60`, Gemini `$1.25/$10`, Flash `$0.30/$2.50`, DeepSeek `$0.27/$1.10`). Unknown custom model names without configured `cost` report `$0`.
+- **Enforcement**: Checked before poller auto-reviews (excess PRs stay tracked as `queued`), before manual reviews, and before each tool call (`beforeTool`, still allowing `record_findings` so an in-flight agent can save findings and wrap up). Because checks run between turns/tool calls, spend can slightly overshoot a cap by up to one in-flight turn.
 
 ## Interactive TUI
 
