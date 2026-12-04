@@ -9,6 +9,7 @@ Each open pull request gets its own persistent conversation thread and isolated 
 ## Table of Contents
 
 - [Highlights](#highlights)
+- [Security model](#security-model)
 - [Install & Quick Start](#install--quick-start)
 - [Configuration](#configuration)
   - [Simple Configuration](#simple-configuration)
@@ -23,13 +24,24 @@ Each open pull request gets its own persistent conversation thread and isolated 
 
 ## Highlights
 
-- **Local-only by default, human-gated actions**: Reviews stay local in `1:Findings` (`post_comments = false`). When posting a review (`P` on demand, or `post_comments = true`), pushing fixes/rebases (`push_pr_changes`), or opening a new PR from a repo run (`create_github_pr`), the agent always parks on a durable approval gate so you can approve (`a`), edit in `$EDITOR` (`e`), or reject with feedback (`x`). Direct `git push`, `git commit --amend`, raw `git rebase`, `git reset --hard`, `git clean -f`, `git checkout --`, and mutating `gh` commands are blocked.
+- **Local-only by default, human-gated actions**: Reviews stay local in `1:Findings` (`post_comments = false`). When posting a review (`P` on demand, or `post_comments = true`), pushing fixes/rebases (`push_pr_changes`), or opening a new PR from a repo run (`create_github_pr`), the agent always parks on a durable approval gate so you can approve (`a`), edit in `$EDITOR` (`e`), or reject with feedback (`x`). The bash guard blocks direct `git push`, `git pull`, `git commit --amend`, raw `git rebase`, destructive reset/clean/checkout/restore, `git branch -D`, `git stash drop`, `python -c` / `node -e`, and mutating `gh` commands (including `gh pr create`). It is defense in depth, not a security boundary — see [Security model](#security-model).
 - **Durable per-PR conversations & worktrees**: Each PR runs in an isolated git worktree, reviews incremental diffs across new commits/force-pushes, avoids re-raising resolved findings, and cleans up worktrees when PRs merge or close.
 - **Repo Views & `SKILL.md` repo agents**: Press `w` to open the **Repos Hub** and 6-tab **Repo Inspector**, launch durable repo-wide agent runs in isolated worktrees off `origin/<defaultBranch>` with auto-discovered `SKILL.md` skills (metadata-only discovery, lazy-loaded only when selected in the Fuzzy Skill Picker or `--skill`), inspect structured reports/findings, and open approval-gated PRs.
 - **Structured findings, Q&A & editor jump**: Track `critical`/`major`/`minor`/`question` findings with inline `Your reply:` / `Agent reply:` threads, jump straight to `file:line` in Cursor/`$EDITOR` (`O`), or copy findings/reviews as GitHub-ready Markdown (`y` / `Y`).
 - **Full PR diff, CI logs & GitHub comments**: Inspect the full PR diff (omitting noisy lockfiles) or local agent edits (`4:Changes`), fetch failing CI job logs and hand them to the agent (`5:CI`), and read GitHub comment threads with unread detection (`6:Comments`).
 - **Fast filtering & live token search**: Filter PRs with pills (`1`–`7`, plus `8:Mine` & `9:Req` when signed in via `gh`), status (`t`), repo (`R`), sort (`S`), or live search (`/`) supporting `status:`, `repo:`, `@me`, `@author`, `ci:`, `label:`, `is:mine|requested|draft|bot|human|unread|approved|stalled`, and `-negation`.
 - **Multi-provider models & cost tracking**: Works with standard provider env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, etc.), `~/.pi/agent/` configs, or custom proxy providers in `config.toml`, with live model switching (`m`/`M`), reasoning effort cycling (`T`), and per-PR token/cost stats (`g`).
+
+## Security model
+
+PR Shepherd runs an LLM with shell access in an isolated git worktree. The real controls are:
+
+1. **Isolated worktree.** Reviews and repo runs check out a dedicated worktree. They do not commit on the user's current branch.
+2. **Human approval gates.** Posting a review (`post_github_review`), pushing (`push_pr_changes`), and opening a PR (`create_github_pr`) park until you approve, edit, or reject. Those git and `gh` calls run in the shepherd process, which keeps GitHub and git credentials so the approved action can succeed.
+3. **Untrusted PR text.** Titles, authors, bodies, branch names, commit messages, diffs, review comments, and CI logs are marked as untrusted data in the prompts and tool output. Repository guidelines (`AGENTS.md`, `CLAUDE.md`, `.pr-shepherd.md`, `.github/AGENTS.md`) are loaded from the base branch (`origin/<base>`, or the local base ref when `origin/` is absent), not from the PR head.
+4. **Stripped agent bash environment.** The agent's `bash` tool does not inherit LLM API keys, GitHub token env vars (`GH_TOKEN`, `GITHUB_TOKEN`, and similar), or other well-known secret variables. `gh` inside bash uses an empty `GH_CONFIG_DIR`. Git credential helpers are cleared and ssh-agent identities are not offered. `PATH`, `HOME`, and ordinary toolchain variables stay so `npm test`, `git status`, and `git commit` still work. Read GitHub through `get_pr_diff` and `get_pr_checks`, which run with the shepherd's credentials.
+
+The bash guard is **defense in depth, not a security boundary**. It is a denylist over a practical shell tokenizer. It blocks the mutating commands above, including shell keywords and wrappers (`if`/`then`, `for`/`do`, `time`, `sudo`, `xargs`, brace groups, `!`), `git -c` aliases and unique prefixes of dangerous flags (`git commit --amen`, `git reset --har`), global `gh` repo flags (`-R`, `--repo`), and interpreter eval (`python -c`, `node -e`). It does not sandbox the process. A command can still run a script file (`python script.py`, `bash script.sh`), pipe a script into a shell, or read credential files that already live under the user's home directory (`~/.config/gh`, `~/.ssh`, git credential stores, `~/.pi/agent/auth.json`). An allowlist is a poor fit here: the agent has to run whatever test and build command the repository uses.
 
 ## Install & Quick Start
 

@@ -14,6 +14,7 @@ import {
 	PushChangesApproval,
 	RepoRunDoc,
 } from "../state.ts";
+import { buildAgentBashEnv } from "./bash-env.ts";
 import { checkBudgetExceeded } from "./budget.ts";
 import { checkBlockedBashCommand } from "./guards.ts";
 import { createPollerTask } from "./poller.ts";
@@ -100,7 +101,19 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 				return buildRepoSkillsSection(repoRun.loadedSkills);
 			}),
 		],
-		tools: [createReadTool(), createEditTool(), createWriteTool(), createBashTool(), ...prTools, ...repoTools],
+		tools: [
+			createReadTool(),
+			createEditTool(),
+			createWriteTool(),
+			createBashTool({
+				prepare(execution) {
+					execution.inheritEnv = false;
+					execution.env = buildAgentBashEnv(process.env);
+				},
+			}),
+			...prTools,
+			...repoTools,
+		],
 		hooks: [
 			hook(ToolTask, {
 				beforeTool: async (call, api, context) => {

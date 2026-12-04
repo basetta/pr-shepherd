@@ -1,5 +1,6 @@
 import { loadRepoGuidelines } from "../git.ts";
 import type { RepoRunState, StoredLoadedSkill } from "../state.ts";
+import { fenceUntrusted, UNTRUSTED_DATA_PREFACE } from "../untrusted.ts";
 
 export function buildRepoAgentRubric(): string {
 	return [
@@ -9,7 +10,7 @@ export function buildRepoAgentRubric(): string {
 		"- Explore thoroughly using `list_files`, `grep_files`, `read`, and safe read/test commands via `bash`. Verify every claim against actual repository files before stating it.",
 		"- Check repository manifests (`package.json`, `go.mod`, `pyproject.toml`, `Cargo.toml`, etc.) and any injected repository guidelines (`AGENTS.md`, `CLAUDE.md`, `.pr-shepherd.md`).",
 		"- Follow any selected **Loaded Skills** carefully — they contain domain-specific workflows and rules explicitly chosen by the human for this run.",
-		"- Never run destructive git commands (`git push`, `git commit --amend`, raw `git rebase`, `git reset --hard`, `git clean -f`, `git checkout --`, `git restore`) or mutating `gh` commands via `bash`.",
+		"- Never run destructive git commands (`git push`, `git pull`, `git commit --amend`, raw `git rebase`, `git reset --hard`, `git clean -f`, `git checkout --`, `git checkout <tree> <path>`, `git restore`, `git branch -D`, `git stash drop`) or mutating `gh` commands (`gh pr create`, `gh pr merge`, `gh repo delete`, `gh workflow run`, and the rest of the bash guard) via `bash`. Do not use `python -c` or `node -e`. `gh` inside bash has no GitHub credentials; open a PR only through `create_github_pr`.",
 		"",
 		"## Structured Reporting (`record_repo_report`)",
 		"- Always call `record_repo_report` before finishing so the human has a clean executive `summary`, structured `findings` (with exact `file`, `line`, `severity`, triggering scenario/evidence, and recommended fix), and optional full `reportMarkdown`.",
@@ -35,7 +36,9 @@ export async function buildRepoContextSection(state: RepoRunState): Promise<stri
 
 	if (state.createdPr) {
 		lines.push(
-			`Created PR: ${state.createdPr.url || state.createdPr.branch} (${state.createdPr.title}${state.createdPr.draft ? " [DRAFT]" : ""})`,
+			`Created PR: ${state.createdPr.url || state.createdPr.branch}${state.createdPr.draft ? " [DRAFT]" : ""}`,
+			UNTRUSTED_DATA_PREFACE,
+			fenceUntrusted("created-pr", `title: ${state.createdPr.title}\nurl: ${state.createdPr.url || ""}`),
 		);
 	}
 
@@ -49,9 +52,9 @@ export async function buildRepoContextSection(state: RepoRunState): Promise<stri
 		}
 	}
 
-	const guidelines = await loadRepoGuidelines(state.worktreePath);
+	const guidelines = await loadRepoGuidelines(state.worktreePath, { baseRef: state.baseBranch });
 	if (guidelines) {
-		lines.push("\nRepository Guidelines (loaded from repo worktree — follow these conventions):");
+		lines.push("\nRepository Guidelines (loaded from the base branch — follow these conventions):");
 		lines.push(guidelines);
 	}
 
