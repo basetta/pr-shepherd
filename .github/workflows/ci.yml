@@ -29,7 +29,18 @@ jobs:
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           fi
-          bwrap --die-with-parent --unshare-pid --ro-bind /usr /usr --proc /proc --dev /dev -- /usr/bin/true
+          # Match src/extension/sandbox.ts probeBwrap: /usr alone does not expose the
+          # dynamic linker on usrmerge systems (/lib64 -> usr/lib64).
+          args=(--die-with-parent --unshare-pid --ro-bind /usr /usr)
+          for link in /bin /lib /lib64 /sbin; do
+            if [ -L "$link" ]; then
+              args+=(--symlink "$(readlink "$link")" "$link")
+            elif [ -d "$link" ]; then
+              args+=(--ro-bind "$link" "$link")
+            fi
+          done
+          args+=(--proc /proc --dev /dev -- /bin/true)
+          bwrap "${args[@]}"
 
       - name: Lint
         run: npm run lint
