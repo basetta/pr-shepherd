@@ -459,6 +459,14 @@ export function seatbeltProfile(input: {
 			lines.push("(deny file-read*", `  (subpath ${seatbeltString(variant)}))`);
 		}
 	}
+	// Node and git stat each ancestor while resolving a toolchain or worktree path.
+	// Metadata on these parents stays allowed; file contents stay denied by the rules above.
+	const metadataAllows = ["/Users", "/Volumes", "/var/folders", "/private/var/folders", input.realHome];
+	for (const dir of metadataAllows) {
+		for (const variant of pathVariants(dir)) {
+			lines.push("(allow file-read-metadata", `  (subpath ${seatbeltString(variant)}))`);
+		}
+	}
 	lines.push('(deny file-write*', '  (subpath "/"))');
 	lines.push('(allow file-write*', '  (subpath "/dev"))');
 

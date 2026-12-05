@@ -57,7 +57,7 @@ PR Shepherd runs an LLM with shell access in an isolated git worktree. The contr
    On macOS, `sandbox-exec` applies a seatbelt profile. Apple has deprecated `sandbox-exec`, and it is still the profile mechanism that ships with macOS and the one PR Shepherd uses. The profile:
 
    - Denies mach lookup of the login Keychain services (`com.apple.SecurityServer`, `com.apple.securityd`, `com.apple.secd`, `com.apple.ocspd`, and `com.apple.security.*`) so `security`, `gh auth token`, and `git-credential-osxkeychain` cannot read tokens. `com.apple.trustd` and `com.apple.trustd.agent` stay reachable so HTTPS certificate checks for `npm` and `git` still work; trustd does not serve Keychain items.
-   - Denies reads of the real home, other `/Users/*` homes, `/Volumes`, `/Library/Keychains`, `~/Library/Keychains`, and other processes' `/var/folders` temp directories.
+   - Denies reads of file contents under the real home, other `/Users/*` homes, `/Volumes`, `/Library/Keychains`, `~/Library/Keychains`, and other processes' `/var/folders` temp directories. Directory metadata on `/Users` and `/var/folders` stays allowed so Node and git can resolve paths; the files inside other homes and other temp directories stay unreadable.
    - Denies writes everywhere except the worktree, its git directory, the private home, the package cache, the private `TMPDIR`, and `/dev`.
    - Re-allows read-only access to toolchain directories on `PATH` that live under the home (nvm, fnm, volta, asdf) so `npm test` can run.
    - Denies executing `/usr/bin/security`, `osascript`, `open`, `pbcopy`, `pbpaste`, and `git-credential-osxkeychain`, and denies Apple Events and pasteboard lookups.

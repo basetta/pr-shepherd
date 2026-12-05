@@ -262,6 +262,8 @@ test("seatbelt profile denies Keychain, other homes, and writes, then re-allows 
 	assert.match(profile, /git-credential-osxkeychain/);
 	assert.match(profile, /\(deny appleevent-send\)/);
 	assert.match(profile, /com\.apple\.pasteboard\.1/);
+	assert.match(profile, /\(allow file-read-metadata\n {2}\(subpath "\/Users"\)\)/);
+	assert.match(profile, /\(allow file-read-metadata\n {2}\(subpath "\/private\/var\/folders"\)\)/);
 	assert.match(profile, /\(subpath "\/dev"\)/);
 	assert.doesNotMatch(profile, /\(allow file-read\* file-write\*\n {2}\(subpath "\/Users\/me"\)\)/);
 });
@@ -612,6 +614,7 @@ test(
 					"git commit -m sandbox-build",
 					"echo COMMIT_CODE:$?",
 					"git log -1 --format=%an:%ae",
+					"true",
 				].join("\n"),
 				cwd: worktree,
 				mode: "strict",
