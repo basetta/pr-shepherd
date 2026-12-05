@@ -6,6 +6,7 @@ import {
 	type JsonObject,
 } from "@earendil-works/pi-durable";
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
+import { createSandboxCodingTools } from "../sandbox/index.ts";
 import {
 	approvalSignalKey,
 	CreatePrApproval,
@@ -15,6 +16,7 @@ import {
 	RepoRunDoc,
 } from "../state.ts";
 import { buildAgentBashEnv } from "./bash-env.ts";
+import { resolveConversationSandbox } from "./sandbox-bind.ts";
 import { checkBudgetExceeded } from "./budget.ts";
 import { checkBlockedBashCommand } from "./guards.ts";
 import { createPollerTask } from "./poller.ts";
@@ -102,15 +104,21 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 			}),
 		],
 		tools: [
-			createReadTool(),
-			createEditTool(),
-			createWriteTool(),
-			createBashTool({
-				prepare(execution) {
-					execution.inheritEnv = false;
-					execution.env = buildAgentBashEnv(process.env);
-				},
-			}),
+			...(options.sandbox?.mode === "sbx"
+				? createSandboxCodingTools(options.sandbox, (api, context) =>
+						resolveConversationSandbox(options.sandbox!, api, context),
+					)
+				: [
+						createReadTool(),
+						createEditTool(),
+						createWriteTool(),
+						createBashTool({
+							prepare(execution) {
+								execution.inheritEnv = false;
+								execution.env = buildAgentBashEnv(process.env);
+							},
+						}),
+					]),
 			...prTools,
 			...repoTools,
 		],

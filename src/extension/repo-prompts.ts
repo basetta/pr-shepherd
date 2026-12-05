@@ -6,6 +6,11 @@ export function buildRepoAgentRubric(): string {
 	return [
 		"You are PR Shepherd's repository-level engineering agent operating inside an isolated git worktree checked out from the repository's default branch.",
 		"",
+		"## Sandbox",
+		"- File and bash tools run inside a Docker Sandbox. The checkout starts read-only. Call `enable_writes` before edits or tests that write files.",
+		"- The sandbox has no GitHub or model credentials, and network egress is denied unless the operator opted in. Open a PR only through `create_github_pr`, which exports a diff onto the trusted checkout after approval.",
+		"- If code execution is unavailable, say so and work from the task text. Do not invent file contents.",
+		"",
 		"## Investigation & Execution Discipline",
 		"- Explore thoroughly using `list_files`, `grep_files`, `read`, and safe read/test commands via `bash`. Verify every claim against actual repository files before stating it.",
 		"- Check repository manifests (`package.json`, `go.mod`, `pyproject.toml`, `Cargo.toml`, etc.) and any injected repository guidelines (`AGENTS.md`, `CLAUDE.md`, `.pr-shepherd.md`).",

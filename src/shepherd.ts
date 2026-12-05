@@ -45,6 +45,7 @@ import {
 	type BudgetCheckResult,
 } from "./extension.ts";
 import { formatPrReviewMarkdown, formatRepoRunMarkdown } from "./export.ts";
+import { SandboxManager, type SandboxNetwork } from "./sandbox/index.ts";
 import {
 	createCliGitHubAdapter,
 	inspectWorktreeChanges,
@@ -533,6 +534,7 @@ export class PrShepherd {
 		thinkingLevel: ConfigValueSource;
 		postComments: ConfigValueSource;
 	};
+	readonly #sandbox?: SandboxManager;
 
 	private constructor(
 		harness: Harness,
@@ -552,6 +554,7 @@ export class PrShepherd {
 			thinkingLevel: ConfigValueSource;
 			postComments: ConfigValueSource;
 		},
+		sandbox?: SandboxManager,
 	) {
 		this.harness = harness;
 		this.#root = root;
@@ -566,6 +569,19 @@ export class PrShepherd {
 		this.#now = now;
 		this.#onEvent = onEvent;
 		this.#configSources = configSources;
+		this.#sandbox = sandbox;
+	}
+
+	sandboxNotice(): string | undefined {
+		return this.#sandbox?.startupNotice;
+	}
+
+	async releasePrSandbox(prKey: string): Promise<void> {
+		await this.#sandbox?.releasePr(prKey);
+	}
+
+	async releaseRunSandbox(runId: string): Promise<void> {
+		await this.#sandbox?.releaseRun(runId);
 	}
 
 	static async open(options: OpenShepherdOptions, context: Context = BACKGROUND_CONTEXT): Promise<PrShepherd> {
@@ -590,6 +606,26 @@ export class PrShepherd {
 		};
 		const harnessRef: { current?: Harness } = {};
 		const shepherdRef: { current?: PrShepherd } = {};
+
+		const sandbox =
+			options.config.sandbox === "sbx" || options.config.sandbox === "off"
+				? new SandboxManager({
+						mode: options.config.sandbox,
+						network: options.config.sandboxNetwork ?? "deny",
+						extraAllow: options.config.sandboxNetworkAllow ?? [],
+						agent: options.config.sandboxAgent,
+						template: options.config.sandboxTemplate,
+						clonesDir: path.join(path.dirname(options.config.worktreesDir), "sbx-clones"),
+						onEvent: options.onEvent,
+						networkForRepo: (ownerRepo) => {
+							const ov = resolveRepoOverride(options.config.repoOverrides, ownerRepo);
+							const network: SandboxNetwork = ov?.sandboxNetwork ?? options.config.sandboxNetwork ?? "deny";
+							const extra = [...(options.config.sandboxNetworkAllow ?? []), ...(ov?.sandboxNetworkAllow ?? [])];
+							return { network, extraAllow: extra };
+						},
+					})
+				: undefined;
+		if (sandbox) await sandbox.prepare();
 
 		const { extension, pollerTask } = createPrShepherdExtension({
 			adapter,
@@ -653,6 +689,10 @@ export class PrShepherd {
 				if (!h) return 0;
 				const inspection = await h.inspect(ctx);
 				return summarizeTaskActivity(inspection.tasks.map((t) => t.record)).workingConversationIds.size;
+			},
+			sandbox,
+			onPrClosed: async (prKey) => {
+				await shepherdRef.current?.releasePrSandbox(prKey);
 			},
 			dismissStaleApproval: async (conversationId, reason, ctx) => {
 				const h = harnessRef.current;
@@ -790,6 +830,7 @@ export class PrShepherd {
 			nowFn,
 			options.onEvent,
 			configSources,
+			sandbox,
 		);
 		shepherdRef.current = shepherd;
 
@@ -1797,6 +1838,7 @@ export class PrShepherd {
 			worktreePath: ref.worktreePath,
 			targetSha,
 		});
+		await this.releasePrSandbox(ref.key);
 		return ref;
 	}
 
@@ -1893,6 +1935,7 @@ export class PrShepherd {
 					.removeWorktree({ localRepoPath: ref.localRepoPath, worktreePath: ref.worktreePath })
 					.catch(() => {});
 			}
+			await this.releasePrSandbox(ref.key);
 		}
 
 		return { ref, output, mergedImmediately: !auto };
@@ -2377,6 +2420,7 @@ export class PrShepherd {
 				.removeWorktree({ localRepoPath: ref.localRepoPath, worktreePath: ref.worktreePath })
 				.catch(() => {});
 		}
+		await this.releasePrSandbox(ref.key);
 
 		return { ref, output };
 	}
@@ -3553,6 +3597,7 @@ export class PrShepherd {
 				.removeWorktree({ localRepoPath: ref.localRepoPath, worktreePath: ref.worktreePath })
 				.catch(() => {});
 		}
+		await this.releaseRunSandbox(ref.id);
 		return ref;
 	}
 
@@ -3586,6 +3631,7 @@ export class PrShepherd {
 	}
 
 	async close(context: Context = BACKGROUND_CONTEXT): Promise<void> {
+		await this.#sandbox?.shutdown().catch(() => {});
 		await this.harness.close(context);
 	}
 }
