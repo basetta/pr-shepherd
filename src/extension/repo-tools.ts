@@ -1,13 +1,8 @@
 import { defineTool, type JsonObject } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import {
-	approvalSignalKey,
-	CreatePrApproval,
-	RepoRunDoc,
-	ShepherdRegistryDoc,
-	type PrFinding,
-} from "../state.ts";
+import { approvalSignalKey, CreatePrApproval, RepoRunDoc, ShepherdRegistryDoc, type PrFinding } from "../state.ts";
 import type { PrShepherdExtensionOptions } from "./types.ts";
+import { resolveConversationSandbox } from "./sandbox-bind.ts";
 
 export function createRepoAgentTools(options: PrShepherdExtensionOptions) {
 	const recordRepoReportTool = defineTool({
@@ -144,6 +139,18 @@ export function createRepoAgentTools(options: PrShepherdExtensionOptions) {
 			const effectiveBody = sigVal?.overrideBody ?? args.body;
 			const effectiveDraft = sigVal?.overrideDraft ?? Boolean(args.draft);
 
+			if (options.sandbox?.mode === "sbx") {
+				const target = await resolveConversationSandbox(options.sandbox, api, context);
+				if (target) {
+					try {
+						await options.sandbox.materializeTrusted(target);
+					} catch (err) {
+						const message = err instanceof Error ? err.message : "Could not export the sandbox diff.";
+						return { output: [{ type: "text", text: message }], isError: true };
+					}
+				}
+			}
+
 			const result = await options.adapter.createPrFromWorktree({
 				worktreePath: state.worktreePath,
 				baseBranch: state.baseBranch,
@@ -177,9 +184,12 @@ export function createRepoAgentTools(options: PrShepherdExtensionOptions) {
 				}
 			}, context);
 
-			options.onEvent?.(
-				`Created PR on ${state.ownerRepo} from repo run ${state.id}: ${result.url || result.branch}`,
-			);
+			if (options.sandbox?.mode === "sbx") {
+				const target = await resolveConversationSandbox(options.sandbox, api, context);
+				if (target) await options.sandbox.releaseId(target.id);
+			}
+
+			options.onEvent?.(`Created PR on ${state.ownerRepo} from repo run ${state.id}: ${result.url || result.branch}`);
 			return {
 				output: [
 					{
