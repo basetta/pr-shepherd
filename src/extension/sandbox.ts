@@ -18,8 +18,10 @@ import { pathIsInside } from "./workspace-path.ts";
  *
  * Linux bubblewrap is a mount namespace: only the worktree, its git dir, the private
  * home, the package cache, system dirs, and PATH toolchain dirs are mounted. macOS
- * sandbox-exec allows the rest of the disk and denies the real home (then re-allows
- * the worktree and toolchain dirs that live under it).
+ * sandbox-exec (deprecated by Apple, still the profile mechanism on macOS) denies the
+ * login Keychain, other users' homes, foreign temp dirs, and writes outside the
+ * worktree, git dir, private home, package cache, and private TMPDIR. trustd stays
+ * reachable so HTTPS certificate checks keep working.
  */
 
 export interface SandboxBackend {
@@ -189,7 +191,7 @@ export function decideSandbox(
 			probe,
 			useOsSandbox: false,
 			isolateHome: true,
-			refusal: strictRefusal(backend, probe),
+			refusal: strictRefusal(backend, probe, options?.platform ?? process.platform),
 		};
 	}
 	return {
@@ -198,7 +200,7 @@ export function decideSandbox(
 		probe,
 		useOsSandbox: false,
 		isolateHome: true,
-		warning: autoWarning(backend, probe),
+		warning: autoWarning(backend, probe, options?.platform ?? process.platform),
 	};
 }
 
@@ -395,26 +397,93 @@ export function bwrapArgv(
 	return args;
 }
 
+const KEYCHAIN_MACH_SERVICES = [
+	"com.apple.SecurityServer",
+	"com.apple.securityd",
+	"com.apple.securityd.xpc",
+	"com.apple.secd",
+	"com.apple.secinitd",
+	"com.apple.ocspd",
+] as const;
+
+const BLOCKED_EXECUTABLES = [
+	"/usr/bin/security",
+	"/bin/security",
+	"/usr/bin/osascript",
+	"/usr/bin/open",
+	"/bin/open",
+	"/usr/bin/pbcopy",
+	"/usr/bin/pbpaste",
+] as const;
+
+/**
+ * macOS seatbelt profile. Last matching rule wins, so broad denies come first and
+ * the worktree / private-home allows come last. trustd is intentionally not denied:
+ * npm and git HTTPS need it for certificate checks, and it does not serve Keychain items.
+ */
 export function seatbeltProfile(input: {
 	readonly realHome: string;
 	readonly writable: readonly string[];
 	readonly readable: readonly string[];
 }): string {
-	const lines = [
-		"(version 1)",
-		"(allow default)",
-		"(deny file-read* file-write*",
-		`  (subpath ${seatbeltString(input.realHome)}))`,
+	const lines = ["(version 1)", "(allow default)", "(deny mach-lookup"];
+	for (const name of KEYCHAIN_MACH_SERVICES) {
+		lines.push(`  (global-name ${seatbeltString(name)})`);
+	}
+	lines.push('  (global-name-regex #"^com\\.apple\\.security\\.")');
+	lines.push(")");
+	lines.push(
+		"(deny mach-lookup",
+		'  (global-name "com.apple.pasteboard.1")',
+		'  (global-name "com.apple.pboard")',
+		'  (global-name "com.apple.coreservices.appleevents")',
+		")",
+		"(deny appleevent-send)",
+	);
+	for (const executable of BLOCKED_EXECUTABLES) {
+		lines.push("(deny process-exec", `  (literal ${seatbeltString(executable)}))`);
+	}
+	lines.push('(deny process-exec', '  (regex #"/git-credential-osxkeychain$"))');
+
+	const readDenies = [
+		"/Users",
+		"/Volumes",
+		"/Library/Keychains",
+		"/var/folders",
+		"/private/var/folders",
+		input.realHome,
+		path.join(input.realHome, "Library", "Keychains"),
 	];
+	for (const dir of readDenies) {
+		for (const variant of pathVariants(dir)) {
+			lines.push("(deny file-read*", `  (subpath ${seatbeltString(variant)}))`);
+		}
+	}
+	lines.push('(deny file-write*', '  (subpath "/"))');
+	lines.push('(allow file-write*', '  (subpath "/dev"))');
+
 	for (const dir of input.writable) {
-		if (!dir || isSamePath(dir, input.realHome)) continue;
-		lines.push("(allow file-read* file-write*", `  (subpath ${seatbeltString(dir)}))`);
+		if (!dir || isUnsafeSeatbeltAllow(dir, input.realHome)) continue;
+		for (const variant of pathVariants(dir)) {
+			if (isUnsafeSeatbeltAllow(variant, input.realHome)) continue;
+			lines.push("(allow file-read* file-write*", `  (subpath ${seatbeltString(variant)}))`);
+		}
 	}
 	for (const dir of input.readable) {
-		if (!dir || isSamePath(dir, input.realHome)) continue;
-		lines.push("(allow file-read*", `  (subpath ${seatbeltString(dir)}))`);
+		if (!dir || isUnsafeSeatbeltAllow(dir, input.realHome)) continue;
+		for (const variant of pathVariants(dir)) {
+			if (isUnsafeSeatbeltAllow(variant, input.realHome)) continue;
+			lines.push("(allow file-read*", `  (subpath ${seatbeltString(variant)}))`);
+		}
 	}
 	return `${lines.join("\n")}\n`;
+}
+
+function isUnsafeSeatbeltAllow(target: string, realHome: string): boolean {
+	const resolved = path.resolve(target);
+	const home = path.resolve(realHome);
+	if (resolved === "/" || resolved === home) return true;
+	return pathIsInside(resolved, home);
 }
 
 export function shellQuote(value: string): string {
@@ -752,7 +821,21 @@ function probeBwrap(command: string, spawn: typeof spawnSync): SandboxProbe {
 
 function probeSandboxExec(command: string, spawn: typeof spawnSync): SandboxProbe {
 	const trueBin = fs.existsSync("/usr/bin/true") ? "/usr/bin/true" : "/bin/true";
-	return runProbe(command, ["-p", "(version 1)(allow default)", trueBin], spawn, "sandbox-exec");
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-shepherd-sb-probe-"));
+	const profilePath = path.join(dir, "probe.sb");
+	try {
+		fs.writeFileSync(
+			profilePath,
+			seatbeltProfile({
+				realHome: os.homedir(),
+				writable: [dir],
+				readable: [],
+			}),
+		);
+		return runProbe(command, ["-f", profilePath, trueBin], spawn, "sandbox-exec");
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 }
 
 function runProbe(command: string, args: readonly string[], spawn: typeof spawnSync, label: string): SandboxProbe {
@@ -777,17 +860,46 @@ function missingBackendDetail(platform: NodeJS.Platform): string {
 	return `no OS sandbox is implemented for ${platform}`;
 }
 
-function strictRefusal(backend: SandboxBackend, probe: SandboxProbe): string {
+function strictRefusal(backend: SandboxBackend, probe: SandboxProbe, platform: NodeJS.Platform): string {
+	if (platform === "darwin") {
+		return `PR Shepherd sandbox = "strict" and sandbox-exec did not start (${probe.detail}). sandbox-exec is deprecated by Apple and is still required on macOS. The agent will not run until a profile applies, or set sandbox = "auto" to fall back to an isolated HOME.`;
+	}
 	const where =
 		backend.name === "bwrap"
 			? `bubblewrap is installed but failed (${probe.detail})`
 			: backend.name === "sandbox-exec"
 				? `sandbox-exec is installed but failed (${probe.detail})`
 				: probe.detail;
-	return `PR Shepherd sandbox = "strict" but no usable OS sandbox is available (${where}). Agent commands will not run. Install bubblewrap on Linux or use sandbox-exec on macOS, or set sandbox = "auto" to fall back to an isolated HOME.`;
+	return `PR Shepherd sandbox = "strict" but no usable OS sandbox is available (${where}). Agent commands will not run. Install bubblewrap on Linux, or set sandbox = "auto" to fall back to an isolated HOME.`;
 }
 
-function autoWarning(backend: SandboxBackend, probe: SandboxProbe): string {
-	const reason = backend.name === "none" ? probe.detail : probe.detail;
-	return `PR Shepherd sandbox: OS sandbox is unavailable (${reason}). Agent bash is using an isolated HOME only. ~/ and XDG paths will not see your real credentials, but a command can still read the real home by absolute path or by setting HOME. Install bubblewrap on Linux (or use macOS sandbox-exec), or set sandbox = "strict" to refuse unsandboxed commands. Network access stays enabled.`;
+function autoWarning(backend: SandboxBackend, probe: SandboxProbe, platform: NodeJS.Platform): string {
+	if (platform === "darwin" && backend.name === "sandbox-exec") {
+		return `PR Shepherd sandbox: sandbox-exec is installed but failed to start (${probe.detail}). sandbox-exec is deprecated by Apple and is still the macOS sandbox; a start failure is unexpected. Agent bash is using an isolated HOME only, so absolute paths into the real home and the login Keychain may still be readable. Set sandbox = "strict" to refuse unsandboxed commands. Network access stays enabled.`;
+	}
+	const install =
+		platform === "darwin"
+			? "sandbox-exec should be present on macOS; a missing binary is unexpected."
+			: "Install bubblewrap on Linux, or set sandbox = \"strict\" to refuse unsandboxed commands.";
+	return `PR Shepherd sandbox: OS sandbox is unavailable (${probe.detail}). Agent bash is using an isolated HOME only. ~/ and XDG paths will not see your real credentials, but a command can still read the real home by absolute path or by setting HOME. ${install} Network access stays enabled.`;
+}
+
+function pathVariants(input: string): string[] {
+	const variants = new Set<string>();
+	const add = (value: string) => {
+		if (value && value !== "/") variants.add(value);
+	};
+	add(input);
+	try {
+		add(fs.realpathSync(input));
+	} catch {
+		add(path.resolve(input));
+	}
+	for (const value of [...variants]) {
+		if (value.startsWith("/private/var/")) add(value.slice("/private".length));
+		else if (value.startsWith("/var/")) add(`/private${value}`);
+		if (value.startsWith("/private/tmp/")) add(value.slice("/private".length));
+		else if (value.startsWith("/tmp/")) add(`/private${value}`);
+	}
+	return [...variants];
 }

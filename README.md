@@ -44,13 +44,25 @@ PR Shepherd runs an LLM with shell access in an isolated git worktree. The contr
 
    | Mode | What agent bash gets |
    |---|---|
-   | `auto` | An OS sandbox when bubblewrap (Linux) or `sandbox-exec` (macOS) works. Otherwise an isolated HOME, plus a one-time warning. |
-   | `strict` | The OS sandbox, or the agent does not start and bash is refused. |
+   | `auto` | An OS sandbox when bubblewrap (Linux) or `sandbox-exec` (macOS) works. Otherwise an isolated HOME, plus a one-time warning. On macOS `sandbox-exec` is part of the OS; if it is present but fails to start, the warning names that failure. |
+   | `strict` | The OS sandbox, or the agent does not start and bash is refused. On macOS this means a working `sandbox-exec` profile. There is no isolated-HOME fallback. |
    | `off` | The stripped environment from (4) only. `HOME` stays the real home. Escape hatch for a toolchain that cannot run any other way. |
 
    **Isolated HOME.** Each worktree gets its own temporary home. `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `GNUPGHOME`, `GH_CONFIG_DIR`, `TMPDIR`, and npm/yarn/pnpm cache variables point there. A generated `.gitconfig` sets `user.name` / `user.email` (copied from your global git identity when one is set), an empty credential helper, `safe.directory`, and a locked-down `core.sshCommand`. Package caches live in a shepherd-owned directory (`$XDG_CACHE_HOME/pr-shepherd/pkg`, otherwise `~/.cache/pr-shepherd/pkg`). That directory is not your real home; it is mounted on its own when the OS sandbox is on.
 
-   **OS sandbox.** Network access stays enabled so installs and tests can download dependencies. On Linux, `bwrap` builds a mount namespace: the worktree and its git directory are read-write, the temporary home and package cache are read-write, system directories and toolchain directories from `PATH` are read-only, and the rest of the real home is not mounted. On macOS, `sandbox-exec` denies reads and writes of the real home, then re-allows the worktree, temporary home, git directory, package cache, and toolchain directories that live under the home. Shepherd's own approved pushes, reviews, and `gh pr create` do not enter the sandbox.
+   **OS sandbox.** Network access stays enabled so installs and tests can download dependencies. Shepherd's own approved pushes, reviews, and `gh pr create` do not enter the sandbox.
+
+   On Linux, `bwrap` builds a mount namespace: the worktree and its git directory are read-write, the temporary home and package cache are read-write, system directories and toolchain directories from `PATH` are read-only, and the rest of the real home is not mounted.
+
+   On macOS, `sandbox-exec` applies a seatbelt profile. Apple has deprecated `sandbox-exec`, and it is still the profile mechanism that ships with macOS and the one PR Shepherd uses. The profile:
+
+   - Denies mach lookup of the login Keychain services (`com.apple.SecurityServer`, `com.apple.securityd`, `com.apple.secd`, `com.apple.ocspd`, and `com.apple.security.*`) so `security`, `gh auth token`, and `git-credential-osxkeychain` cannot read tokens. `com.apple.trustd` and `com.apple.trustd.agent` stay reachable so HTTPS certificate checks for `npm` and `git` still work; trustd does not serve Keychain items.
+   - Denies reads of the real home, other `/Users/*` homes, `/Volumes`, `/Library/Keychains`, `~/Library/Keychains`, and other processes' `/var/folders` temp directories.
+   - Denies writes everywhere except the worktree, its git directory, the private home, the package cache, the private `TMPDIR`, and `/dev`.
+   - Re-allows read-only access to toolchain directories on `PATH` that live under the home (nvm, fnm, volta, asdf) so `npm test` can run.
+   - Denies executing `/usr/bin/security`, `osascript`, `open`, `pbcopy`, `pbpaste`, and `git-credential-osxkeychain`, and denies Apple Events and pasteboard lookups.
+
+   If `sandbox-exec` fails to start, `auto` falls back to the isolated HOME and prints a one-time warning that includes the failure. `strict` refuses to start the agent instead of falling back.
 
    `read`, `edit`, and `write` run in the shepherd process, so the OS sandbox does not wrap them. In `auto` and `strict` they are limited to the conversation worktree.
 
@@ -61,12 +73,14 @@ The bash denylist stays **defense in depth**. It blocks direct `git push`, destr
 - **Network exfiltration.** The sandbox allows outbound network. A script can send the repository, and anything else visible inside the sandbox, to a remote host.
 - **The repository `.git` directory.** Git needs it, so it is mounted read-write. Remote URLs stored there are visible to the agent.
 - **`/etc` on Linux** is mounted read-only (DNS, CA certificates, passwd). Do not keep secrets only in `/etc`.
-- **macOS `sandbox-exec`** hides the real home, not the rest of the disk. Host temp outside the home (for example `/var/folders`) stays readable. Apple has deprecated `sandbox-exec`; it is still the practical profile mechanism on macOS.
+- **macOS Keychain services we did not name.** The profile blocks the known SecurityServer, securityd, secd, and `com.apple.security.*` lookups. A future mach service that returns Keychain items under another name would not be covered until it is added. `trustd` remains available for TLS.
+- **macOS system areas outside the denies.** Reads of `/usr`, `/opt`, `/Applications`, `/System`, and `/Library` (except `/Library/Keychains`) stay allowed so toolchains and TLS roots work. Writes there are denied.
+- **`sandbox-exec` is deprecated** by Apple and still functional on current macOS. `strict` will not run the agent when a profile cannot be applied. `auto` warns and uses the isolated HOME only.
 - **Toolchain directories on `PATH` under your home** (nvm, fnm, volta, asdf) are mounted read-only so `npm test` works. Other files under the home stay hidden. Do not store credentials inside a toolchain prefix.
 - **The shared package cache** can be poisoned by a malicious install. It holds package contents, not your `~/.npmrc`.
 - **Private registries.** Agent builds do not receive `NPM_TOKEN`, `GH_TOKEN`, or `~/.npmrc`. Fetches that need those credentials fail.
 - **Script-level denylist bypass.** `bash script.sh` can still run local git mutations such as `git reset --hard`. Credentialed operations (`git push`, `gh pr merge`) fail closed without tokens.
-- **`sandbox = "off"`** and the **`auto` fallback** when `bwrap` or `sandbox-exec` is missing or cannot start (user namespaces disabled, for example). Install bubblewrap on Linux (`apt install bubblewrap`, `brew install bubblewrap`) or set `sandbox = "strict"` to refuse unsandboxed runs. `doctor` reports the mode that is actually in effect.
+- **`sandbox = "off"`** and the **`auto` fallback** when the OS sandbox cannot start (bubblewrap missing or user namespaces disabled on Linux; `sandbox-exec` failing on macOS). That fallback does not block absolute-path reads or, on macOS, the login Keychain. Install bubblewrap on Linux (`apt install bubblewrap`, `brew install bubblewrap`). On macOS the binary is already present; a start failure is reported by `doctor` and at startup. Set `sandbox = "strict"` to refuse unsandboxed runs.
 
 ## Install & Quick Start
 
@@ -75,7 +89,7 @@ The bash denylist stays **defense in depth**. It blocks direct `git push`, destr
 - **Git** and authenticated **GitHub CLI** (`gh auth status`)
 - **Node.js 24+** (installed automatically by Homebrew)
 - **LLM credentials** via an env var (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`) or `~/.pi/agent/`
-- **Optional OS sandbox:** [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) on Linux, or `sandbox-exec` on macOS (present by default). Without one, `sandbox = "auto"` isolates `HOME` and warns once.
+- **OS sandbox:** [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) on Linux. macOS uses `sandbox-exec`, which ships with the OS (Apple has deprecated it; it still applies the profile). If it cannot start, `sandbox = "auto"` isolates `HOME` and warns once.
 
 ### Install via Homebrew (macOS / Linux)
 

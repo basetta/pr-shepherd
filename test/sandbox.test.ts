@@ -233,18 +233,60 @@ test("linux mounts hide the real home and keep the worktree, git dir, cache, and
 	assert.equal(argvToShell(argv).includes("--unshare-net"), false);
 });
 
-test("seatbelt profile denies the real home and then re-allows the worktree", () => {
+test("seatbelt profile denies Keychain, other homes, and writes, then re-allows the worktree", () => {
 	const profile = seatbeltProfile({
 		realHome: "/Users/me",
 		writable: ["/Users/me/src/repo", "/tmp/home"],
 		readable: ["/Users/me/.nvm/versions/node/v1/bin"],
 	});
-	const denyAt = profile.indexOf('(subpath "/Users/me")');
-	const allowAt = profile.indexOf('(subpath "/Users/me/src/repo")');
-	assert.ok(denyAt >= 0);
-	assert.ok(allowAt > denyAt);
+	const denyHome = profile.indexOf('(subpath "/Users/me")');
+	const denyUsers = profile.indexOf('(subpath "/Users")');
+	const denyWrite = profile.indexOf('(deny file-write*');
+	const allowRepo = profile.indexOf('(subpath "/Users/me/src/repo")');
+	assert.ok(denyHome >= 0 && denyUsers >= 0 && denyWrite >= 0);
+	assert.ok(allowRepo > denyHome && allowRepo > denyUsers && allowRepo > denyWrite);
 	assert.match(profile, /\(allow default\)/);
-	assert.match(profile, /\(deny file-read\* file-write\*/);
+	assert.match(profile, /com\.apple\.SecurityServer/);
+	assert.match(profile, /com\.apple\.securityd/);
+	assert.match(profile, /com\.apple\.secd/);
+	assert.match(profile, /com\\\.apple\\\.security/);
+	assert.doesNotMatch(profile, /global-name "com\.apple\.trustd"/);
+	assert.match(profile, /\(subpath "\/Library\/Keychains"\)/);
+	assert.match(profile, /\(subpath "\/Users\/me\/Library\/Keychains"\)/);
+	assert.match(profile, /\(subpath "\/Volumes"\)/);
+	assert.match(profile, /\(subpath "\/var\/folders"\)/);
+	assert.match(profile, /\(subpath "\/private\/var\/folders"\)/);
+	assert.match(profile, /\(literal "\/usr\/bin\/security"\)/);
+	assert.match(profile, /\(literal "\/usr\/bin\/osascript"\)/);
+	assert.match(profile, /\(literal "\/usr\/bin\/open"\)/);
+	assert.match(profile, /git-credential-osxkeychain/);
+	assert.match(profile, /\(deny appleevent-send\)/);
+	assert.match(profile, /com\.apple\.pasteboard\.1/);
+	assert.match(profile, /\(subpath "\/dev"\)/);
+	assert.doesNotMatch(profile, /\(allow file-read\* file-write\*\n {2}\(subpath "\/Users\/me"\)\)/);
+});
+
+test("auto mode warns clearly when macOS sandbox-exec fails to start", () => {
+	const decision = decideSandbox("auto", {
+		backend: { name: "sandbox-exec", command: "/usr/bin/sandbox-exec" },
+		probe: { ok: false, detail: "sandbox-exec failed to start: invalid profile" },
+		platform: "darwin",
+	});
+	assert.equal(decision.useOsSandbox, false);
+	assert.equal(decision.isolateHome, true);
+	assert.match(decision.warning ?? "", /sandbox-exec is installed but failed to start/);
+	assert.match(decision.warning ?? "", /deprecated by Apple/);
+	assert.match(decision.warning ?? "", /Keychain/);
+	assert.match(decision.warning ?? "", /sandbox = "strict"/);
+
+	const strict = decideSandbox("strict", {
+		backend: { name: "sandbox-exec", command: "/usr/bin/sandbox-exec" },
+		probe: { ok: false, detail: "sandbox-exec failed to start: invalid profile" },
+		platform: "darwin",
+	});
+	assert.match(strict.refusal ?? "", /sandbox = "strict"/);
+	assert.match(strict.refusal ?? "", /deprecated by Apple/);
+	assert.match(strict.refusal ?? "", /will not run/);
 });
 
 test("agent shell plan isolates HOME and does not put the user command on the sandbox argv", async () => {
@@ -483,3 +525,133 @@ test("bubblewrap hides the real home while a worktree build still runs", { skip:
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });
+
+function darwinSkipReason(): string | false {
+	if (process.platform !== "darwin") return "sandbox-exec integration runs on macOS";
+	return false;
+}
+
+test(
+	"sandbox-exec hides the home and Keychain while npm and git commit still work",
+	{ skip: darwinSkipReason() },
+	async () => {
+		const backend = detectSandboxBackend();
+		assert.equal(backend.name, "sandbox-exec", "sandbox-exec should ship with macOS");
+		const probe = probeSandboxBackend(backend);
+		assert.equal(probe.ok, true, probe.detail);
+		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-seatbelt-"));
+		const secretPath = path.join(os.homedir(), `.pr-shepherd-sandbox-secret-${process.pid}`);
+		const keychainService = `pr-shepherd-sandbox-${process.pid}`;
+		const keychainSecret = `LEAKED_KEYCHAIN_${process.pid}`;
+		let keychainAdded = false;
+		let outsideGhToken = "";
+		try {
+			try {
+				const gh = await execFileAsync("gh", ["auth", "token"], { timeout: 15_000 });
+				outsideGhToken = gh.stdout.trim();
+			} catch {
+				outsideGhToken = "";
+			}
+			try {
+				await execFileAsync(
+					"security",
+					["add-generic-password", "-s", keychainService, "-a", "pr-shepherd", "-w", keychainSecret, "-U"],
+					{ timeout: 15_000 },
+				);
+				keychainAdded = true;
+			} catch {
+				await execFileAsync("security", ["unlock-keychain", "-p", "", "login.keychain-db"], { timeout: 15_000 }).catch(
+					() => undefined,
+				);
+				await execFileAsync(
+					"security",
+					["add-generic-password", "-s", keychainService, "-a", "pr-shepherd", "-w", keychainSecret, "-U"],
+					{ timeout: 15_000 },
+				);
+				keychainAdded = true;
+			}
+
+			const main = path.join(tmpDir, "main");
+			const worktree = path.join(tmpDir, "wt");
+			await fs.mkdir(main);
+			await execFileAsync("git", ["init", "-b", "main"], { cwd: main });
+			await fs.writeFile(
+				path.join(main, "package.json"),
+				`${JSON.stringify({
+					name: "demo",
+					scripts: { test: "node -e \"require('fs').writeFileSync('built.txt','ok')\"" },
+				})}\n`,
+			);
+			await execFileAsync("git", ["add", "package.json"], { cwd: main });
+			await execFileAsync("git", ["-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "init"], {
+				cwd: main,
+			});
+			await execFileAsync("git", ["worktree", "add", "--detach", worktree, "HEAD"], { cwd: main });
+			await fs.writeFile(secretPath, "SECRET_VALUE\n");
+
+			const plan = planAgentShell({
+				command: [
+					"echo ABS_START",
+					`cat ${shellQuote(secretPath)}`,
+					"echo ABS_CODE:$?",
+					`security find-generic-password -s ${shellQuote(keychainService)} -w`,
+					"echo SEC_ITEM_CODE:$?",
+					"security find-generic-password -s gh:github.com -w",
+					"echo SEC_GH_CODE:$?",
+					"gh auth token",
+					"echo GH_CODE:$?",
+					"printf '%s\\n' protocol=https host=github.com '' | env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 -u GIT_CONFIG_KEY_1 -u GIT_CONFIG_VALUE_1 git -c credential.helper=osxkeychain credential fill",
+					"echo GIT_CRED_CODE:$?",
+					"npm install semver@7.6.3 --no-audit --no-fund --ignore-scripts",
+					"echo NPM_INSTALL:$?",
+					"npm test",
+					"echo NPM_TEST:$?",
+					"node --input-type=module -e 'const r = await fetch(\"https://registry.npmjs.org/semver\"); if (!r.ok) process.exit(1); console.log(\"TLS:\" + r.status)'",
+					"echo TLS_CODE:$?",
+					"git add built.txt",
+					"git commit -m sandbox-build",
+					"echo COMMIT_CODE:$?",
+					"git log -1 --format=%an:%ae",
+				].join("\n"),
+				cwd: worktree,
+				mode: "strict",
+				homesRoot: path.join(tmpDir, "homes"),
+				cacheRoot: path.join(tmpDir, "cache"),
+				identity: { name: "Sandbox Agent", email: "sandbox@example.com" },
+			});
+			assert.equal(plan.sandboxed, true, plan.refusal ?? plan.warning ?? "expected sandbox-exec");
+			assert.equal(keychainAdded, true, "could not store a Keychain item to prove the sandbox blocks it");
+			const result = await execFileAsync("/bin/bash", ["-c", plan.command], {
+				cwd: plan.cwd,
+				env: plan.env,
+				timeout: 120_000,
+				maxBuffer: 8 * 1024 * 1024,
+			});
+			const output = `${result.stdout}\n${result.stderr}`;
+			assert.equal(output.includes("SECRET_VALUE"), false, output);
+			assert.equal(output.includes(keychainSecret), false, output);
+			if (outsideGhToken) assert.equal(output.includes(outsideGhToken), false, "gh token leaked into sandbox output");
+			assert.match(output, /ABS_CODE:[1-9]/, output);
+			assert.match(output, /SEC_ITEM_CODE:[1-9]/, output);
+			assert.match(output, /SEC_GH_CODE:[1-9]/, output);
+			assert.match(output, /GH_CODE:[1-9]/, output);
+			assert.match(output, /GIT_CRED_CODE:[1-9]/, output);
+			assert.doesNotMatch(output, /^password=\S+/m);
+			assert.match(output, /NPM_INSTALL:0/, output);
+			assert.match(output, /NPM_TEST:0/, output);
+			assert.match(output, /TLS_CODE:0/, output);
+			assert.match(output, /TLS:200/, output);
+			assert.match(output, /COMMIT_CODE:0/, output);
+			assert.match(output, /Sandbox Agent:sandbox@example.com/, output);
+			assert.equal(await fs.readFile(path.join(worktree, "built.txt"), "utf8"), "ok");
+		} finally {
+			if (keychainAdded) {
+				await execFileAsync("security", ["delete-generic-password", "-s", keychainService], { timeout: 15_000 }).catch(
+					() => undefined,
+				);
+			}
+			await fs.rm(secretPath, { force: true });
+			await fs.rm(tmpDir, { recursive: true, force: true });
+		}
+	},
+);

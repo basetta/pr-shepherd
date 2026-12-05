@@ -11,6 +11,7 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 ### Added
 
 - **security:** Run agent bash in an isolated HOME and, when available, an OS sandbox (bubblewrap on Linux, sandbox-exec on macOS) so scripts and absolute paths cannot read credentials on disk.
+- **security:** On macOS, deny Keychain mach services, other users' homes, foreign temp directories, and writes outside the worktree. `sandbox-exec` is deprecated by Apple and still required for strict mode.
 
 ## [0.10.1] - 2026-12-04
 
