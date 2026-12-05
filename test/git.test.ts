@@ -345,6 +345,32 @@ test("runCmd enforces subprocess timeouts and honors AbortSignal", async () => {
 		/aborted/,
 	);
 });
+
+test("runCmd preserves multi-byte UTF-8 split across stdout and stderr chunks", async () => {
+	const text = "café 😀 あ";
+	const script = `
+		const fs = require("node:fs");
+		const sab = new SharedArrayBuffer(4);
+		const ia = new Int32Array(sab);
+		const buf = Buffer.from(${JSON.stringify(text)}, "utf8");
+		for (const byte of buf) {
+			fs.writeSync(1, Buffer.from([byte]));
+			Atomics.wait(ia, 0, 0, 15);
+		}
+		fs.writeSync(1, Buffer.from("\\n"));
+		for (const byte of buf) {
+			fs.writeSync(2, Buffer.from([byte]));
+			Atomics.wait(ia, 0, 0, 15);
+		}
+	`;
+	const res = await runCmd(process.execPath, ["-e", script], process.cwd(), { timeoutMs: 15_000 });
+	assert.equal(res.exitCode, 0);
+	assert.equal(res.stdout, `${text}\n`);
+	assert.equal(res.stderr, text);
+	assert.equal(res.stdout.includes("\uFFFD"), false);
+	assert.equal(res.stderr.includes("\uFFFD"), false);
+});
+
 test("checkBlockedBashCommand blocks direct/wrapped git push and mutating gh commands while allowing safe reads", () => {
 	// Direct & wrapped git push -> blocked
 	assert.equal(isDirectGitPushCommand("git push origin main"), true);

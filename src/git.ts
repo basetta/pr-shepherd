@@ -1,6 +1,7 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import { fenceUntrusted } from "./untrusted.ts";
 import type {
@@ -447,6 +448,10 @@ export async function runCmd(
 			let timedOut = false;
 			let aborted = false;
 			let overflowed = false;
+			// Decode incrementally so a code point split across two `data` chunks
+			// is not replaced with U+FFFD. Byte accounting stays on the raw buffers.
+			const stdoutDecoder = new StringDecoder("utf8");
+			const stderrDecoder = new StringDecoder("utf8");
 
 			const cleanup = () => {
 				clearTimeout(timer);
@@ -487,7 +492,7 @@ export async function runCmd(
 					finish(new Error(`${file} ${args.join(" ")} exceeded maxBuffer (${maxBuffer} bytes)`));
 					return;
 				}
-				stdout += chunk.toString("utf8");
+				stdout += stdoutDecoder.write(chunk);
 			});
 			child.stderr.on("data", (chunk: Buffer) => {
 				stderrBytes += chunk.length;
@@ -497,13 +502,15 @@ export async function runCmd(
 					finish(new Error(`${file} ${args.join(" ")} exceeded maxBuffer (${maxBuffer} bytes)`));
 					return;
 				}
-				stderr += chunk.toString("utf8");
+				stderr += stderrDecoder.write(chunk);
 			});
 			child.on("error", (err) => {
 				finish(new Error(`${file} ${args.join(" ")} failed: ${err.message}`));
 			});
 			child.on("close", (code) => {
 				if (timedOut || aborted || overflowed) return;
+				stdout += stdoutDecoder.end();
+				stderr += stderrDecoder.end();
 				const exitCode = typeof code === "number" ? code : 1;
 				if (exitCode === 0 || options?.allowExitCodes?.includes(exitCode)) {
 					finish(undefined, { stdout, stderr, exitCode });
