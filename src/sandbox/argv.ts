@@ -85,9 +85,22 @@ export function sbxAllowArgv(name: string, hosts: readonly string[]): string[] {
 	return ["--no-input", "policy", "allow", "network", "--sandbox", name, "--protocol", "tcp,udp", hosts.join(",")];
 }
 
-export function sbxExecArgv(name: string, workdir: string, command: readonly string[], interactive = false): string[] {
+/**
+ * `sbx exec` without `--workdir` starts in the primary workspace.
+ * Clone mode's primary workspace is the private in-VM clone, not `/` and not the
+ * read-only host mount at `/run/sandbox/source`.
+ * https://docs.docker.com/ai/sandboxes/usage/
+ * https://docs.docker.com/ai/sandboxes/security/isolation/
+ */
+export function sbxExecArgv(
+	name: string,
+	workdir: string | undefined,
+	command: readonly string[],
+	interactive = false,
+): string[] {
 	const args = ["--no-input", "exec", "--no-progress"];
 	if (interactive) args.push("-i");
-	args.push("-w", workdir, name, ...command);
+	if (workdir) args.push("-w", workdir);
+	args.push(name, ...command);
 	return args;
 }
