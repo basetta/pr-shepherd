@@ -2077,6 +2077,7 @@ export class PrShepherd {
 				const prDraft = Boolean(callArgs.draft);
 				const ownerRepo = repoRunState?.ownerRepo || "";
 				const runId = repoRunState?.id || String(record.conversationId);
+				const patchNote = this.#sandbox?.snapshotDescription(matchingSignal.key);
 				const summaryLines = [
 					`Repository: ${ownerRepo || "(unknown)"}`,
 					`Branch: ${branchName} -> ${baseBranch}${prDraft ? " (draft)" : ""}`,
@@ -2084,6 +2085,7 @@ export class PrShepherd {
 					`Commit message: ${commitMessage}`,
 					"",
 					callArgs.body ?? "(no PR description provided)",
+					...(patchNote ? ["", patchNote] : []),
 				];
 				approvals.push({
 					kind,
@@ -2126,12 +2128,14 @@ export class PrShepherd {
 				if (warnings.length > 0) {
 					warnings.push("");
 				}
+				const patchNote = this.#sandbox?.snapshotDescription(matchingSignal.key);
 				const body = [
 					...warnings,
 					`Target branch: origin/${headRef ?? "(unknown)"}${forceWithLease ? " (force-with-lease)" : ""}`,
 					`Commit message: ${commitMessage}`,
 					"",
 					summary,
+					...(patchNote ? ["", patchNote] : []),
 				].join("\n");
 
 				approvals.push({

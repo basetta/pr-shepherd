@@ -4,7 +4,7 @@ import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema"
 import type { GitHubAdapter } from "../git.ts";
 import type { SandboxExecResult } from "../sandbox/manager.ts";
 import { buildAgentBashEnv } from "./bash-env.ts";
-import { resolveConversationSandbox } from "./sandbox-bind.ts";
+import { freezeSandboxApproval, resolveConversationSandbox } from "./sandbox-bind.ts";
 import {
 	approvalSignalKey,
 	PostReviewApproval,
@@ -426,20 +426,41 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 			if (!state?.worktreePath || !state.headRef) {
 				return { output: [{ type: "text", text: "This conversation is not bound to a PR worktree." }], isError: true };
 			}
-			const sigKey = approvalSignalKey(args as JsonObject);
+			let sigKey = approvalSignalKey(args as JsonObject);
+			let frozenPatch: Awaited<ReturnType<typeof freezeSandboxApproval>>["snapshot"];
+			if (options.sandbox?.mode === "sbx") {
+				try {
+					const frozen = await freezeSandboxApproval(options.sandbox, api, context, args as JsonObject, {
+						headRef: state.headRef,
+						remote: "origin",
+					});
+					sigKey = frozen.key;
+					frozenPatch = frozen.snapshot;
+				} catch (err) {
+					const message = err instanceof Error ? err.message : "Could not freeze the sandbox patch.";
+					return { output: [{ type: "text", text: message }], isError: true };
+				}
+			}
 			const sigState = await api.readSignal(PushChangesApproval, sigKey, context);
 			const sigVal = sigState?.kind === "value" ? sigState.value : undefined;
 			const finalCommitMessage = sigVal?.overrideCommitMessage?.trim() || args.commitMessage;
-
-			if (options.sandbox?.mode === "sbx") {
-				const target = await resolveConversationSandbox(options.sandbox, api, context);
-				if (target) {
-					try {
-						await options.sandbox.materializeTrusted(target);
-					} catch (err) {
-						const message = err instanceof Error ? err.message : "Could not export the sandbox diff.";
-						return { output: [{ type: "text", text: message }], isError: true };
-					}
+			if (frozenPatch && (sigState?.kind !== "value" || !sigState.value.allow)) {
+				return {
+					output: [
+						{
+							type: "text",
+							text: "The sandbox diff no longer matches the approved patch, or the base moved. Request approval again. The new sandbox contents were not published.",
+						},
+					],
+					isError: true,
+				};
+			}
+			if (frozenPatch) {
+				try {
+					await options.sandbox?.publishFrozen(frozenPatch);
+				} catch (err) {
+					const message = err instanceof Error ? err.message : "Could not publish the approved patch.";
+					return { output: [{ type: "text", text: message }], isError: true };
 				}
 			}
 

@@ -65,7 +65,9 @@ function assertLogClean(records: { argv: string[]; sawSecret: boolean }[]): void
 		throw new Error("sbx process environment contained a credential variable");
 	}
 	for (const record of records) {
-		if (record.argv.some((arg) => arg === "secret" || arg.includes(CREDENTIAL_MARKER))) {
+			const secretAt = record.argv.indexOf("secret");
+		const secretSub = secretAt >= 0 ? record.argv[secretAt + 1] : undefined;
+		if ((secretAt >= 0 && secretSub !== "ls") || record.argv.some((arg) => arg.includes(CREDENTIAL_MARKER))) {
 			throw new Error("sbx argv contained a secret command or credential marker");
 		}
 	}
@@ -202,6 +204,19 @@ test("fake sbx routes lifecycle, exec, network opt-in, and refuses a leaked env"
 		assert.match(flat, /exec .* bash -lc echo hi/);
 		assert.match(flat, /--clone/);
 		assert.match(flat, / tee /);
+		assert.equal(manager.workdir(target.id), "/home/agent/workspace");
+		const pwdArgv = records.filter((record) => record.argv.includes("pwd"));
+		assert.ok(pwdArgv.length > 0);
+		for (const record of pwdArgv) {
+			const workdirFlag = record.argv.indexOf("-w");
+			assert.equal(workdirFlag, -1, "pwd must use sbx's default workspace, not --workdir /");
+		}
+		assert.ok(
+			records.some(
+				(record) =>
+					record.argv.includes("--show-toplevel") && record.argv[record.argv.indexOf("-w") + 1] === "/home/agent/workspace",
+			),
+		);
 		assert.equal(notices.length, 0);
 		assert.equal(
 			await fs.access(path.join(stateDir, "pr-shepherd-stale")).then(
@@ -261,6 +276,133 @@ test("fake sbx routes lifecycle, exec, network opt-in, and refuses a leaked env"
 				return true;
 			},
 		);
+		await manager.shutdown();
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("guest HEAD mismatch and credential checks fail closed", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-failclosed-"));
+	try {
+		const { repoPath } = await createTempGitRepo(root);
+		const cases: { env: Record<string, string>; pattern: RegExp }[] = [
+			{ env: { SBX_HEAD_MISMATCH: "1" }, pattern: /HEAD does not match/ },
+			{ env: { SBX_SSH_FORWARDING: "true" }, pattern: /ssh.agentForwardingEnabled is not false/ },
+			{ env: { SBX_SETTINGS_FAIL: "1" }, pattern: /Cannot read sbx setting/ },
+			{ env: { SBX_SSH_SOCKET: "/tmp/ssh-agent.sock" }, pattern: /ssh.agentSocketPath is set/ },
+			{ env: { SBX_LIST_NONEMPTY: "1" }, pattern: /stored secrets/ },
+			{ env: { SBX_LIST_FAIL: "1" }, pattern: /Cannot list sbx secrets/ },
+			{ env: { SBX_PRINTENV_EXIT: "1" }, pattern: /printenv inside the sandbox failed/ },
+			{ env: { SBX_PRINTENV_RAW: "this is not an env\n" }, pattern: /not parseable/ },
+			{ env: { SBX_VM_SSH_SOCK: "1" }, pattern: /SSH_AUTH_SOCK is set/ },
+			{ env: { SBX_SSH_ADD_OK: "1" }, pattern: /ssh-add listed keys/ },
+			{ env: { SBX_AGENT_SOCKET: "1" }, pattern: /SSH agent socket/ },
+			{ env: { SBX_GIT_HELPER: "1" }, pattern: /Git credential configuration/ },
+			{ env: { SBX_DOCKER_CREDS: "1" }, pattern: /Docker credential helper/ },
+		];
+		for (const [index, item] of cases.entries()) {
+			const dir = path.join(root, `case-${index}`);
+			await fs.mkdir(dir, { recursive: true });
+			const fake = await makeFakeSbx(dir);
+			const manager = new SandboxManager({
+				mode: "sbx",
+				network: "deny",
+				clonesDir: path.join(dir, "clones"),
+				env: { ...childEnv(dir, fake.binDir, fake.logPath, fake.stateDir), ...item.env },
+			});
+			let rejected = false;
+			try {
+				await manager.ensure(
+					{
+						id: `pr:acme/demo#${index}`,
+						owner: "acme",
+						repo: "demo",
+						prNumber: index + 20,
+						trustedWorktree: repoPath,
+						network: "deny",
+						extraAllow: [],
+					},
+					"rw",
+				);
+			} catch (err) {
+				rejected = true;
+				const message = err instanceof Error ? err.message : String(err);
+				assertNoMarker(message, "fail-closed error");
+				if (!item.pattern.test(message)) {
+					throw new Error(`case ${index} (${item.pattern}) rejected with an unexpected message`);
+				}
+			}
+			if (!rejected) throw new Error(`case ${index} (${item.pattern}) did not fail closed`);
+		}
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("approved patch bytes stay frozen when the sandbox diff changes or the base moves", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-freeze-"));
+	try {
+		const { repoPath } = await createTempGitRepo(root);
+		const { binDir, logPath, stateDir } = await makeFakeSbx(root);
+		const home = path.join(root, "home");
+		await fs.mkdir(home, { recursive: true });
+		const authPath = path.join(repoPath, "auth.ts");
+		const original = await fs.readFile(authPath, "utf8");
+		await fs.writeFile(authPath, original.replace(" || role === 'debug'", ""));
+		const diffA = spawnSync("git", ["diff", "--binary"], { cwd: repoPath, encoding: "utf8" }).stdout;
+		spawnSync("git", ["checkout", "--", "auth.ts"], { cwd: repoPath });
+		const diffFile = path.join(root, "canned.diff");
+		await fs.writeFile(diffFile, diffA);
+		const env = {
+			...childEnv(root, binDir, logPath, stateDir),
+			SBX_CANNED_DIFF: diffFile,
+			GIT_AUTHOR_NAME: "Test",
+			GIT_AUTHOR_EMAIL: "t@example.com",
+			GIT_COMMITTER_NAME: "Test",
+			GIT_COMMITTER_EMAIL: "t@example.com",
+		};
+		const manager = new SandboxManager({
+			mode: "sbx",
+			network: "deny",
+			clonesDir: path.join(root, "clones"),
+			env,
+		});
+		const target = {
+			id: "pr:acme/demo#11",
+			owner: "acme",
+			repo: "demo",
+			prNumber: 11,
+			trustedWorktree: repoPath,
+			network: "deny" as const,
+			extraAllow: [],
+		};
+		await manager.enableWrites(target);
+		const snapshot = await manager.freezePublishSnapshot(target, {
+			headRef: "feat/fix-auth",
+			remote: "origin",
+			toolArgs: { commitMessage: "drop debug" },
+		});
+		assert.ok(snapshot);
+		await fs.writeFile(diffFile, "diff --git a/other b/other\n--- a/other\n+++ b/other\n@@ -1 +1 @@\n-a\n+b\n");
+		const published = await manager.publishFrozen(snapshot!);
+		assert.equal(published.applied, true);
+		const body = await fs.readFile(authPath, "utf8");
+		assert.equal(body.includes("debug"), false);
+		assert.equal(body.includes("other"), false);
+		const description = manager.snapshotDescription(snapshot!.approvalKey) ?? "";
+		assert.match(description, new RegExp(snapshot!.digest));
+		assert.match(description, /feat\/fix-auth/);
+		await fs.writeFile(snapshot!.patchPath, `${diffA}\n# tampered\n`);
+		await assert.rejects(() => manager.publishFrozen(snapshot!), /digest mismatch/);
+		await fs.writeFile(snapshot!.patchPath, diffA);
+		await fs.writeFile(path.join(repoPath, "note.txt"), "later\n");
+		spawnSync("git", ["add", "note.txt"], { cwd: repoPath });
+		spawnSync("git", ["-c", "core.hooksPath=/dev/null", "commit", "--no-verify", "-m", "move base"], {
+			cwd: repoPath,
+			env,
+		});
+		await assert.rejects(() => manager.publishFrozen(snapshot!), /HEAD .* moved/);
 		await manager.shutdown();
 	} finally {
 		await fs.rm(root, { recursive: true, force: true });

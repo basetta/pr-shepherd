@@ -16,7 +16,7 @@ import {
 	RepoRunDoc,
 } from "../state.ts";
 import { buildAgentBashEnv } from "./bash-env.ts";
-import { resolveConversationSandbox } from "./sandbox-bind.ts";
+import { freezeSandboxApproval, resolveConversationSandbox } from "./sandbox-bind.ts";
 import { checkBudgetExceeded } from "./budget.ts";
 import { checkBlockedBashCommand } from "./guards.ts";
 import { createPollerTask } from "./poller.ts";
@@ -214,13 +214,29 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 							return { block: "Cannot push changes from a forked side-investigation conversation." };
 						}
 
-						const key = approvalSignalKey(call.arguments as JsonObject);
+						let key: string;
+						let patchDetail = "";
+						try {
+							const frozen = await freezeSandboxApproval(
+								options.sandbox,
+								api,
+								context,
+								call.arguments as JsonObject,
+								{ headRef: pr.headRef, remote: "origin" },
+							);
+							key = frozen.key;
+							patchDetail = frozen.detail ? `\n${frozen.detail}` : "";
+						} catch (err) {
+							return {
+								block: err instanceof Error ? err.message : "Could not freeze the sandbox patch for approval.",
+							};
+						}
 						const signalState = await api.readSignal(PushChangesApproval, key, context);
 						const until = await api.memo(`push.approval.until.${key}`, api.now() + options.approvalTtlMs, context);
 
 						if (signalState === undefined) {
 							options.onEvent?.(
-								`Approval required to push changes to ${pr.key} (${pr.headRef}) — run 'approvals' or press 'a' to approve`,
+								`Approval required to push changes to ${pr.key} (${pr.headRef}) — run 'approvals' or press 'a' to approve${patchDetail}`,
 							);
 							return { sleep: { signals: [PushChangesApproval.key(key)], until } };
 						}
@@ -243,17 +259,33 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 						if (!repoRun?.id || !repoRun.worktreePath) {
 							return { block: "Cannot create PR: this conversation is not bound to a repository run." };
 						}
-						const key = approvalSignalKey(call.arguments as JsonObject);
+						const branchArg =
+							typeof (call.arguments as { branchName?: unknown }).branchName === "string"
+								? (call.arguments as { branchName: string }).branchName
+								: "new-branch";
+						let key: string;
+						let patchDetail = "";
+						try {
+							const frozen = await freezeSandboxApproval(
+								options.sandbox,
+								api,
+								context,
+								call.arguments as JsonObject,
+								{ headRef: branchArg, remote: "origin" },
+							);
+							key = frozen.key;
+							patchDetail = frozen.detail ? `\n${frozen.detail}` : "";
+						} catch (err) {
+							return {
+								block: err instanceof Error ? err.message : "Could not freeze the sandbox patch for approval.",
+							};
+						}
 						const signalState = await api.readSignal(CreatePrApproval, key, context);
 						const until = await api.memo(`create-pr.approval.until.${key}`, api.now() + options.approvalTtlMs, context);
 
 						if (signalState === undefined) {
-							const branchArg =
-								typeof (call.arguments as { branchName?: unknown }).branchName === "string"
-									? (call.arguments as { branchName: string }).branchName
-									: "new-branch";
 							options.onEvent?.(
-								`Approval required to create PR on ${repoRun.ownerRepo} (${branchArg}) from run ${repoRun.id} — press 'a' to approve`,
+								`Approval required to create PR on ${repoRun.ownerRepo} (${branchArg}) from run ${repoRun.id} — press 'a' to approve${patchDetail}`,
 							);
 							return { sleep: { signals: [CreatePrApproval.key(key)], until } };
 						}
