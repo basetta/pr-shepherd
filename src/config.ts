@@ -15,6 +15,7 @@ import {
 	type PiModelConfig,
 	type PiProviderConfig,
 } from "./pi-models.ts";
+import type { SandboxNetwork } from "./sandbox/argv.ts";
 import { VALID_SKILL_SOURCES, type SkillSource } from "./skills.ts";
 
 export interface SelectableModel {
@@ -59,6 +60,8 @@ export interface RepoOverrideConfig {
 	readonly filters?: PrFilterConfig;
 	readonly reviewPrompt?: string;
 	readonly reviewPromptFile?: string;
+	readonly sandboxNetwork?: SandboxNetwork;
+	readonly sandboxNetworkAllow?: readonly string[];
 }
 
 export function resolveRepoOverride(
@@ -119,6 +122,12 @@ export interface ShepherdConfigFile {
 	readonly disabledSkills?: readonly string[];
 	readonly reviewPrompt?: string;
 	readonly reviewPromptFile?: string;
+	/** `sbx` runs agent code in Docker Sandboxes. `off` is an explicit unsandboxed opt-out. */
+	readonly sandbox?: "sbx" | "off";
+	readonly sandboxNetwork?: SandboxNetwork;
+	readonly sandboxNetworkAllow?: readonly string[];
+	readonly sandboxAgent?: string;
+	readonly sandboxTemplate?: string;
 }
 
 export type ConfigValueSource = "cli" | "env" | "config.toml" | "pi" | "sqlite (persisted override)" | "auto";
@@ -161,6 +170,12 @@ export interface ShepherdConfig {
 	readonly enabledSkills?: readonly string[];
 	readonly disabledSkills?: readonly string[];
 	readonly piAgentDir?: string;
+	/** Resolved by the CLI. Omitted by in-process callers that should keep host tools. */
+	readonly sandbox?: "sbx" | "off";
+	readonly sandboxNetwork?: SandboxNetwork;
+	readonly sandboxNetworkAllow?: readonly string[];
+	readonly sandboxAgent?: string;
+	readonly sandboxTemplate?: string;
 }
 
 export interface ProviderDetection {
@@ -202,9 +217,7 @@ export function createConfiguredModels(options?: {
 			: [];
 
 	const mergedLoadedProviders = [...new Set([...basePiConfig.loadedProviders, ...configProviders])];
-	const mergedEnabledModels = [
-		...new Set([...(options?.extraEnabledModels ?? []), ...basePiConfig.enabledModels]),
-	];
+	const mergedEnabledModels = [...new Set([...(options?.extraEnabledModels ?? []), ...basePiConfig.enabledModels])];
 
 	const piConfig: LoadedPiConfig = {
 		...basePiConfig,
@@ -516,12 +529,7 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		review?.max_concurrent_reviews,
 		review?.maxConcurrentReviews,
 	);
-	const maxOpenPrs = pickNumber(
-		raw.max_open_prs,
-		raw.maxOpenPrs,
-		poller?.max_open_prs,
-		poller?.maxOpenPrs,
-	);
+	const maxOpenPrs = pickNumber(raw.max_open_prs, raw.maxOpenPrs, poller?.max_open_prs, poller?.maxOpenPrs);
 	const maxCostPerPr = pickNumber(
 		budgetTable?.max_cost_per_pr,
 		budgetTable?.maxCostPerPr,
@@ -672,9 +680,7 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		skillsTable?.skillSources,
 	);
 	const skillSources = rawSkillSources
-		? rawSkillSources
-				.map((s) => s.trim().toLowerCase())
-				.filter((s): s is SkillSource => VALID_SKILL_SOURCES.has(s))
+		? rawSkillSources.map((s) => s.trim().toLowerCase()).filter((s): s is SkillSource => VALID_SKILL_SOURCES.has(s))
 		: undefined;
 	const enabledSkills = pickStringArray(
 		raw.enabled_skills,
@@ -689,6 +695,29 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		skillsTable?.disabled,
 		skillsTable?.disabled_skills,
 		skillsTable?.disabledSkills,
+	);
+	const sandboxTable =
+		raw.sandbox && typeof raw.sandbox === "object" && !Array.isArray(raw.sandbox)
+			? (raw.sandbox as Record<string, unknown>)
+			: undefined;
+	const sandbox = parseSandboxMode(
+		pickString(typeof raw.sandbox === "string" ? raw.sandbox : undefined, sandboxTable?.mode, sandboxTable?.sandbox),
+	);
+	const sandboxNetwork = parseSandboxNetwork(
+		pickString(raw.sandbox_network, raw.sandboxNetwork, sandboxTable?.network, sandboxTable?.sandbox_network),
+	);
+	const sandboxNetworkAllow = pickStringArray(
+		raw.sandbox_network_allow,
+		raw.sandboxNetworkAllow,
+		sandboxTable?.allow,
+		sandboxTable?.network_allow,
+	);
+	const sandboxAgent = pickString(raw.sandbox_agent, raw.sandboxAgent, sandboxTable?.agent);
+	const sandboxTemplate = pickString(
+		raw.sandbox_template,
+		raw.sandboxTemplate,
+		sandboxTable?.template,
+		sandboxTable?.image,
 	);
 	const reviewPrompt = pickString(raw.review_prompt, raw.reviewPrompt, review?.review_prompt, review?.reviewPrompt);
 	const reviewPromptFile = pickString(
@@ -724,7 +753,27 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 		...(disabledSkills !== undefined ? { disabledSkills } : {}),
 		...(reviewPrompt !== undefined ? { reviewPrompt } : {}),
 		...(reviewPromptFile !== undefined ? { reviewPromptFile } : {}),
+		...(sandbox !== undefined ? { sandbox } : {}),
+		...(sandboxNetwork !== undefined ? { sandboxNetwork } : {}),
+		...(sandboxNetworkAllow !== undefined ? { sandboxNetworkAllow } : {}),
+		...(sandboxAgent !== undefined ? { sandboxAgent } : {}),
+		...(sandboxTemplate !== undefined ? { sandboxTemplate } : {}),
 	};
+}
+
+function parseSandboxMode(value: string | undefined): "sbx" | "off" | undefined {
+	if (!value) return undefined;
+	const normalized = value.trim().toLowerCase();
+	if (normalized === "sbx" || normalized === "off") return normalized;
+	throw new Error(`Invalid sandbox mode "${value}". Expected "sbx" or "off".`);
+}
+
+function parseSandboxNetwork(value: string | undefined): SandboxNetwork | undefined {
+	if (!value) return undefined;
+	const normalized = value.trim().toLowerCase();
+	if (normalized === "deny" || normalized === "off" || normalized === "none") return "deny";
+	if (normalized === "registries") return "registries";
+	throw new Error(`Invalid sandbox network "${value}". Expected "deny" or "registries".`);
 }
 
 function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideConfig> | undefined {
@@ -762,6 +811,8 @@ function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideC
 		const defaultSkills = pickStringArray(entry.default_skills, entry.defaultSkills);
 		const reviewPrompt = pickString(entry.review_prompt, entry.reviewPrompt);
 		const reviewPromptFile = pickString(entry.review_prompt_file, entry.reviewPromptFile);
+		const sandboxNetwork = parseSandboxNetwork(pickString(entry.sandbox_network, entry.sandboxNetwork));
+		const sandboxNetworkAllow = pickStringArray(entry.sandbox_network_allow, entry.sandboxNetworkAllow);
 
 		const autoReview = pickBool(
 			filtersTable?.auto_review,
@@ -834,7 +885,9 @@ function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideC
 			defaultSkills !== undefined ||
 			filters !== undefined ||
 			reviewPrompt !== undefined ||
-			reviewPromptFile !== undefined
+			reviewPromptFile !== undefined ||
+			sandboxNetwork !== undefined ||
+			sandboxNetworkAllow !== undefined
 		) {
 			result[ownerRepoKey.trim().toLowerCase()] = {
 				...(model !== undefined ? { model } : {}),
@@ -847,6 +900,8 @@ function normalizeRepoOverridesTable(raw: unknown): Record<string, RepoOverrideC
 				...(filters !== undefined ? { filters } : {}),
 				...(reviewPrompt !== undefined ? { reviewPrompt } : {}),
 				...(reviewPromptFile !== undefined ? { reviewPromptFile } : {}),
+				...(sandboxNetwork !== undefined ? { sandboxNetwork } : {}),
+				...(sandboxNetworkAllow !== undefined ? { sandboxNetworkAllow } : {}),
 			};
 		}
 	};
@@ -898,9 +953,7 @@ export function loadConfigFile(options?: {
 		const rawText = fs.readFileSync(resolvedPath, "utf8");
 		parsed = resolvedPath.toLowerCase().endsWith(".json") ? JSON.parse(rawText) : parseToml(rawText);
 	} catch (err) {
-		throw new Error(
-			`Failed to parse config file ${resolvedPath}: ${err instanceof Error ? err.message : String(err)}`,
-		);
+		throw new Error(`Failed to parse config file ${resolvedPath}: ${err instanceof Error ? err.message : String(err)}`);
 	}
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
 		throw new Error(`Config file ${resolvedPath} must contain a TOML table.`);
@@ -962,12 +1015,8 @@ export function writeStarterConfig(
 		filters?.ignoreAuthors
 			? `ignore_authors = ${formatStrArray(filters.ignoreAuthors)}`
 			: '# ignore_authors = ["dependabot[bot]", "renovate[bot]"]',
-		filters?.includeAuthors
-			? `include_authors = ${formatStrArray(filters.includeAuthors)}`
-			: "# include_authors = []",
-		filters?.includeLabels
-			? `include_labels = ${formatStrArray(filters.includeLabels)}`
-			: "# include_labels = []",
+		filters?.includeAuthors ? `include_authors = ${formatStrArray(filters.includeAuthors)}` : "# include_authors = []",
+		filters?.includeLabels ? `include_labels = ${formatStrArray(filters.includeLabels)}` : "# include_labels = []",
 		filters?.ignoreLabels
 			? `ignore_labels = ${formatStrArray(filters.ignoreLabels)}`
 			: '# ignore_labels = ["wip", "do-not-review"]',
@@ -976,18 +1025,10 @@ export function writeStarterConfig(
 	const budgetLines = [
 		"# Optional: cost guardrails in USD (auto-reviews skip & running agents stop when exceeded)",
 		budget ? "[budget]" : "# [budget]",
-		budget?.maxCostPerPr !== undefined
-			? `max_cost_per_pr = ${budget.maxCostPerPr}`
-			: "# max_cost_per_pr = 0.50",
-		budget?.maxCostPerRun !== undefined
-			? `max_cost_per_run = ${budget.maxCostPerRun}`
-			: "# max_cost_per_run = 1.00",
-		budget?.maxDailyCost !== undefined
-			? `max_daily_cost = ${budget.maxDailyCost}`
-			: "# max_daily_cost = 2.50",
-		budget?.maxSessionCost !== undefined
-			? `max_session_cost = ${budget.maxSessionCost}`
-			: "# max_session_cost = 5.00",
+		budget?.maxCostPerPr !== undefined ? `max_cost_per_pr = ${budget.maxCostPerPr}` : "# max_cost_per_pr = 0.50",
+		budget?.maxCostPerRun !== undefined ? `max_cost_per_run = ${budget.maxCostPerRun}` : "# max_cost_per_run = 1.00",
+		budget?.maxDailyCost !== undefined ? `max_daily_cost = ${budget.maxDailyCost}` : "# max_daily_cost = 2.50",
+		budget?.maxSessionCost !== undefined ? `max_session_cost = ${budget.maxSessionCost}` : "# max_session_cost = 5.00",
 	];
 	const hasSkillsCfg = Boolean(
 		current?.skillDirs?.length ||
@@ -1024,6 +1065,13 @@ export function writeStarterConfig(
 		"# Default is false (local-only reviews). Set to true to enable approval-gated post_github_review.",
 		`post_comments = ${postComments}`,
 		"",
+		"# Agent code execution. Default sbx runs bash and file tools inside Docker Sandboxes.",
+		'# sandbox = "off" keeps unsandboxed host tools and prints a warning.',
+		'# sandbox = "sbx"',
+		'# sandbox_network = "deny"          # or "registries" to opt into package-registry egress',
+		'# sandbox_agent = "shell"',
+		'# sandbox_template = ""            # optional sbx --template image',
+		"",
 		"# Polling & review execution settings",
 		`poll_interval_ms = ${pollIntervalMs}`,
 		`approval_ttl_ms = ${approvalTtlMs}`,
@@ -1038,7 +1086,7 @@ export function writeStarterConfig(
 		modelLine,
 		thinkingLine,
 		enabledModelsBlock,
-		"# pi_agent_dir = \"~/.pi/agent\"",
+		'# pi_agent_dir = "~/.pi/agent"',
 		"",
 		"# Local git repositories to watch automatically on startup",
 		reposBlock,
@@ -1051,12 +1099,12 @@ export function writeStarterConfig(
 		"",
 		"# Optional: define custom OpenAI/Anthropic/Gemini-compatible proxy providers directly here",
 		"# [providers.my-proxy]",
-		"# base_url = \"https://llm-proxy.example.com/v1\"",
-		"# api_key = \"MY_PROXY_API_KEY\"  # env var name (checked first) or literal key",
-		"# api = \"openai-completions\"    # openai-completions | openai-responses | anthropic-messages | google-generative-ai",
+		'# base_url = "https://llm-proxy.example.com/v1"',
+		'# api_key = "MY_PROXY_API_KEY"  # env var name (checked first) or literal key',
+		'# api = "openai-completions"    # openai-completions | openai-responses | anthropic-messages | google-generative-ai',
 		"# [[providers.my-proxy.models]]",
-		"# id = \"anthropic--claude-4.6-sonnet\"",
-		"# api = \"anthropic-messages\"",
+		'# id = "anthropic--claude-4.6-sonnet"',
+		'# api = "anthropic-messages"',
 		"# reasoning = true",
 		"",
 	].join("\n");
@@ -1093,7 +1141,9 @@ export function loadShepherdRuntimeConfig(
 	const fileDir = preloadedFile.path ? path.dirname(preloadedFile.path) : cwd;
 	const filePiDir = preloadedFile.data.piAgentDir ? expandHomePath(preloadedFile.data.piAgentDir, fileDir) : undefined;
 	const effectivePiDir =
-		cliPiDir ?? (env.PI_CODING_AGENT_DIR?.trim() ? expandHomePath(env.PI_CODING_AGENT_DIR, cwd) : undefined) ?? filePiDir;
+		cliPiDir ??
+		(env.PI_CODING_AGENT_DIR?.trim() ? expandHomePath(env.PI_CODING_AGENT_DIR, cwd) : undefined) ??
+		filePiDir;
 
 	const { models, piConfig } = createConfiguredModels({
 		piAgentDir: effectivePiDir,
@@ -1222,14 +1272,17 @@ export function parseCliConfig(
 	const envNotify = parseOptionalBool(env.PR_SHEPHERD_NOTIFY);
 	let notify = envNotify ?? Boolean(file.notify);
 	let piAgentDir: string | undefined =
-		typeof file.piAgentDir === "string" && file.piAgentDir.trim() ? expandHomePath(file.piAgentDir, fileDir) : undefined;
+		typeof file.piAgentDir === "string" && file.piAgentDir.trim()
+			? expandHomePath(file.piAgentDir, fileDir)
+			: undefined;
 
 	let detection = detectModelFromEnv(env, piConfig, models);
 	let model: ModelRef = detection.model;
 	let explicitModel = Boolean(env.PR_SHEPHERD_PROVIDER?.trim() || env.PR_SHEPHERD_MODEL?.trim());
 	let modelSource: ConfigValueSource = explicitModel
 		? "env"
-		: piConfig?.defaultModel || (piConfig && piConfig.loadedProviders.length > 0 && models?.getModels(piConfig.loadedProviders[0]!)[0])
+		: piConfig?.defaultModel ||
+				(piConfig && piConfig.loadedProviders.length > 0 && models?.getModels(piConfig.loadedProviders[0]!)[0])
 			? "pi"
 			: "auto";
 
@@ -1254,6 +1307,18 @@ export function parseCliConfig(
 		explicitThinkingLevel = true;
 		thinkingLevelSource = "env";
 	}
+
+	let sandboxMode: "sbx" | "off" = file.sandbox ?? "sbx";
+	let sandboxNetwork: SandboxNetwork = file.sandboxNetwork ?? "deny";
+	const sandboxNetworkAllow = file.sandboxNetworkAllow ? [...file.sandboxNetworkAllow] : [];
+	let sandboxAgent = file.sandboxAgent;
+	let sandboxTemplate = file.sandboxTemplate;
+	const envSandbox = parseSandboxMode(env.PR_SHEPHERD_SANDBOX);
+	if (envSandbox) sandboxMode = envSandbox;
+	const envSandboxNetwork = parseSandboxNetwork(env.PR_SHEPHERD_SANDBOX_NETWORK);
+	if (envSandboxNetwork) sandboxNetwork = envSandboxNetwork;
+	if (env.PR_SHEPHERD_SBX_AGENT?.trim()) sandboxAgent = env.PR_SHEPHERD_SBX_AGENT.trim();
+	if (env.PR_SHEPHERD_SBX_TEMPLATE?.trim()) sandboxTemplate = env.PR_SHEPHERD_SBX_TEMPLATE.trim();
 
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
@@ -1341,6 +1406,20 @@ export function parseCliConfig(
 			autoReviewFilter = false;
 		} else if (arg === "--auto-review") {
 			autoReviewFilter = true;
+		} else if (arg === "--sandbox") {
+			const next = argv[++i];
+			const parsed = parseSandboxMode(next);
+			if (parsed) sandboxMode = parsed;
+		} else if (arg === "--sandbox-network") {
+			const next = argv[++i];
+			const parsed = parseSandboxNetwork(next);
+			if (parsed) sandboxNetwork = parsed;
+		} else if (arg === "--sandbox-agent") {
+			const next = argv[++i];
+			if (next?.trim()) sandboxAgent = next.trim();
+		} else if (arg === "--sandbox-template") {
+			const next = argv[++i];
+			if (next?.trim()) sandboxTemplate = next.trim();
 		}
 	}
 
@@ -1410,9 +1489,7 @@ export function parseCliConfig(
 		}
 	}
 
-	const enabledModels = [
-		...new Set([...(file.enabledModels ?? []), ...(piConfig?.enabledModels ?? [])]),
-	];
+	const enabledModels = [...new Set([...(file.enabledModels ?? []), ...(piConfig?.enabledModels ?? [])])];
 	const customProviders = piConfig?.configProviders;
 	const envSkillDirs = env.PR_SHEPHERD_SKILL_DIRS?.trim()
 		? env.PR_SHEPHERD_SKILL_DIRS.split(path.delimiter === ":" ? /[:,]/ : /[;,]/)
@@ -1461,6 +1538,11 @@ export function parseCliConfig(
 			...(file.enabledSkills && file.enabledSkills.length > 0 ? { enabledSkills: file.enabledSkills } : {}),
 			...(file.disabledSkills && file.disabledSkills.length > 0 ? { disabledSkills: file.disabledSkills } : {}),
 			piAgentDir,
+			sandbox: sandboxMode,
+			sandboxNetwork,
+			...(sandboxNetworkAllow.length > 0 ? { sandboxNetworkAllow } : {}),
+			...(sandboxAgent ? { sandboxAgent } : {}),
+			...(sandboxTemplate ? { sandboxTemplate } : {}),
 		},
 		detection,
 	};

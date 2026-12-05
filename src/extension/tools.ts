@@ -1,7 +1,10 @@
-import { defineTool, type JsonObject } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import { defineTool, type JsonObject, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { GitHubAdapter } from "../git.ts";
+import type { SandboxExecResult } from "../sandbox/manager.ts";
 import { buildAgentBashEnv } from "./bash-env.ts";
+import { freezeSandboxApproval, resolveConversationSandbox } from "./sandbox-bind.ts";
 import {
 	approvalSignalKey,
 	PostReviewApproval,
@@ -14,6 +17,20 @@ import {
 } from "../state.ts";
 import type { PrShepherdExtensionOptions } from "./types.ts";
 
+async function sandboxGit(
+	options: PrShepherdExtensionOptions,
+	api: Pick<ToolExecutionApi, "snapshot" | "conversationId">,
+	context: Context,
+	args: readonly string[],
+): Promise<SandboxExecResult | undefined> {
+	if (options.sandbox?.mode !== "sbx") return undefined;
+	const target = await resolveConversationSandbox(options.sandbox, api, context);
+	if (!target) {
+		return { stdout: "", stderr: "This conversation is not bound to a worktree.", exitCode: 1 };
+	}
+	return await options.sandbox.git(target, args, "ro");
+}
+
 export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 	const grepFilesTool = defineTool({
 		name: "grep_files",
@@ -22,16 +39,52 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 			pattern: str({ description: "Search pattern (fixed string or extended regex)" }),
 			path: opt(str({ description: "Optional subdirectory or file path within the repo" })),
 			fixedStrings: opt(
-				oneOf(["true", "false"], { description: 'Set to "true" to treat pattern as a literal string instead of regex' }),
+				oneOf(["true", "false"], {
+					description: 'Set to "true" to treat pattern as a literal string instead of regex',
+				}),
 			),
 		}),
 		replay: "safe",
 		execute: async (args, api, context) => {
+			const grepArgs = [
+				"grep",
+				"-n",
+				"-I",
+				"--max-count=20",
+				args.fixedStrings === "true" ? "-F" : "-E",
+				"--",
+				args.pattern,
+			];
+			if (args.path) grepArgs.push(args.path);
+			try {
+				const sandboxed = await sandboxGit(options, api, context, grepArgs);
+				if (sandboxed) {
+					if (sandboxed.exitCode === 1 && !sandboxed.stderr.trim()) {
+						return { output: [{ type: "text", text: "(no matches)" }] };
+					}
+					if (sandboxed.exitCode !== 0 && sandboxed.exitCode !== 1) {
+						return {
+							output: [{ type: "text", text: sandboxed.stderr.trim() || `git grep failed (${sandboxed.exitCode})` }],
+							isError: true,
+						};
+					}
+					const lines = sandboxed.stdout.trim().split("\n");
+					const clipped =
+						lines.length > 150
+							? `${lines.slice(0, 150).join("\n")}\n... (${lines.length - 150} more lines)`
+							: sandboxed.stdout.trim();
+					return { output: [{ type: "text", text: clipped || "(no matches)" }] };
+				}
+			} catch (err) {
+				return {
+					output: [{ type: "text", text: err instanceof Error ? err.message : "git grep failed" }],
+					isError: true,
+				};
+			}
 			if (!api.env) {
 				return { output: [{ type: "text", text: "No execution environment available." }], isError: true };
 			}
-			const argv = ["git", "grep", "-n", "-I", "--max-count=20", args.fixedStrings === "true" ? "-F" : "-E", "--", args.pattern];
-			if (args.path) argv.push(args.path);
+			const argv = ["git", ...grepArgs];
 			let stdout = "";
 			let stderr = "";
 			const result = await api.env.exec(
@@ -55,7 +108,10 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 				return { output: [{ type: "text", text: stderr.trim() || `git grep failed (${exitCode})` }], isError: true };
 			}
 			const lines = stdout.trim().split("\n");
-			const clipped = lines.length > 150 ? `${lines.slice(0, 150).join("\n")}\n... (${lines.length - 150} more lines)` : stdout.trim();
+			const clipped =
+				lines.length > 150
+					? `${lines.slice(0, 150).join("\n")}\n... (${lines.length - 150} more lines)`
+					: stdout.trim();
 			return { output: [{ type: "text", text: clipped || "(no matches)" }] };
 		},
 	});
@@ -68,10 +124,35 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 		}),
 		replay: "safe",
 		execute: async (args, api, context) => {
+			const listArgs = args.prefix ? ["ls-files", "--", args.prefix] : ["ls-files"];
+			try {
+				const sandboxed = await sandboxGit(options, api, context, listArgs);
+				if (sandboxed) {
+					if (sandboxed.exitCode !== 0) {
+						return {
+							output: [
+								{ type: "text", text: sandboxed.stderr.trim() || `git ls-files failed (${sandboxed.exitCode})` },
+							],
+							isError: true,
+						};
+					}
+					const files = sandboxed.stdout.trim().split("\n").filter(Boolean);
+					const clipped =
+						files.length > 250
+							? `${files.slice(0, 250).join("\n")}\n... (${files.length - 250} more files)`
+							: files.join("\n");
+					return { output: [{ type: "text", text: clipped || "(no files)" }] };
+				}
+			} catch (err) {
+				return {
+					output: [{ type: "text", text: err instanceof Error ? err.message : "git ls-files failed" }],
+					isError: true,
+				};
+			}
 			if (!api.env) {
 				return { output: [{ type: "text", text: "No execution environment available." }], isError: true };
 			}
-			const argv = args.prefix ? ["git", "ls-files", "--", args.prefix] : ["git", "ls-files"];
+			const argv = ["git", ...listArgs];
 			let stdout = "";
 			let stderr = "";
 			const result = await api.env.exec(
@@ -87,14 +168,22 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 				context,
 			);
 			if (!result.ok) {
-				return { output: [{ type: "text", text: result.error.message || "git ls-files execution error" }], isError: true };
+				return {
+					output: [{ type: "text", text: result.error.message || "git ls-files execution error" }],
+					isError: true,
+				};
 			}
 			if (result.value.exitCode !== 0) {
-				return { output: [{ type: "text", text: stderr.trim() || `git ls-files failed (${result.value.exitCode})` }], isError: true };
+				return {
+					output: [{ type: "text", text: stderr.trim() || `git ls-files failed (${result.value.exitCode})` }],
+					isError: true,
+				};
 			}
 			const files = stdout.trim().split("\n").filter(Boolean);
 			const clipped =
-				files.length > 250 ? `${files.slice(0, 250).join("\n")}\n... (${files.length - 250} more files)` : files.join("\n");
+				files.length > 250
+					? `${files.slice(0, 250).join("\n")}\n... (${files.length - 250} more files)`
+					: files.join("\n");
 			return { output: [{ type: "text", text: clipped || "(no files)" }] };
 		},
 	});
@@ -104,7 +193,9 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 		description:
 			"Get the git diff for the current PR. Defaults to incremental diff since lastReviewedSha and omits noisy lockfiles/minified/snapshot files (listing them explicitly). Pass full='true' for full base..head diff, or path='<file-or-dir>' to inspect a specific file/directory (including lockfiles).",
 		parameters: obj({
-			full: opt(oneOf(["true", "false"], { description: 'Pass "true" to fetch the full PR diff instead of incremental' })),
+			full: opt(
+				oneOf(["true", "false"], { description: 'Pass "true" to fetch the full PR diff instead of incremental' }),
+			),
 			path: opt(
 				str({
 					description:
@@ -235,7 +326,10 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 
 			return {
 				output: [
-					{ type: "text", text: `Recorded review for SHA ${updated.sha.slice(0, 8)} (${updated.openCount} open finding(s)).` },
+					{
+						type: "text",
+						text: `Recorded review for SHA ${updated.sha.slice(0, 8)} (${updated.openCount} open finding(s)).`,
+					},
 				],
 			};
 		},
@@ -290,7 +384,9 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 					...(inlineComments ? { comments: inlineComments } : {}),
 				});
 			} catch (err) {
-				options.onEvent?.(`Failed to post ${finalEvent} review on ${state.key}: ${err instanceof Error ? err.message : String(err)}`);
+				options.onEvent?.(
+					`Failed to post ${finalEvent} review on ${state.key}: ${err instanceof Error ? err.message : String(err)}`,
+				);
 				throw err;
 			}
 
@@ -310,7 +406,9 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 		description:
 			"Create a NEW commit on top of HEAD for any uncommitted edits in the PR worktree (if needed) and push HEAD to the PR's remote branch without rewriting history. Never amend existing commits by default. Set forceWithLease: true ONLY after rebasing onto main/master or when the human explicitly requested rewriting branch history. Gated by human approval: it parks until the user approves or rejects pushing the changes.",
 		parameters: obj({
-			commitMessage: str({ description: "Commit message for the new commit of uncommitted changes in the PR worktree" }),
+			commitMessage: str({
+				description: "Commit message for the new commit of uncommitted changes in the PR worktree",
+			}),
 			summary: str({
 				description:
 					"Clear markdown summary of what files were changed, why, and what build/test/lint checks were run to verify the fix",
@@ -328,10 +426,43 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 			if (!state?.worktreePath || !state.headRef) {
 				return { output: [{ type: "text", text: "This conversation is not bound to a PR worktree." }], isError: true };
 			}
-			const sigKey = approvalSignalKey(args as JsonObject);
+			let sigKey = approvalSignalKey(args as JsonObject);
+			let frozenPatch: Awaited<ReturnType<typeof freezeSandboxApproval>>["snapshot"];
+			if (options.sandbox?.mode === "sbx") {
+				try {
+					const frozen = await freezeSandboxApproval(options.sandbox, api, context, args as JsonObject, {
+						headRef: state.headRef,
+						remote: "origin",
+					});
+					sigKey = frozen.key;
+					frozenPatch = frozen.snapshot;
+				} catch (err) {
+					const message = err instanceof Error ? err.message : "Could not freeze the sandbox patch.";
+					return { output: [{ type: "text", text: message }], isError: true };
+				}
+			}
 			const sigState = await api.readSignal(PushChangesApproval, sigKey, context);
 			const sigVal = sigState?.kind === "value" ? sigState.value : undefined;
 			const finalCommitMessage = sigVal?.overrideCommitMessage?.trim() || args.commitMessage;
+			if (frozenPatch && (sigState?.kind !== "value" || !sigState.value.allow)) {
+				return {
+					output: [
+						{
+							type: "text",
+							text: "The sandbox diff no longer matches the approved patch, or the base moved. Request approval again. The new sandbox contents were not published.",
+						},
+					],
+					isError: true,
+				};
+			}
+			if (frozenPatch) {
+				try {
+					await options.sandbox?.publishFrozen(frozenPatch);
+				} catch (err) {
+					const message = err instanceof Error ? err.message : "Could not publish the approved patch.";
+					return { output: [{ type: "text", text: message }], isError: true };
+				}
+			}
 
 			let result: Awaited<ReturnType<GitHubAdapter["pushPrChanges"]>>;
 			try {
@@ -343,7 +474,9 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 					...(args.forceWithLease !== undefined ? { forceWithLease: args.forceWithLease } : {}),
 				});
 			} catch (err) {
-				options.onEvent?.(`Failed to push changes to ${state.key}: ${err instanceof Error ? err.message : String(err)}`);
+				options.onEvent?.(
+					`Failed to push changes to ${state.key}: ${err instanceof Error ? err.message : String(err)}`,
+				);
 				throw err;
 			}
 
@@ -370,6 +503,11 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 				}
 			}, context);
 
+			if (options.sandbox?.mode === "sbx") {
+				const target = await resolveConversationSandbox(options.sandbox, api, context);
+				if (target) await options.sandbox.releaseId(target.id);
+			}
+
 			options.onEvent?.(
 				`Pushed ${result.pushedSha.slice(0, 8)} to ${state.key} (${state.headRef})${usedForceLease ? " [force-with-lease]" : ""}`,
 			);
@@ -390,7 +528,10 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 			"Fetch origin and rebase the PR worktree locally onto its base branch (usually main or master) or a specified target branch WITHOUT pushing. If the rebase succeeds cleanly, run tests/checks as appropriate and call `push_pr_changes` with `forceWithLease: true` so the human can review and approve pushing.",
 		parameters: obj({
 			targetBranch: opt(
-				str({ description: "Target branch on origin to rebase onto (e.g. 'main' or 'master'). Defaults to the PR's base branch." }),
+				str({
+					description:
+						"Target branch on origin to rebase onto (e.g. 'main' or 'master'). Defaults to the PR's base branch.",
+				}),
 			),
 		}),
 		execute: async (args, api, context) => {
@@ -400,7 +541,9 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 			}
 			if (state.forkedFromPrKey) {
 				return {
-					output: [{ type: "text", text: "Cannot rebase a PR worktree from a forked side-investigation conversation." }],
+					output: [
+						{ type: "text", text: "Cannot rebase a PR worktree from a forked side-investigation conversation." },
+					],
 					isError: true,
 				};
 			}
@@ -412,6 +555,20 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 			}
 
 			const targetBranch = args.targetBranch?.trim() || state.baseRef || "main";
+			if (options.sandbox?.mode === "sbx") {
+				const target = await resolveConversationSandbox(options.sandbox, api, context);
+				if (target && (await options.sandbox.hasUnexportedWrites(target))) {
+					return {
+						output: [
+							{
+								type: "text",
+								text: "The writable sandbox has edits that are not on the trusted checkout yet. Call push_pr_changes so they can be reviewed and committed before rebasing.",
+							},
+						],
+						isError: true,
+					};
+				}
+			}
 			const result = await options.adapter.rebasePrBranch({
 				worktreePath: state.worktreePath,
 				baseRef: targetBranch,
@@ -420,6 +577,12 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 				push: false,
 			});
 
+			if (result.status === "rebased" || result.status === "up_to_date") {
+				if (options.sandbox?.mode === "sbx") {
+					const target = await resolveConversationSandbox(options.sandbox, api, context);
+					if (target) await options.sandbox.releaseId(target.id);
+				}
+			}
 			if (result.status === "rebased") {
 				options.onEvent?.(
 					`Rebased ${state.key} locally onto origin/${targetBranch} (${state.headSha.slice(0, 8)} -> ${result.headSha.slice(0, 8)})`,

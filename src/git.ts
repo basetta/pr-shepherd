@@ -2,6 +2,7 @@ import { type ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { trustedGitArgs } from "./sandbox/git-flags.ts";
 import { fenceUntrusted } from "./untrusted.ts";
 import type {
 	CiCheckBucket,
@@ -405,6 +406,19 @@ function killProcessTree(child: ChildProcess, detached: boolean): void {
 	}
 }
 
+function runTrustedGit(
+	args: readonly string[],
+	cwd: string,
+	options?: {
+		readonly maxBuffer?: number;
+		readonly allowExitCodes?: readonly number[];
+		readonly timeoutMs?: number;
+		readonly signal?: AbortSignal;
+	},
+) {
+	return runCmd("git", trustedGitArgs(args), cwd, options);
+}
+
 export function isGitRemoteAuthError(message: string): boolean {
 	return /(Permission denied \(publickey\)|Could not read from remote repository|Authentication failed|Host key verification failed|terminal prompts disabled)/i.test(
 		message,
@@ -781,8 +795,8 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 			const statusRes = await runCmd("git", ["status", "--porcelain"], worktreePath);
 			let committed = false;
 			if (statusRes.stdout.trim().length > 0) {
-				await runCmd("git", ["add", "-A"], worktreePath);
-				await runCmd("git", ["commit", "-m", commitMessage.trim() || title.trim()], worktreePath);
+				await runTrustedGit(["add", "-A"], worktreePath);
+				await runTrustedGit(["commit", "--no-verify", "-m", commitMessage.trim() || title.trim()], worktreePath);
 				committed = true;
 			}
 
@@ -791,7 +805,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 				throw new Error("No local file changes or new commits found in the repo worktree to create a PR.");
 			}
 
-			await runCmd("git", ["push", "-u", "origin", `HEAD:refs/heads/${cleanBranch}`], worktreePath);
+			await runTrustedGit(["push", "-u", "origin", `HEAD:refs/heads/${cleanBranch}`], worktreePath);
 
 			const prArgs = [
 				"pr",
@@ -1279,8 +1293,8 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 			const statusRes = await runCmd("git", ["status", "--porcelain"], worktreePath);
 			let committed = false;
 			if (statusRes.stdout.trim().length > 0) {
-				await runCmd("git", ["add", "-A"], worktreePath);
-				await runCmd("git", ["commit", "-m", commitMessage], worktreePath);
+				await runTrustedGit(["add", "-A"], worktreePath);
+				await runTrustedGit(["commit", "--no-verify", "-m", commitMessage], worktreePath);
 				committed = true;
 			}
 
@@ -1313,7 +1327,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 					: ["push", "--force-with-lease", "origin", `HEAD:refs/heads/${headRef}`]
 				: ["push", "origin", `HEAD:refs/heads/${headRef}`];
 
-			const pushRes = await runCmd("git", pushArgs, worktreePath);
+			const pushRes = await runTrustedGit(pushArgs, worktreePath);
 			const output = (
 				pushRes.stdout ||
 				pushRes.stderr ||
@@ -1432,8 +1446,7 @@ export function createCliGitHubAdapter(): GitHubAdapter {
 			}
 
 			const leaseSha = remoteHeadSha || expectedHeadSha;
-			const pushRes = await runCmd(
-				"git",
+			const pushRes = await runTrustedGit(
 				["push", `--force-with-lease=refs/heads/${headRef}:${leaseSha}`, "origin", `HEAD:refs/heads/${headRef}`],
 				worktreePath,
 			);

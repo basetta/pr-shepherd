@@ -3,6 +3,7 @@ import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ConversationId, ModelRef } from "@earendil-works/pi-durable";
 import type { BudgetConfig, PrFilterConfig } from "../config.ts";
 import type { GitHubAdapter } from "../git.ts";
+import type { SandboxManager } from "../sandbox/index.ts";
 import type { BudgetUsageSnapshot } from "./budget.ts";
 
 export interface PrShepherdExtensionOptions {
@@ -30,7 +31,14 @@ export interface PrShepherdExtensionOptions {
 	readonly reviewPrompt?: (ownerRepo?: string) => string | undefined;
 	readonly onEvent?: (message: string) => void;
 	readonly getWorkingCount?: (context: Context) => Promise<number>;
-	readonly dismissStaleApproval?: (conversationId: ConversationId, reason: string, context: Context) => Promise<boolean>;
+	readonly dismissStaleApproval?: (
+		conversationId: ConversationId,
+		reason: string,
+		context: Context,
+	) => Promise<boolean>;
+	/** Set when `sandbox` is `sbx` or `off`. Omitted means host tools (tests and embedders). */
+	readonly sandbox?: SandboxManager;
+	readonly onPrClosed?: (prKey: string) => void | Promise<void>;
 }
 
 export type PollerInput = Record<string, never>;

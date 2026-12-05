@@ -275,6 +275,7 @@ export function createPollerTask(options: PrShepherdExtensionOptions) {
 									.catch(() => {});
 							}
 							options.onEvent?.(`Removed closed/merged PR ${stale.key} (${stale.title})`);
+							await options.onPrClosed?.(stale.key);
 						}
 					}
 

@@ -34,14 +34,33 @@ Each open pull request gets its own persistent conversation thread and isolated 
 
 ## Security model
 
-PR Shepherd runs an LLM with shell access in an isolated git worktree. The real controls are:
+PR Shepherd runs an LLM that can execute commands and read files for each PR. Those operations run inside a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes) microVM (`sbx`), not on the host. The real controls are:
 
-1. **Isolated worktree.** Reviews and repo runs check out a dedicated worktree. They do not commit on the user's current branch.
-2. **Human approval gates.** Posting a review (`post_github_review`), pushing (`push_pr_changes`), and opening a PR (`create_github_pr`) park until you approve, edit, or reject. Those git and `gh` calls run in the shepherd process, which keeps GitHub and git credentials so the approved action can succeed.
-3. **Untrusted PR text.** Titles, authors, bodies, branch names, commit messages, diffs, review comments, and CI logs are marked as untrusted data in the prompts and tool output. Repository guidelines (`AGENTS.md`, `CLAUDE.md`, `.pr-shepherd.md`, `.github/AGENTS.md`) are loaded from the base branch (`origin/<base>`, or the local base ref when `origin/` is absent), not from the PR head.
-4. **Stripped agent bash environment.** The agent's `bash` tool does not inherit LLM API keys, GitHub token env vars (`GH_TOKEN`, `GITHUB_TOKEN`, and similar), or other well-known secret variables. `gh` inside bash uses an empty `GH_CONFIG_DIR`. Git credential helpers are cleared and ssh-agent identities are not offered. `PATH`, `HOME`, and ordinary toolchain variables stay so `npm test`, `git status`, and `git commit` still work. Read GitHub through `get_pr_diff` and `get_pr_checks`, which run with the shepherd's credentials.
+1. **One sandbox per conversation.** The sandbox is created lazily from a disposable clone of the PR head (or the repo-run checkout). That clone is a full git repository with no object alternates and no copied credentials. It is not the trusted worktree and not your working tree. Review mode mounts it read-only. A fix or a test run that needs writes calls `enable_writes`, which recreates the sandbox with [`sbx create --clone`](https://docs.docker.com/reference/cli/sbx/create/) so the agent edits a private clone inside the VM. The host copy stays read-only. Sandboxes are removed when the PR closes or merges, when the conversation ends, and when shepherd shuts down. Startup removes leftover `pr-shepherd-*` sandboxes.
+2. **No credentials in the sandbox.** PR Shepherd never runs [`sbx secret set`](https://docs.docker.com/reference/cli/sbx/secret/). Model calls stay in the shepherd process. Shepherd refuses to start unless `sbx settings get ssh.agentForwardingEnabled` is `false`, `ssh.agentSocketPath` is empty, and `sbx secret ls` shows no stored secrets. Those settings are global. Before using the default mode, run `sbx settings set ssh.agentForwardingEnabled false` and `sbx daemon restart`. Inside each sandbox, `printenv` must succeed and be parseable, `SSH_AUTH_SOCK` must be unset, `ssh-add -l` must not list keys, and git or Docker credential helpers must not be configured. A failed or unparsable check refuses execution.
+3. **Network off by default.** Create passes `--deny-network '**'`, a per-sandbox deny that only narrows egress ([`sbx policy deny network`](https://docs.docker.com/reference/cli/sbx/policy/deny/network/)). [`sbx policy init`](https://docs.docker.com/reference/cli/sbx/policy/init/) is global and one-time, so shepherd never calls it. A per-sandbox deny of `**` outranks allows in that same scope, so "deny all except these registries" cannot be expressed without either blocking the allows or changing every sandbox on the machine. `sandbox_network = "registries"` (or `--sandbox-network registries`) therefore does **not** install the deny-all rule. It inherits your existing global policy and adds per-sandbox allows for common package registries. If that global policy is balanced or allow-all, the sandbox can reach more than the registry list. Shepherd prints a warning when this opt-in is used. Per-repo overrides live under `[repo."owner/name"]` as `sandbox_network`.
+4. **Trusted publishing.** The shepherd checkout is never mounted into the sandbox. Before the approval prompt, shepherd exports the sandbox diff, validates it, and stores those exact bytes in a shepherd-owned file. The approval is bound to that file's sha256, the trusted HEAD, and the target branch. After you approve, only that frozen patch is applied with git apply under core.hooksPath=/dev/null, core.fsmonitor=false, and cleared commit/push/add aliases. If the sandbox changes in between, or the trusted HEAD moves, shepherd refuses and the approval has to be requested again. A hook or config the agent plants is not executed on the host.
+5. **Strict by default.** If `sbx` is missing, not signed in, or cannot start, the agent gets no bash and no on-disk reads beyond the diff and check text shepherd already fetched. Shepherd prints install steps once ([get started](https://docs.docker.com/ai/sandboxes/get-started)). There is no silent unsandboxed fallback. `sandbox = "off"` or `--sandbox off` keeps the previous host tools and prints a loud warning.
+6. **Human approval gates and untrusted PR text.** Posting a review, pushing, and opening a PR still park until you approve. Titles, bodies, diffs, and CI logs stay untrusted. Repository guidelines are loaded from `origin/<base>`, not from the PR head.
+7. **Bash guard inside the VM.** The command denylist still blocks direct `git push`, destructive git, and mutating `gh`. It is defense in depth over a shell tokenizer, not the isolation boundary. The microVM is the boundary.
 
-The bash guard is **defense in depth, not a security boundary**. It is a denylist over a practical shell tokenizer. It blocks the mutating commands above, including shell keywords and wrappers (`if`/`then`, `for`/`do`, `time`, `sudo`, `xargs`, brace groups, `!`), `git -c` aliases and unique prefixes of dangerous flags (`git commit --amen`, `git reset --har`), global `gh` repo flags (`-R`, `--repo`), and interpreter eval (`python -c`, `node -e`). It does not sandbox the process. A command can still run a script file (`python script.py`, `bash script.sh`), pipe a script into a shell, or read credential files that already live under the user's home directory (`~/.config/gh`, `~/.ssh`, git credential stores, `~/.pi/agent/auth.json`). An allowlist is a poor fit here: the agent has to run whatever test and build command the repository uses.
+### Requirements and limitations
+
+- macOS 14 or newer on Apple silicon, or Linux with KVM. Install the `sbx` CLI and sign in to Docker. See the [CLI reference](https://docs.docker.com/reference/cli/sbx/).
+- The guest is Linux. macOS-only toolchains (Xcode, `swift` from the host, Homebrew formulas that are not in the image) do not run inside the sandbox.
+- The sandbox agent defaults to `shell` (`sandbox_agent`). An optional `sandbox_template` is passed as `sbx create --template`. `--skills off` and `--static-mcp none` keep host skill stores and MCP servers out of the VM.
+- Agent edits are not in the trusted worktree until an approved push or PR creation exports them. A crash drops the microVM; startup deletes stale `pr-shepherd-*` sandboxes rather than resuming them.
+- Two shepherd processes on one machine share the `pr-shepherd-*` name prefix and will remove each other's sandboxes on startup and shutdown.
+
+```toml
+# ~/.config/pr-shepherd/config.toml
+sandbox = "sbx"                 # or "off"
+sandbox_network = "deny"        # or "registries"
+# sandbox_agent = "shell"
+# sandbox_template = ""
+```
+
+Environment overrides: `PR_SHEPHERD_SANDBOX`, `PR_SHEPHERD_SANDBOX_NETWORK`, `PR_SHEPHERD_SBX_AGENT`, `PR_SHEPHERD_SBX_TEMPLATE`.
 
 ## Install & Quick Start
 
@@ -49,6 +68,7 @@ The bash guard is **defense in depth, not a security boundary**. It is a denylis
 
 - **Git** and authenticated **GitHub CLI** (`gh auth status`)
 - **Node.js 24+** (installed automatically by Homebrew)
+- **Docker Sandboxes** (`sbx`) for agent code execution: macOS 14+ on Apple silicon, or Linux with KVM, and a Docker sign-in. Without `sbx`, reviews use the fetched diff only. See [Security model](#security-model).
 - **LLM credentials** via an env var (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`) or `~/.pi/agent/`
 
 ### Install via Homebrew (macOS / Linux)
@@ -449,6 +469,8 @@ gh search prs --state=open --review-requested=@me --limit 100 --json repository 
 
 ```bash
 npm run check         # Run lint + typecheck + tests
+npm run test:sbx      # Real sbx end-to-end test. Skipped in CI. Requires a signed-in local sbx,
+                      # ssh.agentForwardingEnabled=false, an empty `sbx secret ls`, and KVM or Apple silicon.
 npm run build         # Compile src/ -> dist/cli.js (used by npm pack & Homebrew)
 npm run format        # Format code with Biome
 npm run screenshots   # Regenerate docs/screenshots/*.png via headless Chrome/Chromium

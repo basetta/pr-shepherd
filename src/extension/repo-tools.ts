@@ -1,13 +1,8 @@
 import { defineTool, type JsonObject } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import {
-	approvalSignalKey,
-	CreatePrApproval,
-	RepoRunDoc,
-	ShepherdRegistryDoc,
-	type PrFinding,
-} from "../state.ts";
+import { approvalSignalKey, CreatePrApproval, RepoRunDoc, ShepherdRegistryDoc, type PrFinding } from "../state.ts";
 import type { PrShepherdExtensionOptions } from "./types.ts";
+import { freezeSandboxApproval, resolveConversationSandbox } from "./sandbox-bind.ts";
 
 export function createRepoAgentTools(options: PrShepherdExtensionOptions) {
 	const recordRepoReportTool = defineTool({
@@ -135,7 +130,21 @@ export function createRepoAgentTools(options: PrShepherdExtensionOptions) {
 				};
 			}
 
-			const sigKey = approvalSignalKey(args as JsonObject);
+			let sigKey = approvalSignalKey(args as JsonObject);
+			let frozenPatch: Awaited<ReturnType<typeof freezeSandboxApproval>>["snapshot"];
+			if (options.sandbox?.mode === "sbx") {
+				try {
+					const frozen = await freezeSandboxApproval(options.sandbox, api, context, args as JsonObject, {
+						headRef: args.branchName,
+						remote: "origin",
+					});
+					sigKey = frozen.key;
+					frozenPatch = frozen.snapshot;
+				} catch (err) {
+					const message = err instanceof Error ? err.message : "Could not freeze the sandbox patch.";
+					return { output: [{ type: "text", text: message }], isError: true };
+				}
+			}
 			const sigState = await api.readSignal(CreatePrApproval, sigKey, context);
 			const sigVal = sigState?.kind === "value" ? sigState.value : undefined;
 			const effectiveBranch = sigVal?.overrideBranch?.trim() || args.branchName;
@@ -143,6 +152,36 @@ export function createRepoAgentTools(options: PrShepherdExtensionOptions) {
 			const effectiveTitle = sigVal?.overrideTitle?.trim() || args.title;
 			const effectiveBody = sigVal?.overrideBody ?? args.body;
 			const effectiveDraft = sigVal?.overrideDraft ?? Boolean(args.draft);
+			if (frozenPatch && effectiveBranch !== frozenPatch.headRef) {
+				return {
+					output: [
+						{
+							type: "text",
+							text: `Approved patch is bound to branch ${frozenPatch.headRef}. Refusing to publish it to ${effectiveBranch}. Request approval again.`,
+						},
+					],
+					isError: true,
+				};
+			}
+			if (frozenPatch && (sigState?.kind !== "value" || !sigState.value.allow)) {
+				return {
+					output: [
+						{
+							type: "text",
+							text: "The sandbox diff no longer matches the approved patch, or the base moved. Request approval again. The new sandbox contents were not published.",
+						},
+					],
+					isError: true,
+				};
+			}
+			if (frozenPatch) {
+				try {
+					await options.sandbox?.publishFrozen(frozenPatch);
+				} catch (err) {
+					const message = err instanceof Error ? err.message : "Could not publish the approved patch.";
+					return { output: [{ type: "text", text: message }], isError: true };
+				}
+			}
 
 			const result = await options.adapter.createPrFromWorktree({
 				worktreePath: state.worktreePath,
@@ -177,9 +216,12 @@ export function createRepoAgentTools(options: PrShepherdExtensionOptions) {
 				}
 			}, context);
 
-			options.onEvent?.(
-				`Created PR on ${state.ownerRepo} from repo run ${state.id}: ${result.url || result.branch}`,
-			);
+			if (options.sandbox?.mode === "sbx") {
+				const target = await resolveConversationSandbox(options.sandbox, api, context);
+				if (target) await options.sandbox.releaseId(target.id);
+			}
+
+			options.onEvent?.(`Created PR on ${state.ownerRepo} from repo run ${state.id}: ${result.url || result.branch}`);
 			return {
 				output: [
 					{
