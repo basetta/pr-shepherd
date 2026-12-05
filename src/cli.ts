@@ -69,6 +69,10 @@ Options:
   --max-daily-cost <usd>     Cap cumulative USD spend per UTC day
   --max-session-cost <usd>   Cap cumulative USD spend across the session
   --auto-investigate-ci      Auto-steer PR agent with failure logs when CI fails (opt-in)
+  --sandbox <sbx|off>        Agent code execution: Docker Sandboxes (default) or explicit unsandboxed opt-out
+  --sandbox-network <mode>   deny (default) or registries (opt into package-registry egress)
+  --sandbox-agent <name>     sbx agent image name (default: shell)
+  --sandbox-template <ref>   Optional sbx --template image
   --pi-agent-dir <dir>       Directory containing Pi settings.json/models.json/auth.json
   --skill-dir <dir>          Additional directory to scan for SKILL.md skills (repeatable)
   --skip-preflight           Skip interactive startup preflight prompt on auth/repo errors
@@ -89,6 +93,10 @@ const VALUE_FLAGS = new Set([
 	"--max-cost-per-run",
 	"--max-daily-cost",
 	"--max-session-cost",
+	"--sandbox",
+	"--sandbox-network",
+	"--sandbox-agent",
+	"--sandbox-template",
 	"--pi-agent-dir",
 	"--skill-dir",
 	"--thinking",
@@ -546,6 +554,8 @@ async function main(): Promise<void> {
 		},
 		BACKGROUND_CONTEXT,
 	);
+	const sandboxNotice = shepherd.sandboxNotice();
+	if (sandboxNotice) console.log(`${YELLOW}${sandboxNotice}${RESET}`);
 	let activeModel: ModelRef = shepherd.getDefaultModel();
 
 	let closing = false;
@@ -738,6 +748,9 @@ async function runRepl(options: {
 							console.log(`  worktreesDir:         ${shepherd.config.worktreesDir}`);
 							console.log(
 								`  postComments:         ${shepherd.getPostComments() ? `${GREEN}true${RESET} (approval-gated GitHub reviews)` : `${YELLOW}false${RESET} (local-only reviews)`}  ${DIM}[source: ${sources.postComments}]${RESET}`,
+							);
+							console.log(
+								`  sandbox:              ${shepherd.config.sandbox ?? "(host tools)"}  network=${shepherd.config.sandboxNetwork ?? "deny"}`,
 							);
 							console.log(`  pollIntervalMs:       ${shepherd.config.pollIntervalMs}`);
 							console.log(`  maxConcurrentReviews: ${shepherd.config.maxConcurrentReviews ?? 3}`);

@@ -8,6 +8,10 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+### Security
+
+- Run agent bash and file tools inside a Docker Sandboxes microVM (`sbx`), one disposable clone per conversation. Network is denied per sandbox. Approved pushes apply a validated diff on the trusted checkout with hooks disabled. If `sbx` cannot start, the agent has no code execution. `sandbox = "off"` is an explicit unsandboxed opt-out.
+
 ## [0.10.2] - 2026-12-09
 
 ### Fixed
