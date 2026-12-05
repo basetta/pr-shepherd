@@ -93,9 +93,24 @@ export function mergePrFilters(
 	};
 }
 
+export type SandboxMode = "auto" | "strict" | "off";
+
+const SANDBOX_MODES = new Set<SandboxMode>(["auto", "strict", "off"]);
+
+export function parseSandboxMode(raw: string | undefined, source: string): SandboxMode | undefined {
+	if (raw === undefined) return undefined;
+	const trimmed = raw.trim().toLowerCase();
+	if (!trimmed) return undefined;
+	if (SANDBOX_MODES.has(trimmed as SandboxMode)) return trimmed as SandboxMode;
+	throw new Error(
+		`Invalid sandbox mode ${JSON.stringify(raw)} from ${source}. Expected "auto", "strict", or "off".`,
+	);
+}
+
 export interface ShepherdConfigFile {
 	readonly dbPath?: string;
 	readonly worktreesDir?: string;
+	readonly sandbox?: SandboxMode;
 	readonly postComments?: boolean;
 	readonly pollIntervalMs?: number;
 	readonly approvalTtlMs?: number;
@@ -133,6 +148,8 @@ export interface ShepherdConfig {
 	readonly configPath?: string;
 	readonly dbPath: string;
 	readonly worktreesDir: string;
+	/** Agent bash isolation. Omitted means `auto`. */
+	readonly sandbox?: SandboxMode;
 	readonly postComments?: boolean;
 	readonly explicitPostComments?: boolean;
 	readonly pollIntervalMs: number;
@@ -490,6 +507,7 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 
 	const dbPath = pickString(raw.db_path, raw.dbPath, storage?.db_path, storage?.dbPath);
 	const worktreesDir = pickString(raw.worktrees_dir, raw.worktreesDir, storage?.worktrees_dir, storage?.worktreesDir);
+	const sandbox = parseSandboxMode(pickString(raw.sandbox), "config.toml");
 	const postComments = pickBool(raw.post_comments, raw.postComments, review?.post_comments, review?.postComments);
 	const pollIntervalMs = pickNumber(
 		raw.poll_interval_ms,
@@ -701,6 +719,7 @@ function normalizeConfigObject(raw: Record<string, unknown>): ShepherdConfigFile
 	return {
 		...(dbPath !== undefined ? { dbPath } : {}),
 		...(worktreesDir !== undefined ? { worktreesDir } : {}),
+		...(sandbox !== undefined ? { sandbox } : {}),
 		...(postComments !== undefined ? { postComments } : {}),
 		...(pollIntervalMs !== undefined ? { pollIntervalMs } : {}),
 		...(approvalTtlMs !== undefined ? { approvalTtlMs } : {}),
@@ -923,6 +942,7 @@ export function writeStarterConfig(
 	}
 	const dbPath = current?.dbPath ?? ".pr-shepherd/shepherd.sqlite";
 	const worktreesDir = current?.worktreesDir ?? ".pr-shepherd/worktrees";
+	const sandbox = current?.sandbox ?? "auto";
 	const postComments = current?.postComments ?? false;
 	const pollIntervalMs = current?.pollIntervalMs ?? 60_000;
 	const approvalTtlMs = current?.approvalTtlMs ?? 24 * 60 * 60 * 1000;
@@ -1019,6 +1039,8 @@ export function writeStarterConfig(
 		"# SQLite database and isolated PR worktrees location (supports ~/ and relative paths)",
 		`db_path = ${tomlQuote(dbPath)}`,
 		`worktrees_dir = ${tomlQuote(worktreesDir)}`,
+		"# Agent bash sandbox: auto (OS sandbox when available, else isolated HOME), strict, or off",
+		`sandbox = ${tomlQuote(sandbox)}`,
 		"",
 		"# Whether the agent should draft/post review comments on GitHub PRs.",
 		"# Default is false (local-only reviews). Set to true to enable approval-gated post_github_review.",
@@ -1160,6 +1182,10 @@ export function parseCliConfig(
 		dbPathExplicit = true;
 	}
 
+	let sandbox: SandboxMode = file.sandbox ?? "auto";
+	const envSandbox = parseSandboxMode(env.PR_SHEPHERD_SANDBOX, "PR_SHEPHERD_SANDBOX");
+	if (envSandbox) sandbox = envSandbox;
+
 	let worktreesExplicit = false;
 	let worktreesDir = path.resolve(cwd, ".pr-shepherd/worktrees");
 	if (typeof file.worktreesDir === "string" && file.worktreesDir.trim()) {
@@ -1274,6 +1300,10 @@ export function parseCliConfig(
 				worktreesDir = expandHomePath(next, cwd);
 				worktreesExplicit = true;
 			}
+		} else if (arg === "--sandbox") {
+			const next = argv[++i];
+			const parsed = parseSandboxMode(next, "--sandbox");
+			if (parsed) sandbox = parsed;
 		} else if (arg === "--no-comment" || arg === "--no-comments") {
 			postComments = false;
 			explicitPostComments = true;
@@ -1429,6 +1459,7 @@ export function parseCliConfig(
 			...(loadedFile.path ? { configPath: loadedFile.path } : {}),
 			dbPath,
 			worktreesDir,
+			sandbox,
 			postComments,
 			explicitPostComments,
 			pollIntervalMs,

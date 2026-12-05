@@ -8,6 +8,10 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **security:** Run agent bash in an isolated HOME and, when available, an OS sandbox (bubblewrap on Linux, sandbox-exec on macOS) so scripts and absolute paths cannot read credentials on disk.
+
 ## [0.10.1] - 2026-12-04
 
 ### Fixed

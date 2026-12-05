@@ -1,7 +1,9 @@
-import { defineTool, type JsonObject } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import { defineTool, type JsonObject, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import type { SandboxMode } from "../config.ts";
 import type { GitHubAdapter } from "../git.ts";
-import { buildAgentBashEnv } from "./bash-env.ts";
+import { consumeSandboxWarning, planAgentArgv } from "./sandbox.ts";
 import {
 	approvalSignalKey,
 	PostReviewApproval,
@@ -14,7 +16,38 @@ import {
 } from "../state.ts";
 import type { PrShepherdExtensionOptions } from "./types.ts";
 
+async function execAgentArgv(
+	env: NonNullable<ToolExecutionApi["env"]>,
+	argv: readonly string[],
+	mode: SandboxMode,
+	onEvent: ((message: string) => void) | undefined,
+	context: Context,
+): Promise<{ readonly stdout: string; readonly stderr: string; readonly exitCode?: number; readonly error?: string }> {
+	const plan = planAgentArgv({ argv, cwd: env.cwd, mode });
+	if (plan.refusal) return { stdout: "", stderr: "", error: plan.refusal };
+	const warning = consumeSandboxWarning(plan.warning);
+	if (warning) onEvent?.(warning);
+	let stdout = "";
+	let stderr = "";
+	const result = await env.exec(
+		[...(plan.argv ?? argv)],
+		{
+			cwd: plan.cwd,
+			env: plan.env,
+			inheritEnv: false,
+			onOutput: (chunk, _ctx, info) => {
+				if (info.stream === "stderr") stderr += chunk;
+				else stdout += chunk;
+			},
+		},
+		context,
+	);
+	if (!result.ok) return { stdout, stderr, error: result.error.message || "execution error" };
+	return { stdout, stderr, exitCode: result.value.exitCode };
+}
+
 export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
+	const sandboxMode = options.sandbox ?? "auto";
 	const grepFilesTool = defineTool({
 		name: "grep_files",
 		description: "Search the PR worktree using git grep (read-only). Great for finding callers, usages, and tests.",
@@ -32,24 +65,13 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 			}
 			const argv = ["git", "grep", "-n", "-I", "--max-count=20", args.fixedStrings === "true" ? "-F" : "-E", "--", args.pattern];
 			if (args.path) argv.push(args.path);
-			let stdout = "";
-			let stderr = "";
-			const result = await api.env.exec(
-				argv,
-				{
-					env: buildAgentBashEnv(process.env),
-					inheritEnv: false,
-					onOutput: (chunk, _ctx, info) => {
-						if (info.stream === "stderr") stderr += chunk;
-						else stdout += chunk;
-					},
-				},
-				context,
-			);
-			if (!result.ok) {
-				return { output: [{ type: "text", text: result.error.message || "git grep execution error" }], isError: true };
+			const result = await execAgentArgv(api.env, argv, sandboxMode, options.onEvent, context);
+			if (result.error) {
+				return { output: [{ type: "text", text: result.error }], isError: true };
 			}
-			const { exitCode } = result.value;
+			const stdout = result.stdout;
+			const stderr = result.stderr;
+			const exitCode = result.exitCode ?? 1;
 			if (exitCode === 1 && !stderr.trim()) return { output: [{ type: "text", text: "(no matches)" }] };
 			if (exitCode !== 0 && exitCode !== 1) {
 				return { output: [{ type: "text", text: stderr.trim() || `git grep failed (${exitCode})` }], isError: true };
@@ -72,25 +94,14 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 				return { output: [{ type: "text", text: "No execution environment available." }], isError: true };
 			}
 			const argv = args.prefix ? ["git", "ls-files", "--", args.prefix] : ["git", "ls-files"];
-			let stdout = "";
-			let stderr = "";
-			const result = await api.env.exec(
-				argv,
-				{
-					env: buildAgentBashEnv(process.env),
-					inheritEnv: false,
-					onOutput: (chunk, _ctx, info) => {
-						if (info.stream === "stderr") stderr += chunk;
-						else stdout += chunk;
-					},
-				},
-				context,
-			);
-			if (!result.ok) {
-				return { output: [{ type: "text", text: result.error.message || "git ls-files execution error" }], isError: true };
+			const result = await execAgentArgv(api.env, argv, sandboxMode, options.onEvent, context);
+			if (result.error) {
+				return { output: [{ type: "text", text: result.error }], isError: true };
 			}
-			if (result.value.exitCode !== 0) {
-				return { output: [{ type: "text", text: stderr.trim() || `git ls-files failed (${result.value.exitCode})` }], isError: true };
+			const stdout = result.stdout;
+			const stderr = result.stderr;
+			if ((result.exitCode ?? 1) !== 0) {
+				return { output: [{ type: "text", text: stderr.trim() || `git ls-files failed (${result.exitCode})` }], isError: true };
 			}
 			const files = stdout.trim().split("\n").filter(Boolean);
 			const clipped =

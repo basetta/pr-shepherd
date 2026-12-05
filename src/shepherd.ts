@@ -45,6 +45,7 @@ import {
 	type BudgetCheckResult,
 } from "./extension.ts";
 import { formatPrReviewMarkdown, formatRepoRunMarkdown } from "./export.ts";
+import { decideSandbox } from "./extension/sandbox.ts";
 import {
 	createCliGitHubAdapter,
 	inspectWorktreeChanges,
@@ -569,6 +570,10 @@ export class PrShepherd {
 	}
 
 	static async open(options: OpenShepherdOptions, context: Context = BACKGROUND_CONTEXT): Promise<PrShepherd> {
+		if (options.resumeTasks !== false) {
+			const decision = decideSandbox(options.config.sandbox ?? "auto");
+			if (decision.refusal) throw new Error(decision.refusal);
+		}
 		const adapter = options.adapter ?? createCliGitHubAdapter();
 		const storage = options.storage ?? (await openSqliteAtPath(options.config.dbPath));
 		const nowFn = options.now ?? Date.now;
@@ -594,6 +599,7 @@ export class PrShepherd {
 		const { extension, pollerTask } = createPrShepherdExtension({
 			adapter,
 			worktreesDir: options.config.worktreesDir,
+			sandbox: options.config.sandbox,
 			pollIntervalMs: options.config.pollIntervalMs,
 			approvalTtlMs: options.config.approvalTtlMs,
 			includeDrafts: options.config.includeDrafts,

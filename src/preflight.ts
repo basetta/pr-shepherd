@@ -2,6 +2,8 @@ import fs from "node:fs/promises";
 import net from "node:net";
 import type { Models } from "@earendil-works/pi-ai";
 import type { ModelRef } from "@earendil-works/pi-durable";
+import type { SandboxMode } from "./config.ts";
+import { decideSandbox, formatSandboxDetail, type SandboxDecision } from "./extension/sandbox.ts";
 import { runCmd } from "./git.ts";
 import type { WatchedRepo } from "./state.ts";
 
@@ -128,6 +130,8 @@ export async function runStartupPreflight(options: {
 	readonly models?: Models;
 	readonly modelRef?: ModelRef;
 	readonly modelVerifyTimeoutMs?: number;
+	readonly sandbox?: SandboxMode;
+	readonly sandboxDecision?: SandboxDecision;
 	readonly runner?: PreflightCmdRunner;
 	readonly pathExists?: (p: string) => Promise<boolean>;
 	readonly probeEndpoint?: PreflightEndpointProbe;
@@ -151,6 +155,8 @@ export async function runStartupPreflight(options: {
 		});
 
 	const checks: PreflightCheck[] = [];
+	const sandboxDecision = options.sandboxDecision ?? decideSandbox(options.sandbox ?? "auto");
+	checks.push(sandboxPreflightCheck(sandboxDecision));
 
 	// 1. Inspect watched repo paths & origin remote URLs in parallel
 	const repoResults = await Promise.all(
@@ -494,6 +500,37 @@ export async function runStartupPreflight(options: {
 	const ok = checks.every((c) => c.status !== "fail");
 	const hasWarnings = checks.some((c) => c.status === "warn");
 	return { ok, hasWarnings, checks };
+}
+
+function sandboxPreflightCheck(decision: SandboxDecision): PreflightCheck {
+	if (decision.refusal) {
+		return {
+			id: "sandbox",
+			label: "Agent sandbox",
+			status: "fail",
+			detail: formatSandboxDetail(decision),
+			hint: decision.refusal,
+		};
+	}
+	if (decision.warning || decision.mode === "off") {
+		const hint =
+			decision.mode === "off"
+				? 'sandbox = "off" leaves credential files on disk readable by agent bash. Use "auto" or "strict".'
+				: decision.warning;
+		return {
+			id: "sandbox",
+			label: "Agent sandbox",
+			status: "warn",
+			detail: formatSandboxDetail(decision),
+			...(hint ? { hint } : {}),
+		};
+	}
+	return {
+		id: "sandbox",
+		label: "Agent sandbox",
+		status: "ok",
+		detail: formatSandboxDetail(decision),
+	};
 }
 
 export function formatPreflightReport(report: PreflightReport, useColor = true): string {

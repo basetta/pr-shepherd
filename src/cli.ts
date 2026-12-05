@@ -16,6 +16,7 @@ import {
 } from "./config.ts";
 import { formatBudgetInline, parseBudgetInput } from "./extension.ts";
 import { VALID_THINKING_LEVELS, type LoadedPiConfig } from "./pi-models.ts";
+import { consumeSandboxWarning, decideSandbox, formatSandboxDetail } from "./extension/sandbox.ts";
 import { formatPreflightReport, runStartupPreflight } from "./preflight.ts";
 import { extractAssistantText, PrShepherd } from "./shepherd.ts";
 import type { MergeMethod } from "./state.ts";
@@ -55,6 +56,8 @@ Options:
   -r, --repo <path>          Local git repository to watch (repeatable)
   --db <path>                SQLite database path (default: .pr-shepherd/shepherd.sqlite)
   --worktrees <dir>          Directory for isolated PR git worktrees
+  --sandbox <auto|strict|off>
+                             Agent bash sandbox (default: auto)
   --comment / --no-comment   Enable or disable GitHub PR review commenting (default: disabled / local-only)
   --auto-review / --no-auto-review
                              Auto-review newly discovered PRs or track them as queued
@@ -82,6 +85,7 @@ const VALUE_FLAGS = new Set([
 	"-r",
 	"--db",
 	"--worktrees",
+	"--sandbox",
 	"--poll-ms",
 	"--max-concurrency",
 	"--max-open-prs",
@@ -157,6 +161,7 @@ async function runOneShotCommand(
 			repos,
 			modelConfigured: meta?.modelConfigured ?? true,
 			modelLabel: `${model.provider}/${model.modelId}`,
+			sandbox: shepherd.config.sandbox,
 			...(meta?.models ? { models: meta.models, modelRef: model } : {}),
 		});
 		if (asJson) {
@@ -471,6 +476,7 @@ async function main(): Promise<void> {
 	};
 
 	const skipPreflight = argv.includes("--skip-preflight");
+	const sandboxDecision = decideSandbox(config.sandbox ?? "auto");
 	if (!skipPreflight) {
 		// Probe stored repos without starting the poller or resuming durable tasks
 		const probe = await PrShepherd.open(
@@ -504,9 +510,16 @@ async function main(): Promise<void> {
 			repos: mergedRepos,
 			modelConfigured: detection.configured,
 			modelLabel: `${probeModel.provider}/${probeModel.modelId}`,
+			sandbox: config.sandbox,
+			sandboxDecision,
 			models,
 			modelRef: probeModel,
 		});
+		if (sandboxDecision.refusal) {
+			console.log(formatPreflightReport(preflight, Boolean(output.isTTY)));
+			console.error(`\n${RED}${sandboxDecision.refusal}${RESET}`);
+			process.exit(1);
+		}
 		if (!preflight.ok) {
 			console.log(formatPreflightReport(preflight, Boolean(output.isTTY)));
 			for (const c of preflight.checks.filter((item) => item.status === "fail")) {
@@ -536,6 +549,15 @@ async function main(): Promise<void> {
 				}
 			}
 		}
+	} else if (sandboxDecision.refusal) {
+		console.error(`${RED}${sandboxDecision.refusal}${RESET}`);
+		process.exit(1);
+	}
+
+	const sandboxWarning = consumeSandboxWarning(sandboxDecision.warning);
+	if (sandboxWarning) {
+		console.warn(`${YELLOW}${sandboxWarning}${RESET}\n`);
+		emitEvent(sandboxWarning);
 	}
 
 	const shepherd = await PrShepherd.open(
@@ -720,6 +742,7 @@ async function runRepl(options: {
 							repos,
 							modelConfigured: options.configured,
 							modelLabel: `${curModel.provider}/${curModel.modelId}`,
+							sandbox: shepherd.config.sandbox,
 							models,
 							modelRef: curModel,
 						});
@@ -736,6 +759,9 @@ async function runRepl(options: {
 							console.log(`  configPath:           ${shepherd.config.configPath ?? "(none — using CLI/env/defaults)"}`);
 							console.log(`  dbPath:               ${shepherd.config.dbPath}`);
 							console.log(`  worktreesDir:         ${shepherd.config.worktreesDir}`);
+							console.log(
+								`  sandbox:              ${formatSandboxDetail(decideSandbox(shepherd.config.sandbox ?? "auto"))}`,
+							);
 							console.log(
 								`  postComments:         ${shepherd.getPostComments() ? `${GREEN}true${RESET} (approval-gated GitHub reviews)` : `${YELLOW}false${RESET} (local-only reviews)`}  ${DIM}[source: ${sources.postComments}]${RESET}`,
 							);

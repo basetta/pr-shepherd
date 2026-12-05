@@ -1,3 +1,4 @@
+import os from "node:os";
 import {
 	defineExtension,
 	hook,
@@ -14,9 +15,10 @@ import {
 	PushChangesApproval,
 	RepoRunDoc,
 } from "../state.ts";
-import { buildAgentBashEnv } from "./bash-env.ts";
 import { checkBudgetExceeded } from "./budget.ts";
 import { checkBlockedBashCommand } from "./guards.ts";
+import { consumeSandboxWarning, decideSandbox, planAgentShell } from "./sandbox.ts";
+import { blockedAgentFilePath } from "./workspace-path.ts";
 import { createPollerTask } from "./poller.ts";
 import { buildPrContextSection, buildReviewRubric } from "./prompts.ts";
 import { buildRepoAgentRubric, buildRepoContextSection, buildRepoSkillsSection } from "./repo-prompts.ts";
@@ -60,6 +62,7 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 	const pollerTask = createPollerTask(options);
 	const prTools = createPrShepherdTools(options);
 	const repoTools = createRepoAgentTools(options);
+	const sandboxMode = options.sandbox ?? "auto";
 
 	const extension = defineExtension({
 		name: "pr-shepherd",
@@ -107,8 +110,17 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 			createWriteTool(),
 			createBashTool({
 				prepare(execution) {
+					const plan = planAgentShell({
+						command: execution.command,
+						cwd: execution.cwd,
+						mode: sandboxMode,
+					});
+					const warning = consumeSandboxWarning(plan.warning);
+					if (warning) options.onEvent?.(warning);
+					if (plan.refusal) throw new Error(plan.refusal);
 					execution.inheritEnv = false;
-					execution.env = buildAgentBashEnv(process.env);
+					execution.env = plan.env;
+					execution.command = plan.command;
 				},
 			}),
 			...prTools,
@@ -155,6 +167,25 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 						}
 					}
 
+					if (call.name === "read" || call.name === "edit" || call.name === "write") {
+						if (sandboxMode !== "off") {
+							const requested =
+								typeof (call.arguments as { path?: unknown }).path === "string"
+									? (call.arguments as { path: string }).path
+									: "";
+							const repoRun = await api.snapshot(RepoRunDoc, api.conversationId, context);
+							const pr = repoRun?.id ? undefined : await api.snapshot(PrStateDoc, api.conversationId, context);
+							const worktree = repoRun?.worktreePath || pr?.worktreePath;
+							const blocked = blockedAgentFilePath({
+								requested,
+								base: worktree || process.cwd(),
+								...(worktree ? { worktree } : {}),
+								realHome: os.homedir(),
+							});
+							if (blocked) return { block: blocked };
+						}
+					}
+
 					if (call.name === "bash") {
 						const cmd =
 							typeof (call.arguments as { command?: unknown }).command === "string"
@@ -162,6 +193,8 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 								: "";
 						const blockReason = checkBlockedBashCommand(cmd);
 						if (blockReason) return { block: blockReason };
+						const decision = decideSandbox(sandboxMode);
+						if (decision.refusal) return { block: decision.refusal };
 						return undefined;
 					}
 

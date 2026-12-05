@@ -24,7 +24,7 @@ Each open pull request gets its own persistent conversation thread and isolated 
 
 ## Highlights
 
-- **Local-only by default, human-gated actions**: Reviews stay local in `1:Findings` (`post_comments = false`). When posting a review (`P` on demand, or `post_comments = true`), pushing fixes/rebases (`push_pr_changes`), or opening a new PR from a repo run (`create_github_pr`), the agent always parks on a durable approval gate so you can approve (`a`), edit in `$EDITOR` (`e`), or reject with feedback (`x`). The bash guard blocks direct `git push`, `git pull`, `git commit --amend`, raw `git rebase`, destructive reset/clean/checkout/restore, `git branch -D`, `git stash drop`, `python -c` / `node -e`, and mutating `gh` commands (including `gh pr create`). It is defense in depth, not a security boundary — see [Security model](#security-model).
+- **Local-only by default, human-gated actions**: Reviews stay local in `1:Findings` (`post_comments = false`). When posting a review (`P` on demand, or `post_comments = true`), pushing fixes/rebases (`push_pr_changes`), or opening a new PR from a repo run (`create_github_pr`), the agent always parks on a durable approval gate so you can approve (`a`), edit in `$EDITOR` (`e`), or reject with feedback (`x`). The bash guard blocks direct `git push`, `git pull`, `git commit --amend`, raw `git rebase`, destructive reset/clean/checkout/restore, `git branch -D`, `git stash drop`, `python -c` / `node -e`, and mutating `gh` commands (including `gh pr create`). Agent bash also runs with an isolated home and, when available, an OS sandbox so scripts cannot read credentials on disk — see [Security model](#security-model).
 - **Durable per-PR conversations & worktrees**: Each PR runs in an isolated git worktree, reviews incremental diffs across new commits/force-pushes, avoids re-raising resolved findings, and cleans up worktrees when PRs merge or close.
 - **Repo Views & `SKILL.md` repo agents**: Press `w` to open the **Repos Hub** and 6-tab **Repo Inspector**, launch durable repo-wide agent runs in isolated worktrees off `origin/<defaultBranch>` with auto-discovered `SKILL.md` skills (metadata-only discovery, lazy-loaded only when selected in the Fuzzy Skill Picker or `--skill`), inspect structured reports/findings, and open approval-gated PRs.
 - **Structured findings, Q&A & editor jump**: Track `critical`/`major`/`minor`/`question` findings with inline `Your reply:` / `Agent reply:` threads, jump straight to `file:line` in Cursor/`$EDITOR` (`O`), or copy findings/reviews as GitHub-ready Markdown (`y` / `Y`).
@@ -34,14 +34,39 @@ Each open pull request gets its own persistent conversation thread and isolated 
 
 ## Security model
 
-PR Shepherd runs an LLM with shell access in an isolated git worktree. The real controls are:
+PR Shepherd runs an LLM with shell access in an isolated git worktree. The controls are:
 
 1. **Isolated worktree.** Reviews and repo runs check out a dedicated worktree. They do not commit on the user's current branch.
-2. **Human approval gates.** Posting a review (`post_github_review`), pushing (`push_pr_changes`), and opening a PR (`create_github_pr`) park until you approve, edit, or reject. Those git and `gh` calls run in the shepherd process, which keeps GitHub and git credentials so the approved action can succeed.
+2. **Human approval gates.** Posting a review (`post_github_review`), pushing (`push_pr_changes`), and opening a PR (`create_github_pr`) park until you approve, edit, or reject. Those git and `gh` calls run in the shepherd process, which keeps GitHub and git credentials so the approved action can succeed. Agent bash never receives those credentials.
 3. **Untrusted PR text.** Titles, authors, bodies, branch names, commit messages, diffs, review comments, and CI logs are marked as untrusted data in the prompts and tool output. Repository guidelines (`AGENTS.md`, `CLAUDE.md`, `.pr-shepherd.md`, `.github/AGENTS.md`) are loaded from the base branch (`origin/<base>`, or the local base ref when `origin/` is absent), not from the PR head.
-4. **Stripped agent bash environment.** The agent's `bash` tool does not inherit LLM API keys, GitHub token env vars (`GH_TOKEN`, `GITHUB_TOKEN`, and similar), or other well-known secret variables. `gh` inside bash uses an empty `GH_CONFIG_DIR`. Git credential helpers are cleared and ssh-agent identities are not offered. `PATH`, `HOME`, and ordinary toolchain variables stay so `npm test`, `git status`, and `git commit` still work. Read GitHub through `get_pr_diff` and `get_pr_checks`, which run with the shepherd's credentials.
+4. **Stripped agent bash environment.** The agent's `bash` tool does not inherit LLM API keys, GitHub token env vars (`GH_TOKEN`, `GITHUB_TOKEN`, and similar), or other well-known secret variables. Git credential helpers are cleared and ssh-agent identities are not offered. `gh` inside bash gets an empty config directory. Read GitHub through `get_pr_diff` and `get_pr_checks`, which run in the shepherd process with the shepherd's credentials.
+5. **Isolated HOME and OS sandbox.** Configured with `sandbox` in `config.toml`, `PR_SHEPHERD_SANDBOX`, or `--sandbox`. The default is `auto`.
 
-The bash guard is **defense in depth, not a security boundary**. It is a denylist over a practical shell tokenizer. It blocks the mutating commands above, including shell keywords and wrappers (`if`/`then`, `for`/`do`, `time`, `sudo`, `xargs`, brace groups, `!`), `git -c` aliases and unique prefixes of dangerous flags (`git commit --amen`, `git reset --har`), global `gh` repo flags (`-R`, `--repo`), and interpreter eval (`python -c`, `node -e`). It does not sandbox the process. A command can still run a script file (`python script.py`, `bash script.sh`), pipe a script into a shell, or read credential files that already live under the user's home directory (`~/.config/gh`, `~/.ssh`, git credential stores, `~/.pi/agent/auth.json`). An allowlist is a poor fit here: the agent has to run whatever test and build command the repository uses.
+   | Mode | What agent bash gets |
+   |---|---|
+   | `auto` | An OS sandbox when bubblewrap (Linux) or `sandbox-exec` (macOS) works. Otherwise an isolated HOME, plus a one-time warning. |
+   | `strict` | The OS sandbox, or the agent does not start and bash is refused. |
+   | `off` | The stripped environment from (4) only. `HOME` stays the real home. Escape hatch for a toolchain that cannot run any other way. |
+
+   **Isolated HOME.** Each worktree gets its own temporary home. `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `GNUPGHOME`, `GH_CONFIG_DIR`, `TMPDIR`, and npm/yarn/pnpm cache variables point there. A generated `.gitconfig` sets `user.name` / `user.email` (copied from your global git identity when one is set), an empty credential helper, `safe.directory`, and a locked-down `core.sshCommand`. Package caches live in a shepherd-owned directory (`$XDG_CACHE_HOME/pr-shepherd/pkg`, otherwise `~/.cache/pr-shepherd/pkg`). That directory is not your real home; it is mounted on its own when the OS sandbox is on.
+
+   **OS sandbox.** Network access stays enabled so installs and tests can download dependencies. On Linux, `bwrap` builds a mount namespace: the worktree and its git directory are read-write, the temporary home and package cache are read-write, system directories and toolchain directories from `PATH` are read-only, and the rest of the real home is not mounted. On macOS, `sandbox-exec` denies reads and writes of the real home, then re-allows the worktree, temporary home, git directory, package cache, and toolchain directories that live under the home. Shepherd's own approved pushes, reviews, and `gh pr create` do not enter the sandbox.
+
+   `read`, `edit`, and `write` run in the shepherd process, so the OS sandbox does not wrap them. In `auto` and `strict` they are limited to the conversation worktree.
+
+The bash denylist stays **defense in depth**. It blocks direct `git push`, destructive git, mutating `gh`, and interpreter eval (`python -c`, `node -e`), including common wrappers (`if`/`then`, `sudo`, `xargs`, `git -c` aliases, flag prefixes such as `git commit --amen`). A command can still run a script (`bash script.sh`, `./run.sh`, `npm run …` with a script from the pull request). With an OS sandbox, that script cannot read your real home or use your GitHub, ssh, npm, or cloud credentials, including by absolute path. It can still change files in the worktree. Without an OS sandbox (`auto` fallback or `off`), a command can read the real home by absolute path or by setting `HOME` back to it.
+
+### What is still not protected
+
+- **Network exfiltration.** The sandbox allows outbound network. A script can send the repository, and anything else visible inside the sandbox, to a remote host.
+- **The repository `.git` directory.** Git needs it, so it is mounted read-write. Remote URLs stored there are visible to the agent.
+- **`/etc` on Linux** is mounted read-only (DNS, CA certificates, passwd). Do not keep secrets only in `/etc`.
+- **macOS `sandbox-exec`** hides the real home, not the rest of the disk. Host temp outside the home (for example `/var/folders`) stays readable. Apple has deprecated `sandbox-exec`; it is still the practical profile mechanism on macOS.
+- **Toolchain directories on `PATH` under your home** (nvm, fnm, volta, asdf) are mounted read-only so `npm test` works. Other files under the home stay hidden. Do not store credentials inside a toolchain prefix.
+- **The shared package cache** can be poisoned by a malicious install. It holds package contents, not your `~/.npmrc`.
+- **Private registries.** Agent builds do not receive `NPM_TOKEN`, `GH_TOKEN`, or `~/.npmrc`. Fetches that need those credentials fail.
+- **Script-level denylist bypass.** `bash script.sh` can still run local git mutations such as `git reset --hard`. Credentialed operations (`git push`, `gh pr merge`) fail closed without tokens.
+- **`sandbox = "off"`** and the **`auto` fallback** when `bwrap` or `sandbox-exec` is missing or cannot start (user namespaces disabled, for example). Install bubblewrap on Linux (`apt install bubblewrap`, `brew install bubblewrap`) or set `sandbox = "strict"` to refuse unsandboxed runs. `doctor` reports the mode that is actually in effect.
 
 ## Install & Quick Start
 
@@ -50,6 +75,7 @@ The bash guard is **defense in depth, not a security boundary**. It is a denylis
 - **Git** and authenticated **GitHub CLI** (`gh auth status`)
 - **Node.js 24+** (installed automatically by Homebrew)
 - **LLM credentials** via an env var (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`) or `~/.pi/agent/`
+- **Optional OS sandbox:** [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) on Linux, or `sandbox-exec` on macOS (present by default). Without one, `sandbox = "auto"` isolates `HOME` and warns once.
 
 ### Install via Homebrew (macOS / Linux)
 
@@ -113,6 +139,9 @@ repos = [
 # Keep reviews local by default (use `P` in the TUI to draft a GitHub comment on demand)
 post_comments = false
 
+# Agent bash: auto | strict | off (default auto). See Security model.
+# sandbox = "auto"
+
 # Default model and reasoning effort (optional — auto-detected if omitted)
 model = "anthropic/claude-sonnet-4-6"
 thinking_level = "medium"   # off | minimal | low | medium | high | xhigh | max
@@ -142,6 +171,7 @@ db_path = "~/.local/share/pr-shepherd/shepherd.sqlite"
 worktrees_dir = "~/.local/share/pr-shepherd/worktrees"
 
 post_comments = false
+sandbox = "auto"   # auto | strict | off — OS sandbox for agent bash, else isolated HOME
 poll_interval_ms = 60000
 approval_ttl_ms = 86400000
 include_drafts = false

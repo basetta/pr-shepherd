@@ -1,13 +1,15 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ConversationId, ModelRef } from "@earendil-works/pi-durable";
-import type { BudgetConfig, PrFilterConfig } from "../config.ts";
+import type { BudgetConfig, PrFilterConfig, SandboxMode } from "../config.ts";
 import type { GitHubAdapter } from "../git.ts";
 import type { BudgetUsageSnapshot } from "./budget.ts";
 
 export interface PrShepherdExtensionOptions {
 	readonly adapter: GitHubAdapter;
 	readonly worktreesDir: string;
+	/** Agent bash sandbox. Defaults to `auto` when omitted. */
+	readonly sandbox?: SandboxMode;
 	readonly pollIntervalMs: number;
 	readonly approvalTtlMs: number;
 	readonly includeDrafts: boolean;
