@@ -3,6 +3,11 @@ import crypto from "node:crypto";
 export const SANDBOX_NAME_PREFIX = "pr-shepherd-";
 /** In-sandbox path of the read-only repository mount. Primary workspaces cannot take a target. */
 export const SANDBOX_REPO_MOUNT = "/workspace/repo";
+/**
+ * Clone mode bind-mounts the host repository read-only here. The agent does not edit this path.
+ * https://docs.docker.com/ai/sandboxes/security/isolation/
+ */
+export const CLONE_SOURCE_MOUNT = "/run/sandbox/source";
 
 export interface SandboxNameInput {
 	readonly owner: string;

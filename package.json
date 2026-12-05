@@ -30,6 +30,7 @@
     "format": "biome format --write",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
+    "test:sbx": "PR_SHEPHERD_SBX_INTEGRATION=1 node --test test/sbx-integration.test.ts",
     "check": "npm run lint && npm run typecheck && npm test"
   },
   "dependencies": {

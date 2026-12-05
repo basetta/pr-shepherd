@@ -17,6 +17,13 @@ export {
 	type SandboxManagerOptions,
 	type SandboxTarget,
 } from "./manager.ts";
-export { isShepherdSandboxName, sandboxName, SANDBOX_NAME_PREFIX, SANDBOX_REPO_MOUNT } from "./names.ts";
+export {
+	CLONE_SOURCE_MOUNT,
+	isShepherdSandboxName,
+	sandboxName,
+	SANDBOX_NAME_PREFIX,
+	SANDBOX_REPO_MOUNT,
+} from "./names.ts";
 export { prSandboxTarget, repoRunSandboxTarget } from "./target.ts";
+export type { FrozenPatch } from "./snapshot.ts";
 export { createSandboxCodingTools, resolveSandboxPath } from "./tools.ts";
