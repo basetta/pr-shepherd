@@ -1,10 +1,4 @@
-import {
-	defineExtension,
-	hook,
-	section,
-	ToolTask,
-	type JsonObject,
-} from "@earendil-works/pi-durable";
+import { defineExtension, hook, type JsonObject, section, ToolTask } from "@earendil-works/pi-durable";
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import { createSandboxCodingTools } from "../sandbox/index.ts";
 import {
@@ -16,25 +10,25 @@ import {
 	RepoRunDoc,
 } from "../state.ts";
 import { buildAgentBashEnv } from "./bash-env.ts";
-import { freezeSandboxApproval, resolveConversationSandbox } from "./sandbox-bind.ts";
 import { checkBudgetExceeded } from "./budget.ts";
 import { checkBlockedBashCommand } from "./guards.ts";
 import { createPollerTask } from "./poller.ts";
 import { buildPrContextSection, buildReviewRubric } from "./prompts.ts";
 import { buildRepoAgentRubric, buildRepoContextSection, buildRepoSkillsSection } from "./repo-prompts.ts";
 import { createRepoAgentTools } from "./repo-tools.ts";
+import { freezeSandboxApproval, resolveConversationSandbox } from "./sandbox-bind.ts";
 import { createPrShepherdTools } from "./tools.ts";
 import type { PrShepherdExtensionOptions } from "./types.ts";
 
 export {
+	type BudgetCheckResult,
 	BudgetExceededError,
+	type BudgetUsageSnapshot,
 	checkBudgetExceeded,
 	formatBudgetInline,
 	isBudgetExceededError,
 	parseBudgetInput,
 	utcDayKey,
-	type BudgetCheckResult,
-	type BudgetUsageSnapshot,
 } from "./budget.ts";
 export { isPrApprovedOnGitHub, shouldAutoReviewPr } from "./filters.ts";
 export { checkBlockedBashCommand, isDirectGitPushCommand } from "./guards.ts";
@@ -73,12 +67,12 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 				const allowPost =
 					(options.postComments ? options.postComments(state?.ownerRepo) : false) ||
 					Boolean(state?.allowOneTimePostReview);
-				return buildReviewRubric(allowPost);
+				return buildReviewRubric(allowPost, { sandboxed: options.sandbox?.mode === "sbx" });
 			}),
 			section("repo_agent_rubric", async (input, context) => {
 				const repoRun = await input.read.snapshot(RepoRunDoc, input.conversationId, context);
 				if (!repoRun?.id) return undefined;
-				return buildRepoAgentRubric();
+				return buildRepoAgentRubric({ sandboxed: options.sandbox?.mode === "sbx" });
 			}),
 			section("custom_review_instructions", async (input, context) => {
 				const repoRun = await input.read.snapshot(RepoRunDoc, input.conversationId, context);
@@ -217,13 +211,10 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 						let key: string;
 						let patchDetail = "";
 						try {
-							const frozen = await freezeSandboxApproval(
-								options.sandbox,
-								api,
-								context,
-								call.arguments as JsonObject,
-								{ headRef: pr.headRef, remote: "origin" },
-							);
+							const frozen = await freezeSandboxApproval(options.sandbox, api, context, call.arguments as JsonObject, {
+								headRef: pr.headRef,
+								remote: "origin",
+							});
 							key = frozen.key;
 							patchDetail = frozen.detail ? `\n${frozen.detail}` : "";
 						} catch (err) {
@@ -241,7 +232,9 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 							return { sleep: { signals: [PushChangesApproval.key(key)], until } };
 						}
 						if (signalState.kind === "expired") {
-							return { block: "Push approval request expired without a decision. Ask the user if they still want to push." };
+							return {
+								block: "Push approval request expired without a decision. Ask the user if they still want to push.",
+							};
 						}
 						if (!signalState.value.allow) {
 							const reason = signalState.value.note?.trim();
@@ -266,13 +259,10 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 						let key: string;
 						let patchDetail = "";
 						try {
-							const frozen = await freezeSandboxApproval(
-								options.sandbox,
-								api,
-								context,
-								call.arguments as JsonObject,
-								{ headRef: branchArg, remote: "origin" },
-							);
+							const frozen = await freezeSandboxApproval(options.sandbox, api, context, call.arguments as JsonObject, {
+								headRef: branchArg,
+								remote: "origin",
+							});
 							key = frozen.key;
 							patchDetail = frozen.detail ? `\n${frozen.detail}` : "";
 						} catch (err) {
@@ -291,7 +281,8 @@ export function createPrShepherdExtension(options: PrShepherdExtensionOptions) {
 						}
 						if (signalState.kind === "expired") {
 							return {
-								block: "PR creation approval request expired without a decision. Ask the user if they still want to open the PR.",
+								block:
+									"PR creation approval request expired without a decision. Ask the user if they still want to open the PR.",
 							};
 						}
 						if (!signalState.value.allow) {

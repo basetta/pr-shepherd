@@ -26,7 +26,8 @@ const SECRET_ENV_LINE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
 /** Names of credential-like variables. Values are never returned. */
 export function secretKeysInEnvOutput(stdout: string): string[] {
 	const found: string[] = [];
-	for (const line of stdout.split("\n")) {
+	const entries = stdout.includes("\0") ? stdout.split("\0") : stdout.split("\n");
+	for (const line of entries) {
 		const match = SECRET_ENV_LINE.exec(line);
 		if (!match) continue;
 		const key = match[1]!;
@@ -37,6 +38,17 @@ export function secretKeysInEnvOutput(stdout: string): string[] {
 	return found;
 }
 
+export function secretKeysInEnvMap(env: Readonly<Record<string, string>>): string[] {
+	const found: string[] = [];
+	for (const [key, value] of Object.entries(env)) {
+		if (!value) continue;
+		if (isSecretEnvKey(key) && !found.includes(key)) found.push(key);
+	}
+	return found;
+}
+
+const DEFAULT_MAX_STDERR_BYTES = 512 * 1024;
+
 export async function runSbx(
 	bin: string,
 	args: readonly string[],
@@ -45,10 +57,12 @@ export async function runSbx(
 		readonly stdin?: string | Buffer;
 		readonly timeoutMs?: number;
 		readonly maxStdoutBytes?: number;
+		readonly maxStderrBytes?: number;
 	},
 ): Promise<SbxResult> {
 	const timeoutMs = options.timeoutMs ?? 60_000;
 	const maxStdoutBytes = options.maxStdoutBytes ?? 1024 * 1024;
+	const maxStderrBytes = options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES;
 	const env = sbxProcessEnv(options.env);
 	return await new Promise((resolve, reject) => {
 		const child = spawn(bin, [...args], {
@@ -58,6 +72,8 @@ export async function runSbx(
 		const stdoutChunks: Buffer[] = [];
 		const stderrChunks: Buffer[] = [];
 		let stdoutBytes = 0;
+		let stderrBytes = 0;
+		let stderrTruncated = false;
 		let settled = false;
 		const finish = (err?: Error, result?: SbxResult) => {
 			if (settled) return;
@@ -80,7 +96,19 @@ export async function runSbx(
 			stdoutChunks.push(chunk);
 		});
 		child.stderr.on("data", (chunk: Buffer) => {
-			stderrChunks.push(chunk);
+			if (stderrBytes >= maxStderrBytes) {
+				stderrTruncated = true;
+				return;
+			}
+			const remaining = maxStderrBytes - stderrBytes;
+			if (chunk.length > remaining) {
+				stderrChunks.push(chunk.subarray(0, remaining));
+				stderrBytes = maxStderrBytes;
+				stderrTruncated = true;
+			} else {
+				stderrChunks.push(chunk);
+				stderrBytes += chunk.length;
+			}
 		});
 		child.on("error", (err: NodeJS.ErrnoException) => {
 			if (err.code === "ENOENT") {
@@ -91,7 +119,8 @@ export async function runSbx(
 		});
 		child.on("close", (code) => {
 			const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-			const stderr = Buffer.concat(stderrChunks).toString("utf8");
+			const stderrBody = Buffer.concat(stderrChunks).toString("utf8");
+			const stderr = stderrTruncated ? `${stderrBody}\n… (stderr truncated)` : stderrBody;
 			finish(undefined, { stdout, stderr, exitCode: typeof code === "number" ? code : 1 });
 		});
 		if (options.stdin !== undefined) child.stdin.end(options.stdin);

@@ -45,9 +45,11 @@ export function formatPatchApproval(snapshot: FrozenPatch, diff: string): string
 	if (diff.length <= 1500) {
 		return [...header, "", diff.trimEnd()].join("\n");
 	}
-	return [...header, "", `(patch is ${diff.length} bytes; the file above is the exact bytes that will be applied)`].join(
-		"\n",
-	);
+	return [
+		...header,
+		"",
+		`(patch is ${diff.length} bytes; the file above is the exact bytes that will be applied)`,
+	].join("\n");
 }
 
 export async function writeFrozenPatch(options: {

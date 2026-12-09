@@ -5,13 +5,21 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { applyTrustedDiff, DiffRejectedError, runGit, validateAgentDiff } from "../src/sandbox/diff.ts";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { parseCliConfig } from "../src/config.ts";
+import { buildReviewRubric } from "../src/extension/prompts.ts";
+import { buildRepoAgentRubric } from "../src/extension/repo-prompts.ts";
+import type { GitHubAdapter } from "../src/git.ts";
 import { createDisposableClone } from "../src/sandbox/clone.ts";
+import { applyTrustedDiff, DiffRejectedError, runGit, validateAgentDiff } from "../src/sandbox/diff.ts";
+import { trustedGitArgs } from "../src/sandbox/git-flags.ts";
 import { SandboxManager, SandboxUnavailableError } from "../src/sandbox/manager.ts";
 import { sandboxName } from "../src/sandbox/names.ts";
 import { resolveSandboxPath } from "../src/sandbox/tools.ts";
-import { trustedGitArgs } from "../src/sandbox/git-flags.ts";
-import { createTempGitRepo } from "./helpers.ts";
+import { PrShepherd } from "../src/shepherd.ts";
+import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
 
 const CREDENTIAL_MARKER = "synthetic-gh-token-not-real";
 const fakeSbx = fileURLToPath(new URL("./fixtures/fake-sbx.mjs", import.meta.url));
@@ -65,7 +73,7 @@ function assertLogClean(records: { argv: string[]; sawSecret: boolean }[]): void
 		throw new Error("sbx process environment contained a credential variable");
 	}
 	for (const record of records) {
-			const secretAt = record.argv.indexOf("secret");
+		const secretAt = record.argv.indexOf("secret");
 		const secretSub = secretAt >= 0 ? record.argv[secretAt + 1] : undefined;
 		if ((secretAt >= 0 && secretSub !== "ls") || record.argv.some((arg) => arg.includes(CREDENTIAL_MARKER))) {
 			throw new Error("sbx argv contained a secret command or credential marker");
@@ -92,8 +100,51 @@ test("agent diffs reject escapes, git metadata, symlinks, and gitlinks", () => {
 		"",
 	].join("\n");
 	assert.deepEqual(validateAgentDiff(ok), ["src/a.ts"]);
+
+	// Deleting SQL/Markdown lines starting with `-- ` or adding `++ ` inside hunks must not be misparsed as headers.
+	const hunkWithDashes = [
+		"diff --git a/db/query.sql b/db/query.sql",
+		"--- a/db/query.sql",
+		"+++ b/db/query.sql",
+		"@@ -1,3 +1,3 @@",
+		"--- ../secret",
+		"--- ",
+		" SELECT 1;",
+		"+++ /etc/passwd",
+		"+++ a\\b",
+		"\\ No newline at end of file",
+		"",
+	].join("\n");
+	assert.deepEqual(validateAgentDiff(hunkWithDashes), ["db/query.sql"]);
+
+	// Paths with spaces and git-quoted UTF-8 paths are accepted and decoded accurately.
+	const spacesAndUtf8 = [
+		"diff --git a/docs/my file.md b/docs/my file.md",
+		"--- a/docs/my file.md\t",
+		"+++ b/docs/my file.md\t",
+		"@@ -1 +1 @@",
+		"-old",
+		"+new",
+		'diff --git "a/src/caf\\303\\251.ts" "b/src/caf\\303\\251.ts"',
+		'--- "a/src/caf\\303\\251.ts"',
+		'+++ "b/src/caf\\303\\251.ts"',
+		"@@ -1 +1 @@",
+		"-1",
+		"+2",
+		"",
+	].join("\n");
+	assert.deepEqual(validateAgentDiff(spacesAndUtf8), ["docs/my file.md", "src/café.ts"]);
+
 	assert.throws(() => validateAgentDiff("diff --git a/.git/config b/.git/config\n"), DiffRejectedError);
 	assert.throws(() => validateAgentDiff("diff --git a/../etc/passwd b/../etc/passwd\n"), DiffRejectedError);
+	assert.throws(
+		() => validateAgentDiff("diff --git a/safe.txt b/safe.txt\ncopy from safe.txt\ncopy to .git/hooks/evil\n"),
+		/git metadata/,
+	);
+	assert.throws(
+		() => validateAgentDiff("diff --git a/safe.txt b/safe.txt\ncopy from safe.txt\ncopy to ../escape.txt\n"),
+		/escapes/,
+	);
 	assert.throws(() => validateAgentDiff("diff --git a/link b/link\nnew file mode 120000\n"), /symlink or submodule/);
 	assert.throws(() => validateAgentDiff("diff --git a/sub b/sub\nnew file mode 160000\n"), /symlink or submodule/);
 	assert.throws(() => validateAgentDiff("not a diff"), /not a git diff/);
@@ -104,9 +155,12 @@ test("sandbox paths stay inside the workspace", () => {
 	const trusted = "/trusted/repo";
 	const workdir = "/workspace/repo";
 	assert.equal(resolveSandboxPath(trusted, workdir, "src/a.ts"), "/workspace/repo/src/a.ts");
+	assert.equal(resolveSandboxPath(trusted, workdir, "./src//./a.ts"), "/workspace/repo/src/a.ts");
 	assert.equal(resolveSandboxPath(trusted, workdir, "/trusted/repo/src/a.ts"), "/workspace/repo/src/a.ts");
+	assert.equal(resolveSandboxPath(trusted, workdir, "/trusted/repo/./src//a.ts"), "/workspace/repo/src/a.ts");
 	assert.throws(() => resolveSandboxPath(trusted, workdir, "/etc/passwd"), /outside/);
 	assert.throws(() => resolveSandboxPath(trusted, workdir, "../secret"), DiffRejectedError);
+	assert.throws(() => resolveSandboxPath(trusted, workdir, ".git/config"), DiffRejectedError);
 });
 
 test("trusted git flags disable hooks and commit aliases", () => {
@@ -203,7 +257,8 @@ test("fake sbx routes lifecycle, exec, network opt-in, and refuses a leaked env"
 		assert.match(flat, /--static-mcp none/);
 		assert.match(flat, /exec .* bash -lc echo hi/);
 		assert.match(flat, /--clone/);
-		assert.match(flat, / tee /);
+		assert.match(flat, /cat > "\$1"/);
+		assert.match(flat, /secret ls --global --json/);
 		assert.equal(manager.workdir(target.id), "/home/agent/workspace");
 		const pwdArgv = records.filter((record) => record.argv.includes("pwd"));
 		assert.ok(pwdArgv.length > 0);
@@ -214,7 +269,8 @@ test("fake sbx routes lifecycle, exec, network opt-in, and refuses a leaked env"
 		assert.ok(
 			records.some(
 				(record) =>
-					record.argv.includes("--show-toplevel") && record.argv[record.argv.indexOf("-w") + 1] === "/home/agent/workspace",
+					record.argv.includes("--show-toplevel") &&
+					record.argv[record.argv.indexOf("-w") + 1] === "/home/agent/workspace",
 			),
 		);
 		assert.equal(notices.length, 0);
@@ -253,6 +309,7 @@ test("fake sbx routes lifecycle, exec, network opt-in, and refuses a leaked env"
 		const regFlat = regLog.map((record) => record.argv.join(" ")).join("\n");
 		assert.doesNotMatch(regFlat, /--deny-network/);
 		assert.match(regFlat, /policy allow network/);
+		assert.match(regFlat, /--protocol tcp /);
 		assert.match(regFlat, /registry\.npmjs\.org/);
 		assert.ok(regNotices.some((notice) => notice.includes("WARNING") && notice.includes("global")));
 		await reg.shutdown();
@@ -291,7 +348,8 @@ test("guest HEAD mismatch and credential checks fail closed", async () => {
 			{ env: { SBX_SSH_FORWARDING: "true" }, pattern: /ssh.agentForwardingEnabled is not false/ },
 			{ env: { SBX_SETTINGS_FAIL: "1" }, pattern: /Cannot read sbx setting/ },
 			{ env: { SBX_SSH_SOCKET: "/tmp/ssh-agent.sock" }, pattern: /ssh.agentSocketPath is set/ },
-			{ env: { SBX_LIST_NONEMPTY: "1" }, pattern: /stored secrets/ },
+			{ env: { SBX_LIST_NONEMPTY: "1" }, pattern: /stored global secrets/ },
+			{ env: { SBX_LIST_INVALID_JSON: "1" }, pattern: /stored global secrets/ },
 			{ env: { SBX_LIST_FAIL: "1" }, pattern: /Cannot list sbx secrets/ },
 			{ env: { SBX_PRINTENV_EXIT: "1" }, pattern: /printenv inside the sandbox failed/ },
 			{ env: { SBX_PRINTENV_RAW: "this is not an env\n" }, pattern: /not parseable/ },
@@ -587,6 +645,303 @@ test("sandbox export applies inside the trusted checkout and does not run the cl
 		const body = await fs.readFile(authPath, "utf8");
 		assert.equal(body.includes("debug"), false);
 		await manager.shutdown();
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("SandboxManager serializes parallel ensure, cleans up on workdir failure, handles large writes/stderr, multiline env, empty git helper, and host-only registry secrets", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-sbx-hardening-"));
+	try {
+		const { repoPath } = await createTempGitRepo(root);
+		const { binDir, logPath, stateDir } = await makeFakeSbx(root);
+		const home = path.join(root, "home");
+		await fs.mkdir(home, { recursive: true });
+		const env = {
+			...childEnv(root, binDir, logPath, stateDir),
+			SBX_ENV_MULTILINE: "1",
+			SBX_GIT_HELPER: "empty",
+			SBX_LIST_REGISTRY_HOST_ONLY: "1",
+			SBX_BIG_STDERR: "1",
+		};
+		const manager = new SandboxManager({
+			mode: "sbx",
+			network: "deny",
+			clonesDir: path.join(root, "clones"),
+			env,
+		});
+		const target = {
+			id: "pr:acme/demo#42",
+			owner: "acme",
+			repo: "demo",
+			prNumber: 42,
+			trustedWorktree: repoPath,
+			network: "deny" as const,
+			extraAllow: [],
+		};
+
+		// Parallel ensure() calls must serialize so sbx create is called exactly once.
+		await Promise.all([manager.ensure(target, "ro"), manager.ensure(target, "ro"), manager.ensure(target, "ro")]);
+		const records = await readLog(logPath);
+		const creates = records.filter((r) => r.argv.includes("create"));
+		assert.equal(creates.length, 1);
+
+		// Writing > 1MB must not fail on stdout echo limit.
+		await manager.enableWrites(target);
+		const bigPayload = "a".repeat(1200 * 1024);
+		await manager.writeFile(target, "/home/agent/workspace/big.txt", bigPayload);
+		const readBack = await manager.readFile(target, "/home/agent/workspace/big.txt");
+		assert.equal(readBack.length, bigPayload.length);
+
+		// Large stderr is capped rather than unbounded.
+		const noisy = await manager.runBash(target, "noisy");
+		assert.equal(noisy.exitCode, 0);
+		assert.ok(noisy.stderr.includes("stderr truncated"));
+		assert.ok(noisy.stderr.length < 600 * 1024);
+		await manager.shutdown();
+
+		// Workdir verification failure must clean up the sandbox, clone, and scratch dirs.
+		const failDir = path.join(root, "fail-workdir");
+		await fs.mkdir(failDir, { recursive: true });
+		const failFake = await makeFakeSbx(failDir);
+		const failClones = path.join(failDir, "clones");
+		const failManager = new SandboxManager({
+			mode: "sbx",
+			network: "deny",
+			clonesDir: failClones,
+			env: { ...childEnv(failDir, failFake.binDir, failFake.logPath, failFake.stateDir), SBX_HEAD_MISMATCH: "1" },
+		});
+		const failTarget = { ...target, id: "pr:acme/demo#43", prNumber: 43 };
+		await assert.rejects(() => failManager.ensure(failTarget, "rw"), /HEAD does not match/);
+		const sbxName = sandboxName({ owner: "acme", repo: "demo", prNumber: 43 });
+		await assert.rejects(fs.access(path.join(failFake.stateDir, sbxName)));
+		await assert.rejects(fs.access(path.join(failClones, sbxName)));
+		await assert.rejects(fs.access(path.join(failClones, `${sbxName}-scratch`)));
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("rubrics condition sandbox instructions on sandboxed mode and CLI config validates sandbox flags", () => {
+	assert.doesNotMatch(buildReviewRubric(false), /enable_writes/);
+	assert.doesNotMatch(buildReviewRubric(false), /## Sandbox/);
+	assert.match(buildReviewRubric(false, { sandboxed: true }), /## Sandbox/);
+	assert.match(buildReviewRubric(false, { sandboxed: true }), /enable_writes/);
+
+	assert.doesNotMatch(buildRepoAgentRubric(), /enable_writes/);
+	assert.doesNotMatch(buildRepoAgentRubric(), /## Sandbox/);
+	assert.match(buildRepoAgentRubric({ sandboxed: true }), /## Sandbox/);
+	assert.match(buildRepoAgentRubric({ sandboxed: true }), /enable_writes/);
+
+	const parsed = parseCliConfig(
+		["--sandbox", "off", "--sandbox-network", "registries", "--sandbox-agent", "codex", "--sandbox-template", "img:1"],
+		{},
+		undefined,
+		undefined,
+		{ cwd: process.cwd(), preloadedFile: { data: {} } },
+	);
+	assert.equal(parsed.config.sandbox, "off");
+	assert.equal(parsed.config.sandboxNetwork, "registries");
+	assert.equal(parsed.config.sandboxAgent, "codex");
+	assert.equal(parsed.config.sandboxTemplate, "img:1");
+
+	assert.throws(
+		() => parseCliConfig(["--sandbox"], {}, undefined, undefined, { cwd: process.cwd(), preloadedFile: { data: {} } }),
+		/Missing value for --sandbox/,
+	);
+	assert.throws(
+		() =>
+			parseCliConfig(["--sandbox-network"], {}, undefined, undefined, {
+				cwd: process.cwd(),
+				preloadedFile: { data: {} },
+			}),
+		/Missing value for --sandbox-network/,
+	);
+});
+
+test("sandboxed create_github_pr honors human overrideBranch and rolls back trusted worktree on publish failure", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-sbx-e2e-"));
+	try {
+		const { repoPath, prSha } = await createTempGitRepo(root);
+		const { binDir, logPath, stateDir } = await makeFakeSbx(root);
+		const home = path.join(root, "home");
+		await fs.mkdir(home, { recursive: true });
+		const authPath = path.join(repoPath, "auth.ts");
+		const original = await fs.readFile(authPath, "utf8");
+		await fs.writeFile(authPath, original.replace(" || role === 'debug'", ""));
+		const diff = spawnSync("git", ["diff", "--binary"], { cwd: repoPath, encoding: "utf8" }).stdout;
+		spawnSync("git", ["checkout", "--", "auth.ts"], { cwd: repoPath });
+		const diffFile = path.join(root, "canned.diff");
+		await fs.writeFile(diffFile, diff);
+
+		const oldPath = process.env.PATH;
+		const oldLog = process.env.SBX_LOG;
+		const oldState = process.env.SBX_STATE;
+		const oldCanned = process.env.SBX_CANNED_DIFF;
+		process.env.PATH = `${binDir}:${oldPath ?? "/usr/bin:/bin"}`;
+		process.env.SBX_LOG = logPath;
+		process.env.SBX_STATE = stateDir;
+		process.env.SBX_CANNED_DIFF = diffFile;
+
+		try {
+			const dbPath = path.join(root, "shepherd.sqlite");
+			const worktreesDir = path.join(root, "worktrees");
+			let createdBranch = "";
+			let createAttempts = 0;
+			let failNextCreate = true;
+			let lastRunWorktree = "";
+
+			const adapter: GitHubAdapter = {
+				async resolveOwnerRepo() {
+					return "acme/demo";
+				},
+				async listOpenPrs() {
+					return [];
+				},
+				async ensureWorktree() {
+					return repoPath;
+				},
+				async resolveDefaultBranch() {
+					return "main";
+				},
+				async ensureRepoWorktree({ ownerRepo, runId, worktreesDir: wtDir }) {
+					const wtPath = path.join(wtDir, `${ownerRepo.replace("/", "-")}-${runId}`);
+					await fs.mkdir(wtDir, { recursive: true });
+					await execFileAsync("git", ["worktree", "add", "--detach", wtPath, prSha], { cwd: repoPath });
+					lastRunWorktree = wtPath;
+					return { worktreePath: wtPath, baseSha: prSha };
+				},
+				async removeWorktree({ localRepoPath, worktreePath }) {
+					await execFileAsync("git", ["worktree", "remove", "--force", worktreePath], { cwd: localRepoPath }).catch(
+						() => fs.rm(worktreePath, { recursive: true, force: true }),
+					);
+				},
+				async getPrDiff() {
+					return { mode: "full", range: "HEAD~1..HEAD", changedFiles: "auth.ts", diff, truncated: false };
+				},
+				async getPrChecksAndComments() {
+					return "";
+				},
+				async postReview() {
+					return "posted";
+				},
+				async pushPrChanges({ baseHeadSha }) {
+					return { pushedSha: baseHeadSha, committed: false, output: "noop" };
+				},
+				async createPrFromWorktree({ branchName, worktreePath, baseSha }) {
+					createAttempts++;
+					const content = await fs.readFile(path.join(worktreePath, "auth.ts"), "utf8");
+					assert.equal(content.includes("debug"), false);
+					if (failNextCreate) {
+						failNextCreate = false;
+						throw new Error("remote rejected push");
+					}
+					createdBranch = branchName;
+					return {
+						branch: branchName,
+						title: "Fix auth",
+						url: "https://github.com/acme/demo/pull/99",
+						pushedSha: baseSha,
+						committed: true,
+						draft: false,
+						output: "ok",
+					};
+				},
+			};
+
+			const faux = fauxProvider({ provider: "faux", models: [{ id: "sbx-model" }] });
+			const models = createModels();
+			models.setProvider(faux.provider);
+
+			const shepherd = await PrShepherd.open(
+				{
+					config: {
+						dbPath,
+						worktreesDir,
+						pollIntervalMs: 60_000,
+						approvalTtlMs: 60_000,
+						includeDrafts: false,
+						initialRepos: [],
+						model: { provider: "faux", modelId: "sbx-model" },
+						sandbox: "sbx",
+						sandboxNetwork: "deny",
+					},
+					adapter,
+					models,
+				},
+				BACKGROUND_CONTEXT,
+			);
+
+			try {
+				await shepherd.addRepo(repoPath, BACKGROUND_CONTEXT);
+				faux.setResponses([
+					fauxAssistantMessage([fauxToolCall("enable_writes", {})], { stopReason: "toolUse" }),
+					fauxAssistantMessage(
+						[
+							fauxToolCall("create_github_pr", {
+								branchName: "agent/original-branch",
+								commitMessage: "fix auth",
+								title: "Fix auth",
+								body: "Remove debug role",
+							}),
+						],
+						{ stopReason: "toolUse" },
+					),
+					fauxAssistantMessage(
+						[
+							fauxToolCall("create_github_pr", {
+								branchName: "agent/retry-branch",
+								commitMessage: "fix auth",
+								title: "Fix auth",
+								body: "Remove debug role",
+							}),
+						],
+						{ stopReason: "toolUse" },
+					),
+					fauxAssistantMessage("Created the PR.", { stopReason: "stop" }),
+				]);
+
+				const run = await shepherd.startRepoRun(
+					"acme/demo",
+					{ skills: [], prompt: "Fix auth and open PR" },
+					BACKGROUND_CONTEXT,
+				);
+				await waitUntil(async () => {
+					const approvals = await shepherd.listPendingApprovals(BACKGROUND_CONTEXT);
+					return approvals.some((a) => a.kind === "create_pr" && a.runId === run.ref.id);
+				});
+
+				// First attempt fails after publishFrozen applied the patch; worktree must roll back cleanly.
+				await shepherd.decideApproval(run.ref.id, { allow: true }, BACKGROUND_CONTEXT);
+				await waitUntil(async () => {
+					const approvals = await shepherd.listPendingApprovals(BACKGROUND_CONTEXT);
+					return createAttempts === 1 && approvals.some((a) => a.kind === "create_pr" && a.runId === run.ref.id);
+				});
+				const afterRollback = await fs.readFile(path.join(lastRunWorktree, "auth.ts"), "utf8");
+				assert.equal(afterRollback.includes("debug"), true, "failed publish must roll back applied diff");
+
+				// Retry succeeds and honors human overrideBranchName.
+				await shepherd.decideApproval(
+					run.ref.id,
+					{ allow: true, overrideBranchName: "human/renamed-branch" },
+					BACKGROUND_CONTEXT,
+				);
+				await waitUntil(async () => createdBranch === "human/renamed-branch");
+				assert.equal(createdBranch, "human/renamed-branch");
+				assert.equal(createAttempts, 2);
+			} finally {
+				await shepherd.close(BACKGROUND_CONTEXT);
+			}
+		} finally {
+			if (oldPath === undefined) delete process.env.PATH;
+			else process.env.PATH = oldPath;
+			if (oldLog === undefined) delete process.env.SBX_LOG;
+			else process.env.SBX_LOG = oldLog;
+			if (oldState === undefined) delete process.env.SBX_STATE;
+			else process.env.SBX_STATE = oldState;
+			if (oldCanned === undefined) delete process.env.SBX_CANNED_DIFF;
+			else process.env.SBX_CANNED_DIFF = oldCanned;
+		}
 	} finally {
 		await fs.rm(root, { recursive: true, force: true });
 	}

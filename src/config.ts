@@ -1,22 +1,22 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parse as parseToml } from "smol-toml";
-import type { ModelThinkingLevel, Models, MutableModels } from "@earendil-works/pi-ai";
+import type { Models, ModelThinkingLevel, MutableModels } from "@earendil-works/pi-ai";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import type { ModelRef } from "@earendil-works/pi-durable";
+import { parse as parseToml } from "smol-toml";
 import {
 	createPiCredentialStore,
+	type LoadedPiConfig,
 	loadPiCustomProviders,
+	type PiModelConfig,
+	type PiProviderConfig,
 	registerCustomProviders,
 	resolvePiAgentDir,
 	VALID_THINKING_LEVELS,
-	type LoadedPiConfig,
-	type PiModelConfig,
-	type PiProviderConfig,
 } from "./pi-models.ts";
 import type { SandboxNetwork } from "./sandbox/argv.ts";
-import { VALID_SKILL_SOURCES, type SkillSource } from "./skills.ts";
+import { type SkillSource, VALID_SKILL_SOURCES } from "./skills.ts";
 
 export interface SelectableModel {
 	readonly provider: string;
@@ -1069,6 +1069,7 @@ export function writeStarterConfig(
 		'# sandbox = "off" keeps unsandboxed host tools and prints a warning.',
 		'# sandbox = "sbx"',
 		'# sandbox_network = "deny"          # or "registries" to opt into package-registry egress',
+		'# sandbox_network_allow = []        # extra allowed hosts when sandbox_network = "registries"',
 		'# sandbox_agent = "shell"',
 		'# sandbox_template = ""            # optional sbx --template image',
 		"",
@@ -1408,10 +1409,12 @@ export function parseCliConfig(
 			autoReviewFilter = true;
 		} else if (arg === "--sandbox") {
 			const next = argv[++i];
+			if (!next) throw new Error('Missing value for --sandbox. Expected "sbx" or "off".');
 			const parsed = parseSandboxMode(next);
 			if (parsed) sandboxMode = parsed;
 		} else if (arg === "--sandbox-network") {
 			const next = argv[++i];
+			if (!next) throw new Error('Missing value for --sandbox-network. Expected "deny" or "registries".');
 			const parsed = parseSandboxNetwork(next);
 			if (parsed) sandboxNetwork = parsed;
 		} else if (arg === "--sandbox-agent") {
