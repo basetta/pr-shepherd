@@ -2,7 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { assertSafeRepoPath } from "./diff.ts";
-import { SandboxUnavailableError, type SandboxManager, type SandboxTarget } from "./manager.ts";
+import { type SandboxManager, type SandboxTarget, SandboxUnavailableError } from "./manager.ts";
 
 type ToolText = { type: "text"; text: string };
 type ToolResult = { output: ToolText[]; isError?: boolean };
@@ -24,22 +24,33 @@ export function resolveSandboxPath(trustedWorktree: string, workdir: string, use
 	if (absolute) {
 		const trusted = trustedWorktree.replace(/\\/g, "/").replace(/\/+$/, "");
 		if (normalized === trusted || normalized.startsWith(`${trusted}/`)) {
-			const rel = normalized.slice(trusted.length).replace(/^\/+/, "");
+			const rel = normalizeRelativeSandboxPath(normalized.slice(trusted.length).replace(/^\/+/, ""));
 			if (!rel) return workdir;
 			assertSafeRepoPath(rel);
 			return joinPosix(workdir, rel);
 		}
 		const root = workdir.replace(/\/+$/, "");
 		if (normalized === root || normalized.startsWith(`${root}/`)) {
-			const rel = normalized === root ? "" : normalized.slice(root.length + 1);
+			const rel = normalized === root ? "" : normalizeRelativeSandboxPath(normalized.slice(root.length + 1));
 			if (rel) assertSafeRepoPath(rel);
 			return rel ? joinPosix(root, rel) : root;
 		}
 		throw new Error("Path is outside the sandbox workspace.");
 	}
-	const rel = normalized.replace(/^\.\//, "");
+	const rel = normalizeRelativeSandboxPath(normalized);
+	if (!rel) return workdir;
 	assertSafeRepoPath(rel);
 	return joinPosix(workdir, rel);
+}
+
+function normalizeRelativeSandboxPath(raw: string): string {
+	// Collapse harmless `./` and repeated `/` segments without allowing `..` to be resolved away.
+	const parts: string[] = [];
+	for (const part of raw.split("/")) {
+		if (part === "" || part === ".") continue;
+		parts.push(part);
+	}
+	return parts.join("/");
 }
 
 function joinPosix(root: string, rel: string): string {
@@ -240,21 +251,25 @@ function applyEdits(
 	filePath: string,
 ): string {
 	if (!edits.length) throw new Error("Edit requires at least one replacement.");
+	const usesCrlf = original.includes("\r\n");
+	const normalized = usesCrlf ? original.replace(/\r\n/g, "\n") : original;
 	const spans: { start: number; end: number; newText: string }[] = [];
 	for (const edit of edits) {
 		if (!edit.oldText) throw new Error("oldText must not be empty.");
-		const start = original.indexOf(edit.oldText);
+		const oldNorm = usesCrlf ? edit.oldText.replace(/\r\n/g, "\n") : edit.oldText;
+		const newNorm = usesCrlf ? edit.newText.replace(/\r\n/g, "\n") : edit.newText;
+		const start = normalized.indexOf(oldNorm);
 		if (start < 0) throw new Error(`oldText was not found in ${filePath}.`);
-		if (original.indexOf(edit.oldText, start + 1) >= 0) throw new Error(`oldText is not unique in ${filePath}.`);
-		spans.push({ start, end: start + edit.oldText.length, newText: edit.newText });
+		if (normalized.indexOf(oldNorm, start + 1) >= 0) throw new Error(`oldText is not unique in ${filePath}.`);
+		spans.push({ start, end: start + oldNorm.length, newText: newNorm });
 	}
 	spans.sort((a, b) => a.start - b.start);
 	for (let i = 1; i < spans.length; i++) {
 		if (spans[i]!.start < spans[i - 1]!.end) throw new Error("Edits overlap. Merge them into one replacement.");
 	}
-	let next = original;
+	let next = normalized;
 	for (const span of [...spans].reverse()) {
 		next = next.slice(0, span.start) + span.newText + next.slice(span.end);
 	}
-	return next;
+	return usesCrlf ? next.replace(/\n/g, "\r\n") : next;
 }

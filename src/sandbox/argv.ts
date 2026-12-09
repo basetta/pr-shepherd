@@ -82,7 +82,7 @@ export function sbxCreateArgv(input: CreateArgvInput): string[] {
 }
 
 export function sbxAllowArgv(name: string, hosts: readonly string[]): string[] {
-	return ["--no-input", "policy", "allow", "network", "--sandbox", name, "--protocol", "tcp,udp", hosts.join(",")];
+	return ["--no-input", "policy", "allow", "network", "--sandbox", name, "--protocol", "tcp", hosts.join(",")];
 }
 
 /**

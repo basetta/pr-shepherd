@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { trustedGitArgs } from "./git-flags.ts";
 import { redactErrorText } from "./redact.ts";
 
@@ -13,47 +14,155 @@ export class DiffRejectedError extends Error {
 	}
 }
 
-function parseQuotedOrPlain(input: string, prefix: "a/" | "b/"): { readonly path: string; readonly rest: string } {
-	let token = "";
-	let restStart = 0;
-	if (input.startsWith('"')) {
-		let i = 1;
-		while (i < input.length) {
-			const ch = input[i]!;
-			if (ch === '"') {
-				restStart = i + 1;
-				break;
-			}
-			if (ch === "\\" && i + 1 < input.length) {
-				const next = input[i + 1]!;
-				if (next === "n") token += "\n";
-				else if (next === "t") token += "\t";
-				else if (next === "\\" || next === '"') token += next;
-				else if (/[0-7]/.test(next)) {
-					const oct = input.slice(i + 1, i + 4);
-					if (/^[0-7]{3}$/.test(oct)) {
-						token += String.fromCharCode(Number.parseInt(oct, 8));
-						i += 4;
-						continue;
-					}
-					token += next;
-				} else {
-					token += next;
-				}
-				i += 2;
-				continue;
-			}
-			token += ch;
-			i++;
-		}
-		if (restStart === 0) throw new DiffRejectedError("Diff header has an unterminated quoted path.");
-	} else {
-		const space = input.indexOf(" ");
-		token = space === -1 ? input : input.slice(0, space);
-		restStart = space === -1 ? input.length : space + 1;
+function scanQuotedToken(input: string): { readonly raw: string; readonly endIndex: number } {
+	if (!input.startsWith('"')) {
+		throw new DiffRejectedError("Expected a quoted diff path.");
 	}
-	if (!token.startsWith(prefix)) throw new DiffRejectedError("Diff header path is not a git a/ or b/ path.");
-	return { path: token.slice(prefix.length), rest: input.slice(restStart).trimStart() };
+	let i = 1;
+	while (i < input.length) {
+		const ch = input[i]!;
+		if (ch === '"') return { raw: input.slice(0, i + 1), endIndex: i + 1 };
+		if (ch === "\\") {
+			i += 2;
+			continue;
+		}
+		i++;
+	}
+	throw new DiffRejectedError("Diff header has an unterminated quoted path.");
+}
+
+function decodeGitQuotedPath(quoted: string): string {
+	if (!quoted.startsWith('"') || !quoted.endsWith('"') || quoted.length < 2) {
+		throw new DiffRejectedError("Diff header has an invalid quoted path.");
+	}
+	const bytes: number[] = [];
+	let i = 1;
+	const end = quoted.length - 1;
+	while (i < end) {
+		const ch = quoted[i]!;
+		if (ch === "\\" && i + 1 < end) {
+			const next = quoted[i + 1]!;
+			if (next === "a") bytes.push(0x07);
+			else if (next === "b") bytes.push(0x08);
+			else if (next === "f") bytes.push(0x0c);
+			else if (next === "n") bytes.push(0x0a);
+			else if (next === "r") bytes.push(0x0d);
+			else if (next === "t") bytes.push(0x09);
+			else if (next === "v") bytes.push(0x0b);
+			else if (next === "\\" || next === '"') bytes.push(next.charCodeAt(0));
+			else if (/[0-7]/.test(next)) {
+				const oct = quoted.slice(i + 1, i + 4);
+				if (/^[0-7]{3}$/.test(oct)) {
+					bytes.push(Number.parseInt(oct, 8));
+					i += 4;
+					continue;
+				}
+				for (const b of Buffer.from(next, "utf8")) bytes.push(b);
+			} else {
+				for (const b of Buffer.from(next, "utf8")) bytes.push(b);
+			}
+			i += 2;
+			continue;
+		}
+		for (const b of Buffer.from(ch, "utf8")) bytes.push(b);
+		i++;
+	}
+	return Buffer.from(bytes).toString("utf8");
+}
+
+function parseDiffGitHeader(rest: string): readonly [string, string] {
+	let aRaw: string;
+	let bRaw: string;
+	if (rest.startsWith('"')) {
+		const first = scanQuotedToken(rest);
+		aRaw = decodeGitQuotedPath(first.raw);
+		if (rest[first.endIndex] !== " ") {
+			throw new DiffRejectedError("Diff header is missing the second path.");
+		}
+		const secondPart = rest.slice(first.endIndex + 1);
+		if (secondPart.startsWith('"')) {
+			const second = scanQuotedToken(secondPart);
+			if (second.endIndex !== secondPart.length) {
+				throw new DiffRejectedError("Diff header has unexpected trailing content.");
+			}
+			bRaw = decodeGitQuotedPath(second.raw);
+		} else {
+			bRaw = secondPart;
+		}
+	} else if (rest.endsWith('"')) {
+		const split = rest.indexOf(' "b/');
+		if (split < 0) {
+			throw new DiffRejectedError("Diff header path is not a git a/ or b/ path.");
+		}
+		aRaw = rest.slice(0, split);
+		const secondPart = rest.slice(split + 1);
+		const second = scanQuotedToken(secondPart);
+		if (second.endIndex !== secondPart.length) {
+			throw new DiffRejectedError("Diff header has unexpected trailing content.");
+		}
+		bRaw = decodeGitQuotedPath(second.raw);
+	} else {
+		if (!rest.startsWith("a/")) {
+			throw new DiffRejectedError("Diff header path is not a git a/ or b/ path.");
+		}
+		const splits: number[] = [];
+		let searchFrom = 2;
+		while (searchFrom < rest.length) {
+			const idx = rest.indexOf(" b/", searchFrom);
+			if (idx < 0) break;
+			splits.push(idx);
+			searchFrom = idx + 1;
+		}
+		if (splits.length === 0) {
+			throw new DiffRejectedError("Diff header path is not a git a/ or b/ path.");
+		}
+		let chosen: number | undefined;
+		if (splits.length === 1) {
+			chosen = splits[0];
+		} else {
+			chosen = splits.find((idx) => rest.slice(2, idx) === rest.slice(idx + 3));
+		}
+		if (chosen === undefined) {
+			throw new DiffRejectedError("Diff header path is ambiguous.");
+		}
+		aRaw = rest.slice(0, chosen);
+		bRaw = rest.slice(chosen + 1);
+	}
+	if (!aRaw.startsWith("a/") || !bRaw.startsWith("b/")) {
+		throw new DiffRejectedError("Diff header path is not a git a/ or b/ path.");
+	}
+	return [aRaw.slice(2), bRaw.slice(2)];
+}
+
+function parseUnifiedFileHeader(raw: string, prefix: "a/" | "b/"): string | undefined {
+	if (raw === "/dev/null" || raw.startsWith("/dev/null\t")) return undefined;
+	let decoded: string;
+	if (raw.startsWith('"')) {
+		const token = scanQuotedToken(raw);
+		const trailing = raw.slice(token.endIndex);
+		if (trailing.length > 0 && !trailing.startsWith("\t")) {
+			throw new DiffRejectedError("Diff file header has unexpected trailing content.");
+		}
+		decoded = decodeGitQuotedPath(token.raw);
+	} else {
+		const tab = raw.indexOf("\t");
+		decoded = tab >= 0 ? raw.slice(0, tab) : raw;
+	}
+	if (!decoded.startsWith(prefix)) {
+		throw new DiffRejectedError("Diff file header path is not a git a/ or b/ path.");
+	}
+	return decoded.slice(prefix.length);
+}
+
+function parsePlainOrQuotedHeaderPath(raw: string): string {
+	if (raw.startsWith('"')) {
+		const token = scanQuotedToken(raw);
+		if (token.endIndex !== raw.length) {
+			throw new DiffRejectedError("Diff header path has unexpected trailing content.");
+		}
+		return decodeGitQuotedPath(token.raw);
+	}
+	return raw;
 }
 
 export function assertSafeRepoPath(rel: string): void {
@@ -74,10 +183,13 @@ export function assertSafeRepoPath(rel: string): void {
 }
 
 const LINK_OR_GITLINK = /(?:^| )(120000|160000)\b/;
+const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const BINARY_PAYLOAD = /^[A-Za-z][0-9A-Za-z!#$%&()*+\-;<=>?@^_`{|}~]*$/;
 
 /**
  * Reject diffs that escape the repo, touch `.git`, or introduce a symlink or gitlink.
- * Returns the repo-relative paths the diff writes.
+ * Tracks header vs. hunk/binary state so hunk lines starting with `--- ` or `+++ `
+ * are not misparsed as file headers. Returns the repo-relative paths the diff writes.
  */
 export function validateAgentDiff(diff: string): string[] {
 	if (Buffer.byteLength(diff) > MAX_EXPORT_DIFF_BYTES) {
@@ -88,34 +200,139 @@ export function validateAgentDiff(diff: string): string[] {
 	if (!trimmed.includes("diff --git ")) {
 		throw new DiffRejectedError("Agent diff is not a git diff.");
 	}
+	const lines = diff.split("\n");
+	if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+
 	const paths: string[] = [];
-	for (const line of diff.split("\n")) {
-		if (line.startsWith("diff --git ")) {
-			const a = parseQuotedOrPlain(line.slice("diff --git ".length), "a/");
-			const b = parseQuotedOrPlain(a.rest, "b/");
-			for (const candidate of [a.path, b.path]) {
-				assertSafeRepoPath(candidate);
-				paths.push(candidate);
+	let state: "none" | "header" | "hunk" | "binary" = "none";
+	let oldRemaining = 0;
+	let newRemaining = 0;
+	let sawGitHeader = false;
+
+	for (const rawLine of lines) {
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+
+		if (state === "hunk") {
+			if (line.startsWith(" ")) {
+				oldRemaining--;
+				newRemaining--;
+			} else if (line.startsWith("-")) {
+				oldRemaining--;
+			} else if (line.startsWith("+")) {
+				newRemaining--;
+			} else if (line === "\\ No newline at end of file") {
+				continue;
+			} else {
+				throw new DiffRejectedError("Malformed diff hunk.");
+			}
+			if (oldRemaining < 0 || newRemaining < 0) {
+				throw new DiffRejectedError("Malformed diff hunk line count.");
+			}
+			if (oldRemaining === 0 && newRemaining === 0) {
+				state = "header";
 			}
 			continue;
 		}
-		if (line.startsWith("rename from ") || line.startsWith("rename to ")) {
-			const rel = line.startsWith("rename from ") ? line.slice("rename from ".length) : line.slice("rename to ".length);
-			assertSafeRepoPath(rel.trim());
-			paths.push(rel.trim());
+
+		if (state === "binary") {
+			if (line.startsWith("diff --git ")) {
+				state = "header";
+			} else if (line === "" || /^(?:literal|delta) \d+$/.test(line) || BINARY_PAYLOAD.test(line)) {
+				continue;
+			} else {
+				throw new DiffRejectedError("Malformed binary patch.");
+			}
+		}
+
+		if (line.startsWith("diff --git ")) {
+			sawGitHeader = true;
+			state = "header";
+			const [aPath, bPath] = parseDiffGitHeader(line.slice("diff --git ".length));
+			assertSafeRepoPath(aPath);
+			assertSafeRepoPath(bPath);
+			paths.push(aPath, bPath);
 			continue;
 		}
-		if (line.startsWith("--- ") || line.startsWith("+++ ")) {
-			const raw = line.slice(4).trim();
-			if (raw === "/dev/null") continue;
-			const rel = raw.startsWith("a/") || raw.startsWith("b/") ? raw.slice(2) : raw;
-			assertSafeRepoPath(rel);
-			paths.push(rel);
+
+		if (state === "none") {
+			if (line === "") continue;
+			throw new DiffRejectedError("Agent diff is not a git diff.");
+		}
+
+		if (line === "\\ No newline at end of file" || line === "") {
 			continue;
 		}
-		if (/^(?:new file mode|deleted file mode|old mode|new mode|index )\b/.test(line) && LINK_OR_GITLINK.test(line)) {
-			throw new DiffRejectedError("Diff contains a symlink or submodule change.");
+
+		if (line.startsWith("@@ ")) {
+			const match = HUNK_HEADER.exec(line);
+			if (!match) {
+				throw new DiffRejectedError("Malformed diff hunk header.");
+			}
+			oldRemaining = match[2] !== undefined ? Number.parseInt(match[2], 10) : 1;
+			newRemaining = match[4] !== undefined ? Number.parseInt(match[4], 10) : 1;
+			state = oldRemaining === 0 && newRemaining === 0 ? "header" : "hunk";
+			continue;
 		}
+
+		if (line === "GIT binary patch") {
+			state = "binary";
+			continue;
+		}
+
+		for (const prefix of ["rename from ", "rename to ", "copy from ", "copy to "] as const) {
+			if (line.startsWith(prefix)) {
+				const rel = parsePlainOrQuotedHeaderPath(line.slice(prefix.length));
+				assertSafeRepoPath(rel);
+				paths.push(rel);
+				state = "header";
+				break;
+			}
+		}
+		if (
+			line.startsWith("rename from ") ||
+			line.startsWith("rename to ") ||
+			line.startsWith("copy from ") ||
+			line.startsWith("copy to ")
+		) {
+			continue;
+		}
+
+		if (line.startsWith("--- ")) {
+			const rel = parseUnifiedFileHeader(line.slice(4), "a/");
+			if (rel !== undefined) {
+				assertSafeRepoPath(rel);
+				paths.push(rel);
+			}
+			continue;
+		}
+		if (line.startsWith("+++ ")) {
+			const rel = parseUnifiedFileHeader(line.slice(4), "b/");
+			if (rel !== undefined) {
+				assertSafeRepoPath(rel);
+				paths.push(rel);
+			}
+			continue;
+		}
+
+		if (/^(?:new file mode|deleted file mode|old mode|new mode|index )\b/.test(line)) {
+			if (LINK_OR_GITLINK.test(line)) {
+				throw new DiffRejectedError("Diff contains a symlink or submodule change.");
+			}
+			continue;
+		}
+
+		if (/^(?:similarity index|dissimilarity index) \d+%$/.test(line)) {
+			continue;
+		}
+
+		throw new DiffRejectedError("Diff contains an unrecognized header line.");
+	}
+
+	if (!sawGitHeader) {
+		throw new DiffRejectedError("Agent diff is not a git diff.");
+	}
+	if (state === "hunk" && (oldRemaining > 0 || newRemaining > 0)) {
+		throw new DiffRejectedError("Diff hunk is truncated.");
 	}
 	return [...new Set(paths)];
 }
@@ -164,6 +381,8 @@ export async function runGit(
 			env: { ...env, GIT_TERMINAL_PROMPT: "0" },
 			stdio: ["pipe", "pipe", "pipe"],
 		});
+		const stdoutDecoder = new StringDecoder("utf8");
+		const stderrDecoder = new StringDecoder("utf8");
 		let stdout = "";
 		let stderr = "";
 		let settled = false;
@@ -179,13 +398,15 @@ export async function runGit(
 			finish(new Error("git timed out"));
 		}, timeoutMs);
 		child.stdout.on("data", (chunk: Buffer) => {
-			stdout += chunk.toString("utf8");
+			stdout += stdoutDecoder.write(chunk);
 		});
 		child.stderr.on("data", (chunk: Buffer) => {
-			stderr += chunk.toString("utf8");
+			stderr += stderrDecoder.write(chunk);
 		});
 		child.on("error", (err) => finish(new Error(`git failed to start: ${err.message}`)));
 		child.on("close", (code) => {
+			stdout += stdoutDecoder.end();
+			stderr += stderrDecoder.end();
 			finish(undefined, { stdout, stderr, exitCode: typeof code === "number" ? code : 1 });
 		});
 		if (options?.stdin !== undefined) child.stdin.end(options.stdin);
@@ -238,4 +459,18 @@ export async function applyTrustedDiff(options: {
 		throw new DiffRejectedError("git rev-parse failed after commit.");
 	}
 	return { applied: true, committed: true, sha: head.stdout.trim() };
+}
+
+/**
+ * Roll back the trusted checkout to `baseSha` and remove untracked files left behind
+ * when a push or PR creation fails after a frozen patch was applied.
+ */
+export async function rollbackTrustedWorktree(
+	worktreePath: string,
+	baseSha: string,
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+	const root = path.resolve(worktreePath);
+	await runGit(["reset", "--hard", baseSha], root, env).catch(() => {});
+	await runGit(["clean", "-fd"], root, env).catch(() => {});
 }

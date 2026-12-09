@@ -1,8 +1,8 @@
 import { defineTool, type JsonObject } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import { approvalSignalKey, CreatePrApproval, RepoRunDoc, ShepherdRegistryDoc, type PrFinding } from "../state.ts";
-import type { PrShepherdExtensionOptions } from "./types.ts";
+import { approvalSignalKey, CreatePrApproval, type PrFinding, RepoRunDoc, ShepherdRegistryDoc } from "../state.ts";
 import { freezeSandboxApproval, resolveConversationSandbox } from "./sandbox-bind.ts";
+import type { PrShepherdExtensionOptions } from "./types.ts";
 
 export function createRepoAgentTools(options: PrShepherdExtensionOptions) {
 	const recordRepoReportTool = defineTool({
@@ -147,28 +147,29 @@ export function createRepoAgentTools(options: PrShepherdExtensionOptions) {
 			}
 			const sigState = await api.readSignal(CreatePrApproval, sigKey, context);
 			const sigVal = sigState?.kind === "value" ? sigState.value : undefined;
-			const effectiveBranch = sigVal?.overrideBranch?.trim() || args.branchName;
+			const humanOverrideBranch = sigVal?.overrideBranch?.trim();
+			const effectiveBranch = humanOverrideBranch || args.branchName;
 			const effectiveCommitMessage = sigVal?.overrideCommitMessage?.trim() || args.commitMessage;
 			const effectiveTitle = sigVal?.overrideTitle?.trim() || args.title;
 			const effectiveBody = sigVal?.overrideBody ?? args.body;
 			const effectiveDraft = sigVal?.overrideDraft ?? Boolean(args.draft);
-			if (frozenPatch && effectiveBranch !== frozenPatch.headRef) {
-				return {
-					output: [
-						{
-							type: "text",
-							text: `Approved patch is bound to branch ${frozenPatch.headRef}. Refusing to publish it to ${effectiveBranch}. Request approval again.`,
-						},
-					],
-					isError: true,
-				};
-			}
 			if (frozenPatch && (sigState?.kind !== "value" || !sigState.value.allow)) {
 				return {
 					output: [
 						{
 							type: "text",
 							text: "The sandbox diff no longer matches the approved patch, or the base moved. Request approval again. The new sandbox contents were not published.",
+						},
+					],
+					isError: true,
+				};
+			}
+			if (frozenPatch && !humanOverrideBranch && effectiveBranch !== frozenPatch.headRef) {
+				return {
+					output: [
+						{
+							type: "text",
+							text: `Approved patch is bound to branch ${frozenPatch.headRef}. Refusing to publish it to ${effectiveBranch}. Request approval again.`,
 						},
 					],
 					isError: true,
@@ -183,16 +184,28 @@ export function createRepoAgentTools(options: PrShepherdExtensionOptions) {
 				}
 			}
 
-			const result = await options.adapter.createPrFromWorktree({
-				worktreePath: state.worktreePath,
-				baseBranch: state.baseBranch,
-				baseSha: state.baseSha,
-				branchName: effectiveBranch,
-				commitMessage: effectiveCommitMessage,
-				title: effectiveTitle,
-				body: effectiveBody,
-				draft: effectiveDraft,
-			});
+			let result: Awaited<ReturnType<NonNullable<typeof options.adapter.createPrFromWorktree>>>;
+			try {
+				result = await options.adapter.createPrFromWorktree({
+					worktreePath: state.worktreePath,
+					baseBranch: state.baseBranch,
+					baseSha: state.baseSha,
+					branchName: effectiveBranch,
+					commitMessage: effectiveCommitMessage,
+					title: effectiveTitle,
+					body: effectiveBody,
+					draft: effectiveDraft,
+				});
+			} catch (err) {
+				if (frozenPatch) {
+					await options.sandbox?.rollbackPublish(frozenPatch);
+				}
+				throw err;
+			}
+
+			if (frozenPatch) {
+				await options.sandbox?.cleanupSnapshot(frozenPatch);
+			}
 
 			const now = api.now();
 			await api.commit(async (tx) => {

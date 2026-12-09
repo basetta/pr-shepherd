@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { redactErrorText } from "./redact.ts";
 
 export interface DisposableCloneInput {
@@ -31,22 +32,45 @@ async function runCloneGit(
 		GIT_CONFIG_VALUE_1: "/dev/null",
 	};
 	return await new Promise((resolve, reject) => {
-		const child = spawn("git", ["-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", ...args], {
-			cwd,
-			env: childEnv,
-			stdio: ["ignore", "pipe", "pipe"],
-		});
+		const child = spawn(
+			"git",
+			["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "credential.helper=", ...args],
+			{
+				cwd,
+				env: childEnv,
+				stdio: ["ignore", "pipe", "pipe"],
+			},
+		);
+		const stdoutDecoder = new StringDecoder("utf8");
+		const stderrDecoder = new StringDecoder("utf8");
 		let stdout = "";
 		let stderr = "";
+		let settled = false;
+		const finish = (
+			err?: Error,
+			result?: { readonly stdout: string; readonly stderr: string; readonly exitCode: number },
+		) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			if (err) reject(err);
+			else resolve(result!);
+		};
+		const timer = setTimeout(() => {
+			child.kill("SIGTERM");
+			finish(new Error("git clone timed out"));
+		}, 120_000);
 		child.stdout.on("data", (chunk: Buffer) => {
-			stdout += chunk.toString("utf8");
+			stdout += stdoutDecoder.write(chunk);
 		});
 		child.stderr.on("data", (chunk: Buffer) => {
-			stderr += chunk.toString("utf8");
+			stderr += stderrDecoder.write(chunk);
 		});
-		child.on("error", (err) => reject(new Error(`git failed to start: ${err.message}`)));
+		child.on("error", (err) => finish(new Error(`git failed to start: ${err.message}`)));
 		child.on("close", (code) => {
-			resolve({ stdout, stderr, exitCode: typeof code === "number" ? code : 1 });
+			stdout += stdoutDecoder.end();
+			stderr += stderrDecoder.end();
+			finish(undefined, { stdout, stderr, exitCode: typeof code === "number" ? code : 1 });
 		});
 	});
 }

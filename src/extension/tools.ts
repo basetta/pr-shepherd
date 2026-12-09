@@ -3,18 +3,18 @@ import { defineTool, type JsonObject, type ToolExecutionApi } from "@earendil-wo
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { GitHubAdapter } from "../git.ts";
 import type { SandboxExecResult } from "../sandbox/manager.ts";
-import { buildAgentBashEnv } from "./bash-env.ts";
-import { freezeSandboxApproval, resolveConversationSandbox } from "./sandbox-bind.ts";
 import {
 	approvalSignalKey,
+	type InlineReviewComment,
 	PostReviewApproval,
+	type PrFinding,
 	PrStateDoc,
 	PushChangesApproval,
-	ShepherdRegistryDoc,
-	type InlineReviewComment,
-	type PrFinding,
 	type ReviewEvent,
+	ShepherdRegistryDoc,
 } from "../state.ts";
+import { buildAgentBashEnv } from "./bash-env.ts";
+import { freezeSandboxApproval, resolveConversationSandbox } from "./sandbox-bind.ts";
 import type { PrShepherdExtensionOptions } from "./types.ts";
 
 async function sandboxGit(
@@ -474,10 +474,17 @@ export function createPrShepherdTools(options: PrShepherdExtensionOptions) {
 					...(args.forceWithLease !== undefined ? { forceWithLease: args.forceWithLease } : {}),
 				});
 			} catch (err) {
+				if (frozenPatch) {
+					await options.sandbox?.rollbackPublish(frozenPatch);
+				}
 				options.onEvent?.(
 					`Failed to push changes to ${state.key}: ${err instanceof Error ? err.message : String(err)}`,
 				);
 				throw err;
+			}
+
+			if (frozenPatch) {
+				await options.sandbox?.cleanupSnapshot(frozenPatch);
 			}
 
 			const usedForceLease = Boolean(result.forcePushed ?? args.forceWithLease);

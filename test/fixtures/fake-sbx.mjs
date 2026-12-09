@@ -81,6 +81,7 @@ if (cmd === "create") {
 	if (process.env.SBX_FAIL_CREATE === "1") fail("virtualization is unavailable on this host");
 	const name = flagValue(argv, "--name");
 	if (!name) fail("missing --name");
+	if (fs.existsSync(statePath(name))) fail(`sandbox ${name} already exists`);
 	fs.mkdirSync(statePath(name), { recursive: true });
 	const positional = argv.filter((arg) => !arg.startsWith("-") && arg !== "create" && arg !== "shell");
 	const mount = positional.find((arg) => arg.includes(":/workspace/repo"));
@@ -125,6 +126,20 @@ if (cmd === "settings") {
 
 if (cmd === "secret") {
 	if (process.env.SBX_LIST_FAIL === "1") fail("cannot list secrets");
+	if (argv.includes("--json")) {
+		if (process.env.SBX_LIST_INVALID_JSON === "1") {
+			process.stdout.write("not-json\n");
+		} else if (process.env.SBX_LIST_NONEMPTY === "1") {
+			process.stdout.write(`${JSON.stringify([{ service: "github", scope: "global" }])}\n`);
+		} else if (process.env.SBX_LIST_REGISTRY_HOST_ONLY === "1") {
+			process.stdout.write(`${JSON.stringify([{ type: "registry", host: "ghcr.io", allSandboxes: false }])}\n`);
+		} else if (process.env.SBX_LIST_NULL === "1") {
+			process.stdout.write("null\n");
+		} else {
+			process.stdout.write("[]\n");
+		}
+		process.exit(0);
+	}
 	if (process.env.SBX_LIST_NONEMPTY === "1") {
 		process.stdout.write("SERVICE SCOPE\ngithub global\n");
 	} else {
@@ -185,7 +200,9 @@ if (cmd === "exec") {
 		}
 		const file = process.env.SBX_PRINTENV_FILE;
 		if (file) process.stdout.write(fs.readFileSync(file, "utf8"));
-		else {
+		else if (process.env.SBX_ENV_MULTILINE === "1" && command.includes("-0")) {
+			process.stdout.write("PATH=/usr/bin\0NOTE=line1\nline2\0HOME=/home/agent\0");
+		} else {
 			let body = "PATH=/usr/bin\nHOME=/home/agent\n";
 			if (process.env.SBX_VM_SSH_SOCK === "1") body += "SSH_AUTH_SOCK=/tmp/ssh-agent.sock\n";
 			process.stdout.write(body);
@@ -206,14 +223,28 @@ if (cmd === "exec") {
 	}
 	if (head === "sh") {
 		const script = command.join(" ");
-		if (script.includes("agent.*") && process.env.SBX_AGENT_SOCKET === "1") {
-			process.stdout.write("/tmp/ssh-agent.sock\n");
-			process.exit(4);
+		if (command[1] === "-c" && command[2] === 'cat > "$1"' && command[4]) {
+			const file = path.join(root, path.basename(command[4]));
+			const chunks = [];
+			for await (const chunk of process.stdin) chunks.push(chunk);
+			fs.writeFileSync(file, Buffer.concat(chunks));
+			process.exit(0);
+		}
+		if (script.includes("agent.*")) {
+			if (!script.includes("-type s")) fail("find check must filter by -type s", 4);
+			if (process.env.SBX_AGENT_SOCKET === "1") {
+				process.stdout.write("/tmp/ssh-agent.sock\n");
+				process.exit(4);
+			}
 		}
 		if (script.includes("credsStore") && process.env.SBX_DOCKER_CREDS === "1") process.exit(5);
 		process.exit(0);
 	}
 	if (head === "git" && command.includes("config") && command.includes("credential")) {
+		if (process.env.SBX_GIT_HELPER === "empty") {
+			process.stdout.write("file:/etc/gitconfig\tcredential.helper \n");
+			process.exit(0);
+		}
 		if (process.env.SBX_GIT_HELPER === "1") {
 			process.stdout.write("file:/home/agent/.gitconfig\tcredential.helper osxkeychain\n");
 			process.exit(0);
@@ -238,17 +269,22 @@ if (cmd === "exec") {
 		const rel = command.at(-1) ?? "";
 		const file = path.join(root, path.basename(rel));
 		if (!fs.existsSync(file)) fail("No such file");
-		process.stdout.write(fs.readFileSync(file));
+		await new Promise((resolve) => process.stdout.end(fs.readFileSync(file), resolve));
 		process.exit(0);
 	}
 	if (head === "tee") {
 		const rel = command.at(-1) ?? "out";
 		const file = path.join(root, path.basename(rel));
-		fs.writeFileSync(file, fs.readFileSync(0));
+		const chunks = [];
+		for await (const chunk of process.stdin) chunks.push(chunk);
+		fs.writeFileSync(file, Buffer.concat(chunks));
 		process.exit(0);
 	}
 	if (head === "mkdir" || head === "bash" || head === "sh") {
-		process.stdout.write("ok\n");
+		if (head === "bash" && process.env.SBX_BIG_STDERR === "1") {
+			await new Promise((resolve) => process.stderr.end("e".repeat(700 * 1024), resolve));
+		}
+		await new Promise((resolve) => process.stdout.end("ok\n", resolve));
 		process.exit(0);
 	}
 	if (head === "git" && command.includes("diff")) {
