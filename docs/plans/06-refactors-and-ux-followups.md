@@ -173,11 +173,17 @@ The single flag table already exists in `src/config.ts` (commit `090a77f`). Firs
 - `src/cli.ts` — entry, argument dispatch, startup. Keep the shebang and `bin` path working.
 - In `src/config.ts`, split if it is still > 1000 lines: `config/flags.ts` (flag table), `config/sources.ts` (cli/env/toml/sqlite precedence), `config/index.ts` or keep `config.ts` as barrel.
 
+### Result
+- Flags: `CLI_FLAG_SPECS` in `src/config/flags.ts` is now the one table for flag names, value/boolean kind, and `--help` text. `CLI_VALUE_FLAGS`, `CLI_BOOLEAN_FLAGS`, and the `Options:` block of `--help` are generated from it. `parseCliConfig()` still holds the per-flag parsing logic (it reads values by flag name). `test/cli-flags.test.ts` freezes the old flag sets and the exact help layout.
+- `src/cli.ts` (2149 -> ~260 lines) keeps the shebang, `main`, and entry check. New: `src/cli/{one-shot,repl,usage,format,colors}.ts` and `src/cli/repl/{general,prs,ci-budget,approvals,models,repo-run-commands,repo-runs,helpers,context}.ts`. REPL commands are grouped handlers `(ctx, cmd, rest) => Promise<boolean>`; `ui`/`quit` stay in the loop because they own `rl`/`result`.
+- `src/config.ts` (1746 -> 19 lines, barrel with the same 26 exports) is split into `src/config/{types,overrides,models,file,starter,flags,runtime}.ts`.
+- Checked: `--help` output is identical before and after (source and `dist/cli.js`), `npm run build` works, and REPL `help`/unknown/`quit` behave as before.
+
 ### Acceptance Criteria
-- [ ] `pr-shepherd --help` output unchanged (diff before/after).
-- [ ] `dist/cli.js` still builds (`npm run build`) and runs `--help`.
-- [ ] `src/cli.ts` < 600 lines.
-- [ ] `npm run check` passes.
+- [x] `pr-shepherd --help` output unchanged (diff before/after).
+- [x] `dist/cli.js` still builds (`npm run build`) and runs `--help`.
+- [x] `src/cli.ts` < 600 lines.
+- [x] `npm run check` passes.
 
 ---
 
