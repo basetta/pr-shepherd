@@ -15,15 +15,21 @@ import {
 } from "./argv.ts";
 import { createDisposableClone } from "./clone.ts";
 import { type ApplyTrustedDiffResult, applyTrustedDiff, rollbackTrustedWorktree, runGit } from "./diff.ts";
+import { isShepherdSandboxName, type SandboxNameInput, sandboxName } from "./names.ts";
 import {
-	CLONE_SOURCE_MOUNT,
-	isShepherdSandboxName,
-	SANDBOX_REPO_MOUNT,
-	type SandboxNameInput,
-	sandboxName,
-} from "./names.ts";
-import { formatSbxFailure, parseSbxLs, runSbx, secretKeysInEnvMap } from "./sbx-cli.ts";
+	assertCleanEnv,
+	assertHostCredentialPolicy,
+	assertNoForwardedCredentials,
+	discoverCloneWorkdir,
+	type ProbeHost,
+	verifyReadonlyWorkdir,
+} from "./probes.ts";
+import { formatSbxFailure, parseSbxLs, runSbx } from "./sbx-cli.ts";
 import { assertFrozenPatchBytes, type FrozenPatch, formatPatchApproval, writeFrozenPatch } from "./snapshot.ts";
+import { type LiveSession, type SandboxExecResult, type SandboxTarget, SandboxUnavailableError } from "./types.ts";
+
+export { globalSecretsHaveEntries } from "./probes.ts";
+export { type SandboxExecResult, type SandboxTarget, SandboxUnavailableError } from "./types.ts";
 
 export const SBX_INSTALL_MESSAGE = [
 	"Docker Sandboxes (sbx) is not available, so this agent will not run commands or read the repository from disk.",
@@ -44,43 +50,6 @@ export const NETWORK_OPT_IN_WARNING = [
 	"If that global policy is balanced or allow-all, the sandbox can reach more than the registry list.",
 	"PR Shepherd never runs `sbx secret set`. A secret you already stored can still be injected by the sbx proxy into an allowed HTTPS call.",
 ].join(" ");
-
-export class SandboxUnavailableError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "SandboxUnavailableError";
-	}
-}
-
-export interface SandboxTarget {
-	readonly id: string;
-	readonly owner: string;
-	readonly repo: string;
-	readonly prNumber?: number;
-	readonly runId?: string;
-	readonly forkKey?: string;
-	readonly trustedWorktree: string;
-	readonly network: SandboxNetwork;
-	readonly extraAllow: readonly string[];
-}
-
-export interface SandboxExecResult {
-	readonly stdout: string;
-	readonly stderr: string;
-	readonly exitCode: number;
-}
-
-interface LiveSession {
-	readonly id: string;
-	readonly name: string;
-	readonly clonePath: string;
-	readonly scratchPath: string;
-	readonly trustedWorktree: string;
-	access: SandboxAccess;
-	workdir: string;
-	baseSha: string;
-	network: SandboxNetwork;
-}
 
 export interface SandboxManagerOptions {
 	readonly mode: "sbx" | "off";
@@ -149,7 +118,7 @@ export class SandboxManager {
 		}
 		try {
 			await this.#probe();
-			await this.#assertHostCredentialPolicy();
+			await assertHostCredentialPolicy(this.#host());
 			await this.#reapStale();
 			this.#availability = "ready";
 		} catch (err) {
@@ -450,7 +419,9 @@ export class SandboxManager {
 		}
 		try {
 			const workdir =
-				access === "ro" ? await this.#verifyReadonlyWorkdir(name, sha) : await this.#discoverCloneWorkdir(name, sha);
+				access === "ro"
+					? await verifyReadonlyWorkdir(this.#host(), name, sha)
+					: await discoverCloneWorkdir(this.#host(), name, sha);
 			const session: LiveSession = {
 				id: target.id,
 				name,
@@ -462,8 +433,8 @@ export class SandboxManager {
 				baseSha: sha,
 				network: target.network,
 			};
-			await this.#assertCleanEnv(session);
-			await this.#assertNoForwardedCredentials(session);
+			await assertCleanEnv(this.#host(), session);
+			await assertNoForwardedCredentials(this.#host(), session);
 			if (target.network === "registries") await this.#allowNetwork(session, target);
 			this.#sessions.set(target.id, session);
 		} catch (err) {
@@ -475,200 +446,6 @@ export class SandboxManager {
 				this.#notice = err.message;
 			}
 			throw err;
-		}
-	}
-
-	/**
-	 * Clone-mode `sbx exec` with no `--workdir` starts in the private clone (the primary workspace).
-	 * `/run/sandbox/source` is only the read-only host mount. A path is accepted only after
-	 * `git rev-parse --show-toplevel` and `HEAD` match that path and the disposable clone.
-	 * https://docs.docker.com/ai/sandboxes/usage/
-	 * https://docs.docker.com/reference/cli/sbx/inspect/
-	 */
-	async #discoverCloneWorkdir(name: string, expectedSha: string): Promise<string> {
-		const inspected = await this.#inspectWorkingDir(name);
-		const pwd = await runSbx(this.#bin(), sbxExecArgv(name, undefined, ["pwd"]), {
-			env: this.#env(),
-			timeoutMs: 30_000,
-		});
-		if (pwd.exitCode !== 0) {
-			throw new SandboxUnavailableError(
-				`Refusing sandbox ${name}: could not read the guest working directory (${formatSbxFailure(pwd.stderr, pwd.stdout)}).`,
-			);
-		}
-		const pwdPath = lastLine(pwd.stdout);
-		const candidates = uniquePaths([inspected, pwdPath]);
-		let reason = "no guest path was a git checkout of the disposable clone";
-		for (const candidate of candidates) {
-			if (!isUsableGuestRepo(candidate)) {
-				reason = `refusing guest path ${candidate || "(empty)"}`;
-				continue;
-			}
-			const verified = await this.#verifyGuestGit(name, candidate, expectedSha);
-			if (verified === true) return candidate;
-			reason = verified;
-		}
-		throw new SandboxUnavailableError(`Refusing sandbox ${name}: ${reason}.`);
-	}
-
-	async #verifyReadonlyWorkdir(name: string, expectedSha: string): Promise<string> {
-		const verified = await this.#verifyGuestGit(name, SANDBOX_REPO_MOUNT, expectedSha);
-		if (verified !== true) {
-			throw new SandboxUnavailableError(`Refusing read-only sandbox ${name}: ${verified}.`);
-		}
-		return SANDBOX_REPO_MOUNT;
-	}
-
-	async #verifyGuestGit(name: string, workdir: string, expectedSha: string): Promise<true | string> {
-		const top = await runSbx(this.#bin(), sbxExecArgv(name, workdir, ["git", "rev-parse", "--show-toplevel"]), {
-			env: this.#env(),
-			timeoutMs: 30_000,
-		});
-		const head = await runSbx(this.#bin(), sbxExecArgv(name, workdir, ["git", "rev-parse", "HEAD"]), {
-			env: this.#env(),
-			timeoutMs: 30_000,
-		});
-		if (top.exitCode !== 0 || head.exitCode !== 0) return "git rev-parse failed in the guest";
-		const toplevel = lastLine(top.stdout);
-		const headSha = lastLine(head.stdout);
-		if (toplevel !== workdir) return `git toplevel ${toplevel || "(empty)"} is not ${workdir}`;
-		if (headSha !== expectedSha) return "guest HEAD does not match the disposable clone";
-		return true;
-	}
-
-	async #inspectWorkingDir(name: string): Promise<string | undefined> {
-		const inspected = await runSbx(this.#bin(), ["--no-input", "inspect", name, "--format", "json"], {
-			env: this.#env(),
-			timeoutMs: 20_000,
-		});
-		if (inspected.exitCode !== 0) return undefined;
-		try {
-			const parsed = JSON.parse(inspected.stdout) as { workingDir?: unknown };
-			return typeof parsed.workingDir === "string" ? parsed.workingDir : undefined;
-		} catch {
-			return undefined;
-		}
-	}
-
-	async #assertHostCredentialPolicy(): Promise<void> {
-		const forwarding = await runSbx(this.#bin(), ["--no-input", "settings", "get", "ssh.agentForwardingEnabled"], {
-			env: this.#env(),
-			timeoutMs: 20_000,
-		});
-		if (forwarding.exitCode !== 0) {
-			throw new Error(
-				`Cannot read sbx setting ssh.agentForwardingEnabled (${formatSbxFailure(forwarding.stderr, forwarding.stdout)}). Refusing to run.`,
-			);
-		}
-		const forwardingValue = lastLine(forwarding.stdout).toLowerCase();
-		if (forwardingValue !== "false") {
-			throw new Error(
-				"sbx ssh.agentForwardingEnabled is not false. Refusing to run. Set it with: sbx settings set ssh.agentForwardingEnabled false && sbx daemon restart",
-			);
-		}
-		const socket = await runSbx(this.#bin(), ["--no-input", "settings", "get", "ssh.agentSocketPath"], {
-			env: this.#env(),
-			timeoutMs: 20_000,
-		});
-		if (socket.exitCode !== 0) {
-			throw new Error(
-				`Cannot read sbx setting ssh.agentSocketPath (${formatSbxFailure(socket.stderr, socket.stdout)}). Refusing to run.`,
-			);
-		}
-		if (lastLine(socket.stdout) !== "") {
-			throw new Error(
-				"sbx ssh.agentSocketPath is set, so a host SSH agent can be forwarded. Refusing to run. Unset it with: sbx settings unset ssh.agentSocketPath && sbx daemon restart",
-			);
-		}
-		const secrets = await runSbx(this.#bin(), ["--no-input", "secret", "ls", "--global", "--json"], {
-			env: this.#env(),
-			timeoutMs: 20_000,
-		});
-		if (secrets.exitCode !== 0) {
-			throw new Error(
-				`Cannot list sbx secrets (${formatSbxFailure(secrets.stderr, secrets.stdout)}). Refusing to run.`,
-			);
-		}
-		if (globalSecretsHaveEntries(secrets.stdout)) {
-			throw new Error(
-				"sbx has stored global secrets. The host proxy can inject them into sandbox HTTPS calls. Refusing to run. Scope secrets to specific sandboxes or remove them with sbx secret ls --global and sbx secret rm.",
-			);
-		}
-	}
-
-	async #assertCleanEnv(session: LiveSession): Promise<void> {
-		let printed: SandboxExecResult;
-		try {
-			printed = await this.#exec(session, ["env", "-0"]);
-			if (
-				printed.exitCode !== 0 &&
-				/(invalid option|unrecognized option|illegal option|usage:)/i.test(printed.stderr)
-			) {
-				printed = await this.#exec(session, ["printenv"]);
-			}
-		} catch (err) {
-			throw new SandboxUnavailableError(
-				`Credential check failed inside the sandbox (${err instanceof Error ? err.message : "printenv failed"}). Refusing to run.`,
-			);
-		}
-		if (printed.exitCode !== 0) {
-			throw new SandboxUnavailableError(
-				`printenv inside the sandbox failed (exit ${printed.exitCode}). Refusing to run.`,
-			);
-		}
-		const parsed = parseEnvOutput(printed.stdout);
-		if (!parsed.ok) {
-			throw new SandboxUnavailableError(
-				`Sandbox environment output is not parseable (${parsed.reason}). Refusing to run.`,
-			);
-		}
-		if (parsed.env.SSH_AUTH_SOCK) {
-			throw new SandboxUnavailableError("SSH_AUTH_SOCK is set inside the sandbox. Refusing to run.");
-		}
-		const keys = secretKeysInEnvMap(parsed.env).filter((key) => key !== "SSH_AUTH_SOCK" && key !== "SSH_AGENT_PID");
-		if (keys.length > 0) {
-			throw new SandboxUnavailableError(
-				`Sandbox environment contains credential variables (${keys.join(", ")}). Refusing to run the agent inside it. PR Shepherd does not call sbx secret set.`,
-			);
-		}
-	}
-
-	async #assertNoForwardedCredentials(session: LiveSession): Promise<void> {
-		const sshAdd = await this.#exec(session, ["ssh-add", "-l"]);
-		if (sshAdd.exitCode === 0) {
-			throw new SandboxUnavailableError("ssh-add listed keys inside the sandbox. Refusing to run.");
-		}
-		if (sshAdd.exitCode !== 1 && sshAdd.exitCode !== 2 && sshAdd.exitCode !== 127) {
-			throw new SandboxUnavailableError(
-				`ssh-add inside the sandbox exited ${sshAdd.exitCode}. Refusing to run because the SSH agent state is unknown.`,
-			);
-		}
-		const sockets = await this.#exec(session, [
-			"sh",
-			"-c",
-			"found=$(find /tmp /run /var/run /home /root -type s \\( -name 'agent.*' -o -name 'ssh-agent.sock' \\) 2>/dev/null | head -n 1); if [ -n \"$found\" ]; then echo \"$found\"; exit 4; fi",
-		]);
-		if (sockets.exitCode !== 0) {
-			throw new SandboxUnavailableError("An SSH agent socket is reachable inside the sandbox. Refusing to run.");
-		}
-		const helper = await this.#exec(session, ["git", "config", "--show-origin", "--get-regexp", "credential"]);
-		if (helper.exitCode === 0 && hasNonEmptyGitConfigValue(helper.stdout)) {
-			throw new SandboxUnavailableError("Git credential configuration is visible inside the sandbox. Refusing to run.");
-		}
-		if (helper.exitCode !== 0 && helper.exitCode !== 1) {
-			throw new SandboxUnavailableError(
-				`Could not check git credential configuration inside the sandbox (exit ${helper.exitCode}). Refusing to run.`,
-			);
-		}
-		const dockerCreds = await this.#exec(session, [
-			"sh",
-			"-c",
-			'if [ -f "$HOME/.docker/config.json" ] && grep -E \'credsStore|credHelpers\' "$HOME/.docker/config.json" >/dev/null; then exit 5; fi',
-		]);
-		if (dockerCreds.exitCode !== 0) {
-			throw new SandboxUnavailableError(
-				"A Docker credential helper is configured inside the sandbox. Refusing to run.",
-			);
 		}
 	}
 
@@ -788,98 +565,17 @@ export class SandboxManager {
 		return this.#opts.sbxBin ?? "sbx";
 	}
 
+	#host(): ProbeHost {
+		return {
+			bin: () => this.#bin(),
+			env: () => this.#env(),
+			exec: (session, command, options) => this.#exec(session, command, options),
+		};
+	}
+
 	#emit(message: string): void {
 		if (this.#noticeEmitted && message === this.#notice) return;
 		if (message === this.#notice) this.#noticeEmitted = true;
 		this.#opts.onEvent?.(message);
-	}
-}
-
-function lastLine(text: string): string {
-	return (
-		text
-			.split("\n")
-			.map((line) => line.trim())
-			.filter((line) => line.length > 0)
-			.pop() ?? ""
-	);
-}
-
-function uniquePaths(paths: readonly (string | undefined)[]): string[] {
-	const out: string[] = [];
-	for (const candidate of paths) {
-		if (!candidate || out.includes(candidate)) continue;
-		out.push(candidate);
-	}
-	return out;
-}
-
-function isUsableGuestRepo(candidate: string): boolean {
-	return candidate.startsWith("/") && candidate !== "/" && candidate !== CLONE_SOURCE_MOUNT;
-}
-
-function parseEnvOutput(stdout: string): { ok: true; env: Record<string, string> } | { ok: false; reason: string } {
-	const env: Record<string, string> = {};
-	const delimiter = stdout.includes("\0") ? "\0" : "\n";
-	const entries = stdout.split(delimiter).filter((entry) => entry.length > 0);
-	if (entries.length === 0) return { ok: false, reason: "empty output" };
-	for (const entry of entries) {
-		const eq = entry.indexOf("=");
-		if (eq <= 0) return { ok: false, reason: "line is not KEY=VALUE" };
-		env[entry.slice(0, eq)] = entry.slice(eq + 1);
-	}
-	return { ok: true, env };
-}
-
-function hasNonEmptyGitConfigValue(stdout: string): boolean {
-	for (const line of stdout.split("\n")) {
-		const trimmed = line.trim();
-		if (!trimmed) continue;
-		// `--show-origin --get-regexp` prints `<origin>\t<key> <value>` (or `<origin>\t<key>` when empty).
-		const tab = trimmed.indexOf("\t");
-		const keyAndVal = tab >= 0 ? trimmed.slice(tab + 1).trim() : trimmed;
-		const space = keyAndVal.indexOf(" ");
-		if (space < 0) continue;
-		const value = keyAndVal.slice(space + 1).trim();
-		if (value.length > 0) return true;
-	}
-	return false;
-}
-
-function isSandboxInjectableSecret(entry: unknown): boolean {
-	if (!entry || typeof entry !== "object") return true;
-	const rec = entry as Record<string, unknown>;
-	// Registry secrets are host-only by default unless explicitly injected into sandboxes.
-	if (rec.type === "registry" || rec.kind === "registry") {
-		const allSandboxes = rec.allSandboxes === true || rec.all_sandboxes === true;
-		const sandboxes = Array.isArray(rec.sandboxes) ? rec.sandboxes : [];
-		return allSandboxes || sandboxes.length > 0;
-	}
-	return true;
-}
-
-export function globalSecretsHaveEntries(stdout: string): boolean {
-	const trimmed = stdout.trim();
-	if (!trimmed) return true;
-	try {
-		const parsed: unknown = JSON.parse(trimmed);
-		if (parsed === null) return false;
-		if (Array.isArray(parsed)) {
-			return parsed.some((entry) => isSandboxInjectableSecret(entry));
-		}
-		if (typeof parsed === "object") {
-			const record = parsed as Record<string, unknown>;
-			if ("secrets" in record) {
-				if (record.secrets === null) return false;
-				if (Array.isArray(record.secrets)) {
-					return record.secrets.some((entry) => isSandboxInjectableSecret(entry));
-				}
-				return true;
-			}
-			return Object.keys(record).length > 0;
-		}
-		return true;
-	} catch {
-		return true;
 	}
 }

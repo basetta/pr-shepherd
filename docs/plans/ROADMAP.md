@@ -11,7 +11,7 @@ This roadmap tracks four sequential phases of reliability, UX, architectural mod
 | **3** | [`03-architecture-and-modularity.md`](./03-architecture-and-modularity.md) | Modularize `src/tui/` (+ unit/render tests), modularize `src/extension/`, split `test/` by domain | Completed |
 | **4** | [`04-packaging-and-dx.md`](./04-packaging-and-dx.md) | Global `pr-shepherd` CLI binary (`package.json` `bin`, shebang, `engines`), `.gitignore` polish, linting/formatting, GitHub Actions CI | Completed |
 | **5** | [`05-repo-views-and-skills.md`](./05-repo-views-and-skills.md) | Repo Views (Repos Hub + 6-tab Repo Inspector), auto-discovered `SKILL.md` skills, isolated worktree repo runs, structured reports & approval-gated PR creation | Completed |
-| **6** | [`06-refactors-and-ux-followups.md`](./06-refactors-and-ux-followups.md) | Split `tui/index.ts`, `shepherd.ts`, `git.ts`, `cli.ts`, sandbox/guards; TUI command palette | In progress (6.1-6.5 done) |
+| **6** | [`06-refactors-and-ux-followups.md`](./06-refactors-and-ux-followups.md) | Split `tui/index.ts`, `shepherd.ts`, `git.ts`, `cli.ts`, sandbox/guards; TUI command palette | In progress (6.1-6.6 done) |
 
 ## Execution & Commit Discipline
 

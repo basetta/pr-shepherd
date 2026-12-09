@@ -195,12 +195,20 @@ The single flag table already exists in `src/config.ts` (commit `090a77f`). Firs
 - Split `src/extension/guards.ts` (989 lines): `shell-parse.ts` (tokenizer/walker) separate from git/gh policy rules. `guards.ts` keeps policy and re-exports its public API.
 - **Security-sensitive.** Do not change any allow/deny decision. Do not loosen any rule.
 
+### Result
+- Guards: `src/extension/guards.ts` is a barrel. The code is in `src/extension/guards/{shell-parse,options,block-messages,git-rules,gh-rules,check}.ts` (largest 329 lines). `shell-parse.ts` (tokenizer, segment splitter, wrapper stripping) no longer mixes with policy rules.
+- Safety net: `test/guards-golden.test.ts` records 3,827 generated commands (git, gh, interpreters, wrappers such as sudo/env/xargs/bash -c/pipes) in `test/fixtures/guards-golden.json`. All verdicts and block messages are identical before and after. `test/shell-parse.test.ts` tests the tokenizer directly.
+- Sandbox: `src/sandbox/probes.ts` holds the credential and readiness checks (`assertHostCredentialPolicy`, `assertCleanEnv`, `assertNoForwardedCredentials`, guest git/workdir verification, and their parsers). They take a small `ProbeHost` (bin, env, exec). `types.ts` holds `SandboxUnavailableError` and the target/exec types. `manager.ts` is 885 -> 581 lines and re-exports the same names. Method bodies were moved without logic edits.
+- `test/sandbox-probes.test.ts` tests the probes in isolation with a fake host (fail-closed cases for secrets, SSH agents, env, git credential config, Docker helpers).
+- Decision: the tiny files `redact.ts`, `git-flags.ts`, and `target.ts` were NOT folded. Each is imported from several places (`clone`, `diff`, `sbx-cli`, `src/git/exec.ts`, tests), so folding would not improve locality.
+- `npm run test:sbx` was not run: `sbx` is not installed on this machine.
+
 ### Acceptance Criteria
-- [ ] `sandbox.test.ts` and guard tests pass unchanged except import paths.
-- [ ] `manager.ts` < 650 lines; `guards.ts` < 600 lines.
-- [ ] Add tests for the tokenizer in isolation.
-- [ ] `npm run test:sbx` still works if `sbx` is available (skip otherwise, note in commit).
-- [ ] `npm run check` passes.
+- [x] `sandbox.test.ts` and guard tests pass unchanged except import paths.
+- [x] `manager.ts` < 650 lines; `guards.ts` < 600 lines.
+- [x] Add tests for the tokenizer in isolation.
+- [x] `npm run test:sbx` still works if `sbx` is available (skip otherwise, note in commit).
+- [x] `npm run check` passes.
 
 ---
 
