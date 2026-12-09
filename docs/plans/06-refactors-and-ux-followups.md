@@ -148,11 +148,17 @@ Both files (~956 lines each) implement findings lists, search/section jumping, a
 - `ci.ts` and `comments.ts` hold the pure parsers (CI rollup, review threads). Export them for direct tests.
 - `exec.ts` owns subprocess helpers (timeouts, abort signals from Phase 1). Keep that behavior unchanged.
 
+### Result
+- `src/git.ts` is now a 42-line barrel with the same 36 exports.
+- Modules in `src/git/`: `exec` (subprocess helpers, timeouts), `types`, `ci` (check rollup/log parsers), `comments` (review threads, reviewers, comment snapshot), `guidelines`, `worktree` (inspect/GC), and the adapter.
+- The 950-line `createCliGitHubAdapter` is split by topic: `adapter-prs`, `adapter-worktrees`, `adapter-ci-comments`. `github-adapter.ts` spreads them together. Each group uses `ThisType<GitHubAdapter>`, so `this.x()` calls between adapter methods behave as before.
+- New tests: `test/git-parsers.test.ts` (`normalizeCheckBucket`, `parsePaginatedJsonArray`). The other parsers already had tests in `test/git.test.ts`.
+
 ### Acceptance Criteria
-- [ ] Public exports of `src/git.ts` identical.
-- [ ] Each module < 700 lines.
-- [ ] Pure parsers have direct unit tests (add to `test/git.test.ts` or a new file).
-- [ ] `npm run check` passes.
+- [x] Public exports of `src/git.ts` identical.
+- [x] Each module < 700 lines.
+- [x] Pure parsers have direct unit tests (add to `test/git.test.ts` or a new file).
+- [x] `npm run check` passes.
 
 ---
 
