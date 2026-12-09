@@ -8,6 +8,12 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-09
+
+### Fixed
+
+- Keep flipped-to-draft PRs and decode split UTF-8 command output ([`81fbadc`](https://github.com/basetta/pr-shepherd/commit/81fbadcc4d853ae900fcfcd5a98b648ca8930771))
+
 ## [0.10.1] - 2026-12-04
 
 ### Fixed
@@ -185,7 +191,8 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 - Split monolithic test/shepherd.test.ts into domain-focused test files ([`07611d3`](https://github.com/basetta/pr-shepherd/commit/07611d3ea1bed693054b671aa37cafbcf5c16d30))
 - Initial Commit ([`90281de`](https://github.com/basetta/pr-shepherd/commit/90281de4b8f73bf498beb717f8d830bd77d0996d))
 
-[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.10.2...HEAD
+[0.10.2]: https://github.com/basetta/pr-shepherd/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/basetta/pr-shepherd/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/basetta/pr-shepherd/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/basetta/pr-shepherd/compare/v0.8.0...v0.9.0
