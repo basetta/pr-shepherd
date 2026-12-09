@@ -1128,6 +1128,19 @@ const tuiPromise = runInteractiveTui({
 await sleep(350);
 const frameTable = latestFrame;
 
+// 1b. Press Ctrl+K and type "open" -> Command palette over the PR table (second row highlighted)
+sendKey("\x0b", { name: "k", ctrl: true });
+await sleep(150);
+for (const ch of "open") {
+	sendKey(ch, { name: ch });
+}
+await sleep(120);
+sendKey("", { name: "down" });
+await sleep(200);
+const framePalette = latestFrame;
+sendKey("\x1b", { name: "escape" });
+await sleep(150);
+
 // 2. Press '?' -> Floating Help modal over PR Table
 sendKey("?", { name: "?" });
 await sleep(200);
@@ -1189,6 +1202,7 @@ await tuiPromise;
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-shepherd-screenshots-"));
 try {
 	renderPng(tmpDir, "pr-table", "pr-shepherd — PR Table, Filter Bar & Live Activity", frameTable);
+	renderPng(tmpDir, "command-palette", "pr-shepherd — Command Palette (Ctrl+K)", framePalette);
 	renderPng(tmpDir, "help-modal", "pr-shepherd — Floating Help Window (?)", frameHelp);
 	renderPng(tmpDir, "pr-findings", "pr-shepherd — Findings Inspector & Inline Q&A", frameFindings);
 	renderPng(tmpDir, "pr-approval", "pr-shepherd — Human-Gated GitHub Review Approval", frameApproval);

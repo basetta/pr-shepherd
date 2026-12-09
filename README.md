@@ -30,6 +30,7 @@ Each open pull request gets its own persistent conversation thread and isolated 
 - **Structured findings, Q&A & editor jump**: Track `critical`/`major`/`minor`/`question` findings with inline `Your reply:` / `Agent reply:` threads, jump straight to `file:line` in Cursor/`$EDITOR` (`O`), or copy findings/reviews as GitHub-ready Markdown (`y` / `Y`).
 - **Full PR diff, CI logs & GitHub comments**: Inspect the full PR diff (omitting noisy lockfiles) or local agent edits (`4:Changes`), fetch failing CI job logs and hand them to the agent (`5:CI`), and read GitHub comment threads with unread detection (`6:Comments`).
 - **Fast filtering & live token search**: Filter PRs with pills (`1`–`7`, plus `8:Mine` & `9:Req` when signed in via `gh`), status (`t`), repo (`R`), sort (`S`), or live search (`/`) supporting `status:`, `repo:`, `@me`, `@author`, `ci:`, `label:`, `is:mine|requested|draft|bot|human|unread|approved|stalled`, and `-negation`.
+- **Command palette (`Ctrl+K`)**: Forgot a hotkey? Press `Ctrl+K` in any main view, type a few letters (`merge`, `agents`, `re-run`), and run the action. The palette lists only what works in the current view and state, and shows each action's hotkey.
 - **Multi-provider models & cost tracking**: Works with standard provider env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, etc.), `~/.pi/agent/` configs, or custom proxy providers in `config.toml`, with live model switching (`m`/`M`), reasoning effort cycling (`T`), and per-PR token/cost stats (`g`).
 
 ## Security model
@@ -308,7 +309,13 @@ The TUI uses a dark-slate theme with rounded panels, keycap legends, and an auto
 5. **`5:CI`** — Check statuses and failing GitHub Actions logs (`i` refresh, `R` re-run failed Actions jobs, `w` ask agent to fix CI, `{`/`}` jump checks)
 6. **`6:Comments`** — Selectable GitHub issue comments, reviews, and inline threads with resolved/outdated status (`↑`/`↓` select, `w` address with agent, `R` reply on GitHub, `d` resolve/unresolve thread, `D` jump to diff, `O` open in editor, `6` refresh)
 
-Press **`Ctrl+K`** in any main view for the **command palette**: type to fuzzy-search every action that works in the current view and state (for example `merge`, `agents`, or `re-run`), move with `↑`/`↓`, and press `Enter` to run it. Each row shows its hotkey, and running an action does exactly what pressing that hotkey does. The palette is not available in the Model and Skill pickers, where typing already filters the list, and `Ctrl+K` stays a text edit inside input prompts.
+Press **`Ctrl+K`** in any main view for the **command palette**. Type to fuzzy-search every action that works in the current view and state (for example `merge`, `agents`, or `re-run`), move with `↑`/`↓`, and press `Enter` to run it. Each row shows its hotkey, and running an action does exactly what pressing that hotkey does.
+
+![PR Shepherd — Command Palette (Ctrl+K)](docs/screenshots/command-palette.png)
+
+- The palette opens in the PR table, PR inspector, Repos Hub, Repo Inspector, Agents view, and event log. It is not available in the Model and Skill pickers, where typing already filters the list.
+- Inside an input prompt (search, steer, reply, and so on), `Ctrl+K` stays a text edit (delete to end of line).
+- `:` still switches to the REPL. The palette uses only `Ctrl+K`.
 
 Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked side-question and read the full Markdown answer in a scrollable modal (`y` to copy).
 
@@ -352,7 +359,7 @@ Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked s
 ### More Screenshots
 
 <details>
-<summary>View Findings Q&A, Approval Gate, Repo Inspector, Skill Picker, Agents Dashboard, and Floating Help screenshots</summary>
+<summary>View Findings Q&A, Approval Gate, Repo Inspector, Skill Picker, Agents Dashboard, Command Palette, and Floating Help screenshots</summary>
 
 #### Findings Inspector & Inline Q&A (`1:Findings`)
 ![PR Shepherd — Findings Inspector & Inline Q&A](docs/screenshots/pr-findings.png)
@@ -371,6 +378,9 @@ Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked s
 
 #### Agents & Cost Dashboard (`g`)
 ![PR Shepherd — Agents & Cost Dashboard](docs/screenshots/agents-dashboard.png)
+
+#### Command Palette (`Ctrl+K`)
+![PR Shepherd — Command Palette](docs/screenshots/command-palette.png)
 
 #### Floating Help Window (`?`)
 ![PR Shepherd — Floating Help Window](docs/screenshots/help-modal.png)
@@ -478,6 +488,10 @@ npm run test:sbx      # Real sbx end-to-end test. Skipped in CI. Requires a sign
 npm run build         # Compile src/ -> dist/cli.js (used by npm pack & Homebrew)
 npm run format        # Format code with Biome
 npm run screenshots   # Regenerate docs/screenshots/*.png via headless Chrome/Chromium
+
+# Golden tests: regenerate ONLY after an intended change, and review the diff
+UPDATE_GOLDEN=1 node --test test/tui-render-golden.test.ts   # Detail / Repo Inspector render hashes
+UPDATE_GOLDEN=1 node --test test/guards-golden.test.ts       # Bash guard verdicts (security-sensitive)
 ```
 
 ### Releasing to Homebrew
@@ -498,21 +512,34 @@ Releases are automated on every push to `main` via `.github/workflows/release.ym
 
 ```text
 src/
-  cli.ts           Executable entry point (`pr-shepherd`), CLI startup, and REPL
-  tui/             Full-screen terminal UI (PR table, Repos Hub, 6-tab PR & Repo Inspectors, Skill Picker)
-  shepherd.ts      Durable harness orchestration, PR & repo-run lifecycle actions, approvals, usage
-  skills.ts        `SKILL.md` frontmatter discovery, precedence filtering, and lazy skill loading
-  extension/       Pi Durable extension (bash guards, PR & repo prompts/tools, budget, poller)
-  git.ts           Git & GitHub CLI adapter (PR & repo worktrees, diffs, CI logs, reviews, PR creation)
-  state.ts         Durable document schemas (`PrStateDoc`, `RepoRunDoc`) and approval/poller signals
-  config.ts        CLI/env/TOML parsing, filters, skills config, custom prompts, and model discovery
-  preflight.ts     Startup & `doctor` checks
-  update-check.ts  Cached daily GitHub Releases update checker (Homebrew/source hints)
-  export.ts        Markdown PR review, repo-run report, finding, and approval formatters
-  pi-models.ts     ~/.pi/agent/ loader and pricing fallback
-  notify.ts        Desktop notifications, clipboard copy, and editor launcher
-test/              Node test suite (unit + real git/SQLite integration tests)
-tools/             Screenshot generator, Conventional Commits version bumper, and Homebrew formula renderer
+  cli.ts             Executable entry point (`pr-shepherd`): startup and dispatch
+  cli/               One-shot commands, REPL loop (repl/: command groups), --help text, formatters
+  config.ts          Barrel for src/config/
+  config/            CLI flag table (flags.ts), env/TOML loading, model discovery, starter config, types
+  tui.ts             Barrel for src/tui/
+  tui/               Full-screen terminal UI
+    state.ts         TuiState (UI state) and TuiRuntime (watches, timers)
+    handlers/        One key handler per view (table, detail, repos, agents, palette, ...)
+    controller/      Render loop, data refresh, watches, navigation, selectors, actions
+    views/ widgets/  Pure renderers and shared widgets (search/scroll, diff, findings)
+    palette.ts       Ctrl+K command palette: action registry, fuzzy ranking, modal
+  shepherd.ts        `PrShepherd` facade (public API, open/close)
+  shepherd/          Domain modules behind the facade: PR ops, repo runs, approvals, snapshots,
+                     settings, lifecycle, and logic shared by PR and repo runs (shared.ts)
+  extension/         Pi Durable extension: prompts/tools, budget, poller
+    guards/          Bash guard: shell parser, git/gh rules, option tables, block messages
+  git.ts             Barrel for src/git/
+  git/               `git` and `gh` adapter: exec helpers, worktrees, CI, comments, guidelines
+  sandbox/           Docker Sandboxes (`sbx`): manager, probes, clone/diff validation, names, tools
+  skills.ts          `SKILL.md` discovery, precedence filtering, and lazy skill loading
+  state.ts           Durable document schemas (`PrStateDoc`, `RepoRunDoc`) and approval/poller signals
+  preflight.ts       Startup and `doctor` checks
+  update-check.ts    Cached daily GitHub Releases update checker (Homebrew/source hints)
+  export.ts          Markdown PR review, repo-run report, finding, and approval formatters
+  pi-models.ts       ~/.pi/agent/ loader and pricing fallback
+  notify.ts          Desktop notifications, clipboard copy, and editor launcher
+test/                Node test suite (unit, golden render/guard tests, real git/SQLite integration tests)
+tools/               Screenshot generator, Conventional Commits version bumper, and Homebrew formula renderer
 ```
 
 </details>
