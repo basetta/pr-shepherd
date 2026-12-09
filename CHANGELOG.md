@@ -8,6 +8,34 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-09
+
+### Added
+
+- **tui:** Add a Ctrl+K command palette ([`8333173`](https://github.com/basetta/pr-shepherd/commit/833317318925eb566cca329c9eae916a5f091ad4))
+
+### Changed
+
+- **sandbox:** Extract credential and readiness probes from SandboxManager ([`5933f24`](https://github.com/basetta/pr-shepherd/commit/5933f24cef5330e2ff4497e87cdfbaba409c21a1))
+- **extension:** Split the bash guard into parser, option tables, and git/gh rules ([`273358c`](https://github.com/basetta/pr-shepherd/commit/273358ca9f509d5137f20be94315427475d18096))
+- **config:** Generate flag sets and --help options from one CLI_FLAG_SPECS table ([`41511b3`](https://github.com/basetta/pr-shepherd/commit/41511b3670ee5199353811bb016934ff46cad0c4))
+- **config:** Split config.ts into src/config modules behind a barrel ([`272a2f4`](https://github.com/basetta/pr-shepherd/commit/272a2f488cf5858811a449c0b8a1b05c70ec6d7e))
+- **cli:** Split cli.ts into one-shot, REPL command groups, usage, and format modules ([`ff9b209`](https://github.com/basetta/pr-shepherd/commit/ff9b209c191f5d5f5ab9799b28c654b0b830cc92))
+- **git:** Split git.ts into src/git modules behind a barrel ([`c56912a`](https://github.com/basetta/pr-shepherd/commit/c56912aaf40a259a14bbb97cec62d16b901a85d4))
+- **shepherd:** Share human-input, budget, and finding-answer logic across PR and repo runs ([`eac3b59`](https://github.com/basetta/pr-shepherd/commit/eac3b5911effb6d5c3bb2b94b6b166976251559a))
+- **shepherd:** Split PrShepherd into domain modules behind the facade ([`ba2c441`](https://github.com/basetta/pr-shepherd/commit/ba2c441802ec5bea2a7a704249fba17c019ea561))
+- **tui:** Share search, diff, and finding widgets between Detail and Repo views ([`1e8c184`](https://github.com/basetta/pr-shepherd/commit/1e8c18424c83d10da57c3cd2c2fabc4338e873ab))
+- **tui:** Move controller closures out of runInteractiveTui ([`a110a06`](https://github.com/basetta/pr-shepherd/commit/a110a06e2a64d16041d8e276fc99531b6d2068bd))
+- **tui:** Extract UI state store and per-view key handlers ([`aace774`](https://github.com/basetta/pr-shepherd/commit/aace7747f4e5f52016b1a4b30b19326a1b0f8bcb))
+
+### Documentation
+
+- **readme:** Add the command palette screenshot and refresh outdated sections ([`10f35e7`](https://github.com/basetta/pr-shepherd/commit/10f35e714cb209f1d5bea2aad896c1804dd231c2))
+
+### Maintenance
+
+- **tui:** Add golden render hashes for Detail and Repo Inspector panes ([`37450f3`](https://github.com/basetta/pr-shepherd/commit/37450f3a807699133a622ef771e6d69a7b9762fe))
+
 ## [0.12.0] - 2026-12-09
 
 ### Added
@@ -213,7 +241,8 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 - Split monolithic test/shepherd.test.ts into domain-focused test files ([`07611d3`](https://github.com/basetta/pr-shepherd/commit/07611d3ea1bed693054b671aa37cafbcf5c16d30))
 - Initial Commit ([`90281de`](https://github.com/basetta/pr-shepherd/commit/90281de4b8f73bf498beb717f8d830bd77d0996d))
 
-[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/basetta/pr-shepherd/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/basetta/pr-shepherd/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/basetta/pr-shepherd/compare/v0.10.2...v0.11.0
 [0.10.2]: https://github.com/basetta/pr-shepherd/compare/v0.10.1...v0.10.2
