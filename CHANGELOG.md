@@ -8,6 +8,21 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-09
+
+### Added
+
+- **sandbox:** Run agent code inside Docker Sandboxes ([`9b46c7a`](https://github.com/basetta/pr-shepherd/commit/9b46c7ad006e9b4f9d3d4b0c6b053bd8c734a27a))
+
+### Fixed
+
+- **sandbox:** Harden diff validation, lifecycle locking, rollback, and credential checks ([`8f37b50`](https://github.com/basetta/pr-shepherd/commit/8f37b50b080df130249001ae05dc51ad063e9291))
+- **sandbox:** Pin approved patches and fail closed on sbx credentials ([`ecbfd6d`](https://github.com/basetta/pr-shepherd/commit/ecbfd6dc973c21efabbf53a31fcc0cb15aebfe4e))
+
+### Maintenance
+
+- Leave CHANGELOG.md updates to release automation on main ([`934e143`](https://github.com/basetta/pr-shepherd/commit/934e14385a59412051a571fd2db82d80c2fa0730))
+
 ## [0.10.2] - 2026-12-09
 
 ### Fixed
@@ -191,7 +206,8 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 - Split monolithic test/shepherd.test.ts into domain-focused test files ([`07611d3`](https://github.com/basetta/pr-shepherd/commit/07611d3ea1bed693054b671aa37cafbcf5c16d30))
 - Initial Commit ([`90281de`](https://github.com/basetta/pr-shepherd/commit/90281de4b8f73bf498beb717f8d830bd77d0996d))
 
-[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.10.2...HEAD
+[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/basetta/pr-shepherd/compare/v0.10.2...v0.11.0
 [0.10.2]: https://github.com/basetta/pr-shepherd/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/basetta/pr-shepherd/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/basetta/pr-shepherd/compare/v0.9.0...v0.10.0
