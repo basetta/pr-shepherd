@@ -227,7 +227,7 @@ include_labels = ["needs-review"]
 # Custom OpenAI / Anthropic / Gemini-compatible proxy providers
 [providers.my-proxy]
 base_url = "https://llm-proxy.example.com/v1"
-api_key = "MY_PROXY_API_KEY"   # env var name (checked first) or literal key
+api_key = "MY_PROXY_API_KEY"   # env var name, $NAME or ${NAME} (checked first), or a literal key
 api = "openai-completions"     # openai-completions | openai-responses | anthropic-messages | google-generative-ai
 
 [[providers.my-proxy.models]]

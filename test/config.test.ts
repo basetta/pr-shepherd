@@ -27,6 +27,7 @@ import {
 	shouldAutoReviewPr,
 } from "../src/extension.ts";
 import type { GitHubAdapter } from "../src/git.ts";
+import { envReferenceName } from "../src/pi-models.ts";
 import { PrShepherd } from "../src/shepherd.ts";
 import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
 
@@ -996,4 +997,46 @@ test("CLI flag normalization supports --flag=value and rejects unknown or malfor
 		() => parseCliConfig(["--thinking", "turbo"], {}, undefined, undefined, { preloadedFile: { data: {} } }),
 		/Invalid value for --thinking/,
 	);
+});
+
+// Built with join() so the linter does not flag the pi-style brace reference.
+const BRACED_REF = ["$", "{PROXY_KEY}"].join("");
+
+test("Pi models.json apiKey accepts $NAME, braces, a bare env name, and a literal key", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-pi-apikey-"));
+	try {
+		const provider = (apiKey: string) => ({
+			baseUrl: "http://localhost:6655/anthropic",
+			apiKey,
+			api: "anthropic-messages",
+			models: [{ id: "m", input: ["text"] }],
+		});
+		await fs.writeFile(
+			path.join(tmpDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					dollar: provider("$PROXY_KEY"),
+					braces: provider(BRACED_REF),
+					bare: provider("PROXY_KEY"),
+					literal: provider("sk-literal-value"),
+					unset: provider("$MISSING_KEY"),
+				},
+			}),
+		);
+		// Credential lookup reads the real process environment.
+		process.env.PROXY_KEY = "from-env";
+		const { models } = createConfiguredModels({ piAgentDir: tmpDir, env: {} });
+		assert.equal((await models.getAuth("dollar"))?.auth.apiKey, "from-env");
+		assert.equal((await models.getAuth("braces"))?.auth.apiKey, "from-env");
+		assert.equal((await models.getAuth("bare"))?.auth.apiKey, "from-env");
+		assert.equal((await models.getAuth("literal"))?.auth.apiKey, "sk-literal-value");
+		assert.equal((await models.getAuth("unset"))?.auth.apiKey, "$MISSING_KEY", "unresolved references stay literal");
+		assert.equal(envReferenceName("$A_1"), "A_1");
+		assert.equal(envReferenceName(["$", "{A_1}"].join("")), "A_1");
+		assert.equal(envReferenceName("$1BAD"), "$1BAD");
+		assert.equal(envReferenceName("plain"), "plain");
+	} finally {
+		delete process.env.PROXY_KEY;
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
 });

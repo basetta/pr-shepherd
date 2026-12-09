@@ -177,6 +177,17 @@ export function createPiCredentialStore(agentDir: string): CredentialStore | und
 	return fs.existsSync(authPath) ? new PiAuthJsonCredentialStore(authPath) : undefined;
 }
 
+/**
+ * Environment variable name for a configured `apiKey`.
+ * Pi's `models.json` writes env references as `$NAME` or `${NAME}`; a bare `NAME` also works.
+ * Anything else (a literal key) is returned unchanged and is looked up as-is.
+ */
+export function envReferenceName(configured: string): string {
+	const match =
+		configured.match(/^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/) ?? configured.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
+	return match?.[1] ?? configured;
+}
+
 export function registerCustomProviders(
 	models: MutableModels,
 	providers: Record<string, PiProviderConfig>,
@@ -205,8 +216,7 @@ export function registerCustomProviders(
 				...(m.maxTokensField ? { maxTokensField: m.maxTokensField } : {}),
 			};
 
-			const mergedHeaders =
-				cfg.headers || m.headers ? { ...(cfg.headers ?? {}), ...(m.headers ?? {}) } : undefined;
+			const mergedHeaders = cfg.headers || m.headers ? { ...(cfg.headers ?? {}), ...(m.headers ?? {}) } : undefined;
 
 			const explicitCost = m.cost;
 			const hasExplicitCost =
@@ -265,10 +275,11 @@ export function registerCustomProviders(
 						}
 						const configured = cfg.apiKey?.trim();
 						if (configured) {
-							const fromEnv = await ctx.env(configured);
+							const envName = envReferenceName(configured);
+							const fromEnv = await ctx.env(envName);
 							signal.throwIfAborted();
 							if (fromEnv) {
-								return { auth: { apiKey: fromEnv }, source: `env:${configured}` };
+								return { auth: { apiKey: fromEnv }, source: `env:${envName}` };
 							}
 							return { auth: { apiKey: configured }, source: sourceLabel };
 						}
@@ -389,7 +400,10 @@ export function inferModelPricing(modelIdOrKey: string, models?: MutableModels):
 		for (const prov of ["anthropic", "openai", "google", "deepseek", "mistral"]) {
 			for (const candidate of models.getModels(prov)) {
 				const cid = candidate.id.toLowerCase();
-				if ((cid === normalized || cid.startsWith(normalized) || normalized.startsWith(cid)) && candidate.cost.input > 0) {
+				if (
+					(cid === normalized || cid.startsWith(normalized) || normalized.startsWith(cid)) &&
+					candidate.cost.input > 0
+				) {
 					return {
 						input: candidate.cost.input,
 						output: candidate.cost.output,
