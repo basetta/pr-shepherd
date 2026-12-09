@@ -1,8 +1,8 @@
 import {
 	BOLD,
 	BRIGHT_GREEN,
-	charDisplayWidth,
 	CYAN,
+	charDisplayWidth,
 	DIM,
 	GREEN,
 	highlightSearchMatches,
@@ -26,8 +26,8 @@ import {
 	FG_BORDER_ACTIVE,
 	FG_MUTED,
 	FG_TEXT,
-	renderKeycaps,
 	type KeycapItem,
+	renderKeycaps,
 } from "../theme.ts";
 import type { DetailTab, EventLogEntry, RepoDetailTab, ViewMode } from "../types.ts";
 
@@ -119,6 +119,7 @@ const LEFT_HELP_SECTIONS: readonly HelpSection[] = [
 			{ key: "PgUp/Dn ^U/^D", desc: "Fast-scroll (Space/u, Home/End)" },
 			{ key: "w / n", desc: "Repos Hub / Fuzzy Skill Picker + repo run", accent: "cyan" },
 			{ key: "g / L / z", desc: "Agents / Event log / Zoom split pane" },
+			{ key: "Ctrl+K", desc: "Command palette: search and run any action", accent: "cyan" },
 			{ key: ": / Ctrl+C", desc: "Command REPL / Quit (2x if working)" },
 		],
 	},
@@ -199,13 +200,21 @@ const BADGE_LEGEND_SECTIONS: readonly HelpSection[] = [
 		title: "STATUS & APPROVAL SIGNS",
 		entries: [
 			{ key: "[👀 req]", desc: "Your GitHub review is explicitly requested on this PR", accent: "cyan" },
-			{ key: "✓ GH APPR", desc: "Approved on GitHub by another reviewer (auto-review skipped; press r to review)", accent: "green" },
+			{
+				key: "✓ GH APPR",
+				desc: "Approved on GitHub by another reviewer (auto-review skipped; press r to review)",
+				accent: "green",
+			},
 			{ key: "[✓ @me/@user]", desc: "Who approved this PR on GitHub (@me = you, @user = teammate)", accent: "green" },
 			{ key: "✓ APPROVED", desc: "Approved on this commit via PR Shepherd", accent: "green" },
 			{ key: "◆ APPROVAL", desc: "Agent review or git push parked awaiting your approval (a/e/x)", accent: "yellow" },
 			{ key: "⠋ WORKING", desc: "Agent is actively reviewing or investigating this PR", accent: "cyan" },
 			{ key: "[💬 new]", desc: "New unread GitHub comments or reviews since you last opened the PR", accent: "cyan" },
-			{ key: "✗ FAIL", desc: "Failing GitHub Actions CI check (press i for logs, w to ask agent to fix)", accent: "red" },
+			{
+				key: "✗ FAIL",
+				desc: "Failing GitHub Actions CI check (press i for logs, w to ask agent to fix)",
+				accent: "red",
+			},
 		],
 	},
 ];
@@ -459,11 +468,7 @@ export function renderHelpModal(options: HelpModalOptions): FloatingBox {
 	const bottomHintStyled = bottomHint.replace(/\x1b\[0m/g, `${RESET}${BG_MODAL}`);
 	const bottomBorder = `${BG_MODAL}${FG_BORDER_ACTIVE}╰─${RESET}${BG_MODAL}${bottomHintStyled}${FG_BORDER_ACTIVE}${"─".repeat(bottomFill)}╯${RESET}`;
 
-	const lines: string[] = [
-		topBorder,
-		paintModalLine(navBarLine, innerWidth),
-		paintModalLine(navDivider, innerWidth),
-	];
+	const lines: string[] = [topBorder, paintModalLine(navBarLine, innerWidth), paintModalLine(navDivider, innerWidth)];
 	for (const line of visibleSlice) {
 		lines.push(paintModalLine(line, innerWidth));
 	}
@@ -677,12 +682,7 @@ export function renderKeyLegend(
 										{ key: "n", label: "multi-select", accent: CYAN },
 										{ key: "r", label: "reload" },
 									];
-		items = [
-			{ key: "Esc", label: "back" },
-			{ key: "1-6", label: "tabs" },
-			...tabSpecific,
-			{ key: "?", label: "help" },
-		];
+		items = [{ key: "Esc", label: "back" }, { key: "1-6", label: "tabs" }, ...tabSpecific, { key: "?", label: "help" }];
 	} else if (mode === "events") {
 		items = [
 			{ key: "Esc/L", label: "back" },
@@ -790,6 +790,10 @@ export function renderKeyLegend(
 			{ key: "z", label: "zoom" },
 			{ key: "?", label: "help" },
 		];
+	}
+	if (mode !== "models" && mode !== "skills") {
+		// First, so it stays visible when the legend is clipped on narrow terminals.
+		items.unshift({ key: "^K", label: "palette", accent: CYAN });
 	}
 	return renderKeycaps(items, cols);
 }

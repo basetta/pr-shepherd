@@ -16,6 +16,8 @@ import {
 	YELLOW,
 } from "../ansi.ts";
 import type { TuiContext } from "../handlers/context.ts";
+import { visiblePaletteActions } from "../handlers/palette.ts";
+import { PALETTE_VIEW_LABEL, renderPaletteModal } from "../palette.ts";
 import { renderInlinePromptLine } from "../prompt.ts";
 import {
 	BG_BRAND,
@@ -735,6 +737,22 @@ export function render(ctx: TuiContext) {
 			},
 		});
 		renderedLines = compositeFloatingBox(renderedLines, modalBox, cols, {
+			minTop: 1,
+			dimStartRow: 1,
+		});
+	} else if (ui.palette) {
+		const { all, shown } = visiblePaletteActions(ctx);
+		ui.palette.index = Math.max(0, Math.min(ui.palette.index, Math.max(0, shown.length - 1)));
+		const paletteBox = renderPaletteModal({
+			query: ui.palette.query,
+			items: shown,
+			selectedIndex: ui.palette.index,
+			totalCount: all.length,
+			viewLabel: PALETTE_VIEW_LABEL[ui.mode],
+			cols,
+			rows: Math.max(8, termRows - 2),
+		});
+		renderedLines = compositeFloatingBox(renderedLines, paletteBox, cols, {
 			minTop: 1,
 			dimStartRow: 1,
 		});

@@ -110,6 +110,8 @@ export interface TuiState {
 	helpSearchQuery: string;
 	helpSearchFocused: boolean;
 	promptState: InputPromptState | undefined;
+	/** Command palette (Ctrl+K): query and highlighted row. `undefined` when closed. */
+	palette: { query: string; index: number } | undefined;
 	busyAction: boolean;
 }
 
@@ -223,6 +225,7 @@ export function createTuiState(init: TuiStateInit): TuiState {
 		helpSearchQuery: "",
 		helpSearchFocused: false,
 		promptState: undefined,
+		palette: undefined,
 		busyAction: false,
 	};
 }

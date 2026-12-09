@@ -308,6 +308,8 @@ The TUI uses a dark-slate theme with rounded panels, keycap legends, and an auto
 5. **`5:CI`** — Check statuses and failing GitHub Actions logs (`i` refresh, `R` re-run failed Actions jobs, `w` ask agent to fix CI, `{`/`}` jump checks)
 6. **`6:Comments`** — Selectable GitHub issue comments, reviews, and inline threads with resolved/outdated status (`↑`/`↓` select, `w` address with agent, `R` reply on GitHub, `d` resolve/unresolve thread, `D` jump to diff, `O` open in editor, `6` refresh)
 
+Press **`Ctrl+K`** in any main view for the **command palette**: type to fuzzy-search every action that works in the current view and state (for example `merge`, `agents`, or `re-run`), move with `↑`/`↓`, and press `Enter` to run it. Each row shows its hotkey, and running an action does exactly what pressing that hotkey does. The palette is not available in the Model and Skill pickers, where typing already filters the list, and `Ctrl+K` stays a text edit inside input prompts.
+
 Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked side-question and read the full Markdown answer in a scrollable modal (`y` to copy).
 
 ### Keybindings
@@ -327,6 +329,7 @@ Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked s
 | `U` / `G` / `c` | Rebase onto base branch / Merge PR / Close PR |
 | `w` / `n` | Open Repos Hub (`w`) / Launch Repo Agent via Fuzzy Skill Picker (`n` in Repos Hub & Repo Inspector) |
 | `g` / `L` / `z` / `m` / `T` / `?` | Agents & Cost / Event log / Zoom split pane / Model picker / Thinking level / Help modal |
+| `Ctrl+K` | Command palette: search and run any action available in the current view |
 
 <details>
 <summary>All keybindings & live search syntax</summary>

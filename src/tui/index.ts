@@ -18,6 +18,7 @@ import { handleEventsKey } from "./handlers/events.ts";
 import { handleGlobalActionKeys, handleGlobalKeys } from "./handlers/global.ts";
 import { handleModalKeys } from "./handlers/modals.ts";
 import { handleModelPickerKey } from "./handlers/models.ts";
+import { handlePaletteKey } from "./handlers/palette.ts";
 import { handlePrActionKey } from "./handlers/pr-actions.ts";
 import { handlePromptKey } from "./handlers/prompts.ts";
 import { handleRepoDetailKey } from "./handlers/repo-detail.ts";
@@ -135,6 +136,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	};
 
 	const ctx: TuiContext = {
+		dispatchKey: (str, key) => onKeypress?.(str, key),
 		activeModelForPicker: () => controllerSelectors.activeModelForPicker(ctx),
 		activeRepoForDetail: () => controllerSelectors.activeRepoForDetail(ctx),
 		applyLiveView: (prKey, view) => controllerWatches.applyLiveView(ctx, prKey, view),
@@ -296,6 +298,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				if (handlePromptKey(ctx, str, key)) return;
 
 				if (handleModalKeys(ctx, str, key)) return;
+
+				// Command palette (Ctrl+K)
+				if (handlePaletteKey(ctx, str, key)) return;
 
 				// Skill picker overlay
 				if (handleSkillPickerKey(ctx, str, key)) return;

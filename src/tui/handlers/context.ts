@@ -1,3 +1,4 @@
+import type readline from "node:readline";
 import type { ConversationId, ConversationView, ModelRef, TaskGraph } from "@earendil-works/pi-durable";
 import type { SelectableModel } from "../../config.ts";
 import type { AgentActivity, AgentRunRow, PendingApproval, PrSummaryRow, RepoRunSummaryRow } from "../../shepherd.ts";
@@ -8,6 +9,8 @@ import type { DetailSnapshot, InputPromptState, RepoDetailTab, RunTuiOptions } f
 
 /** Everything handlers and controller modules need from the running TUI. Built once in `runInteractiveTui`. */
 export interface TuiContext {
+	/** Sends a key through the normal key dispatcher, as if the user pressed it. */
+	readonly dispatchKey: (str: string, key: readline.Key) => void;
 	readonly activeModelForPicker: () => ModelRef;
 	readonly activeRepoForDetail: () => WatchedRepo | undefined;
 	readonly applyLiveView: (prKey: string, view: ConversationView) => void;

@@ -212,34 +212,42 @@ The single flag table already exists in `src/config.ts` (commit `090a77f`). Firs
 
 ---
 
-## Task 6.7: TUI command palette (`:` / `Ctrl+K`)
+## Task 6.7: TUI command palette (`Ctrl+K`)
 
 ### Problem
 ~35 single-letter hotkeys across views. Hard to discover.
 
 ### Design
 - `src/tui/palette.ts` — fuzzy filter over actions + render of the palette modal.
-- Each view handler (from 6.1) exports `actions(state): PaletteAction[]` with `{ id, label, hotkey, run }`.
-- Open with `:` or `Ctrl+K`. Type to filter. `Enter` runs. `Esc` closes. Show the hotkey next to each action.
+- One registry of `PaletteAction { id, label, hotkey, send, views, tabs?, needs? }`. `send` is the key the action stands for, and running it dispatches that exact key (so it cannot drift from the hotkey).
+- Open with `Ctrl+K` only. `:` already switches to the REPL, so it keeps that job. Type to filter. `Enter` runs. `Esc` closes. Show the hotkey next to each action.
 - Only list actions valid in the current view/state.
 - Update `?` help and README keybinding tables. Add a CHANGELOG note only if the release tooling does not do it.
 
+### Result
+- `src/tui/palette.ts`: action registry (~120 actions), `availablePaletteActions(env)`, `rankPaletteActions` (substring first, then in-order letters; every word must match; label, hotkey text, and keywords are searched), and `renderPaletteModal`.
+- `src/tui/handlers/palette.ts`: `handlePaletteKey` (Ctrl+K opens in table, inspector, repos, repo inspector, agents, and event log; Esc/Ctrl+K close; Enter runs via `ctx.dispatchKey`). It runs after prompts and modals, so `Ctrl+K` stays a text edit in input prompts. State lives in `ui.palette`.
+- Not in the Model and Skill pickers (typing filters those lists). Documented in the README.
+- Discoverability: `^K palette` is the first item of the key legend; the `?` help modal and README list `Ctrl+K`.
+- Conflict check: `Ctrl+K` was only used by the prompt editor (delete to end of line). That still works because prompts get the key first. `:` was NOT reused: it still switches to the REPL.
+- Tests: `test/tui-palette.test.ts` (registry integrity, ranking, availability, modal render, handler behavior, 8 actions send exactly their hotkey, and a full-TUI run where palette `agents`/`event log`/`repos hub` land on the same views as `g`/`L`/`w`).
+
 ### Acceptance Criteria
-- [ ] Palette opens from every main view.
-- [ ] Fuzzy filter has unit tests (ranking, empty query, no match).
-- [ ] Running an action from the palette equals pressing its hotkey (test for 3+ actions).
-- [ ] No existing hotkey conflicts with `:` / `Ctrl+K`. Document if one does.
-- [ ] `npm run check` passes.
+- [x] Palette opens from every main view.
+- [x] Fuzzy filter has unit tests (ranking, empty query, no match).
+- [x] Running an action from the palette equals pressing its hotkey (test for 3+ actions).
+- [x] No existing hotkey conflicts with `:` / `Ctrl+K`. Document if one does.
+- [x] `npm run check` passes.
 
 ---
 
 ## Definition of Done (phase)
 
-- [ ] Tasks 6.1–6.7 complete, one commit each.
-- [ ] `npm run check` and `npm run build` pass.
-- [ ] No file in the "Problem" lists above exceeds its target size.
-- [ ] `docs/plans/ROADMAP.md` has a Phase 6 row set to Completed.
-- [ ] README updated for any user-visible change (palette).
+- [x] Tasks 6.1–6.7 complete (6.1, 6.3, and 6.5 took several commits because each had a move step and a dedup or follow-up step).
+- [x] `npm run check` and `npm run build` pass.
+- [x] No file in the "Problem" lists above exceeds its target size. Exception: `src/shepherd/snapshots.ts` (753) and `src/shepherd/pr-ops.ts` (679) are over the 600-line module target; see Task 6.3.
+- [x] `docs/plans/ROADMAP.md` has a Phase 6 row set to Completed.
+- [x] README updated for any user-visible change (palette).
 
 ## Handoff notes for the next agent
 
