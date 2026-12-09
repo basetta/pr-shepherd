@@ -81,7 +81,7 @@ export {
 	type ViewMode,
 } from "./types.ts";
 export { filterAgentRows, renderAgentsPane } from "./views/agents.ts";
-export { renderDetailPane, renderSideBySideDiffLines } from "./views/detail.ts";
+export { renderDetailPane } from "./views/detail.ts";
 export {
 	compositeFloatingBox,
 	type FloatingBox,
@@ -107,6 +107,7 @@ export {
 	renderWorkingAgentsBanner,
 	sortPrRows,
 } from "./views/table.ts";
+export { renderSideBySideDiffLines } from "./widgets/diff-view.ts";
 
 export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" | "repl"> {
 	const input = options.input ?? defaultInput;

@@ -320,6 +320,81 @@ function computeAll(): Record<string, string> {
 			}
 		}
 	}
+	const baseApproval = {
+		conversationId: 7 as ConversationId,
+		prKey: ref.key,
+		prNumber: 7,
+		prTitle: ref.title,
+		signalKey: "sig",
+		taskId: 5 as never,
+	};
+	const approvals = {
+		review: {
+			...baseApproval,
+			kind: "review" as const,
+			event: "COMMENT" as const,
+			body: "Overall **good**, two nits.\n\n- first\n- second",
+			inlineComments: [{ path: "src/a.ts", line: 4, body: "Use the   new helper here" }],
+		},
+		push: {
+			...baseApproval,
+			kind: "push" as const,
+			event: "PUSH" as const,
+			body: "Push fixes",
+			commitMessage: "fix: apply review",
+			headRef: "feat/auth",
+			forceWithLease: true,
+		},
+	};
+	for (const [name, approval] of Object.entries(approvals)) {
+		for (const cols of [100, 70]) {
+			for (const q of [undefined, "verifyToken"]) {
+				for (const scroll of [0, 5]) {
+					let meta: DetailLinesMeta = { matchLines: [], sectionLines: [] };
+					let reported = -1;
+					const pushDetail: DetailSnapshot = {
+						...detail,
+						pendingApproval: approval,
+						agentChanges: {
+							...detail.agentChanges!,
+							localCommits: [{ sha: "1234567890abcdef", subject: "fix: apply review" }],
+						},
+					};
+					const lines = renderDetailPane(
+						row,
+						pushDetail,
+						MODEL,
+						new Map(),
+						"⠋",
+						NOW,
+						"draft",
+						0,
+						0,
+						scroll,
+						cols,
+						30,
+						() => {},
+						(n) => {
+							reported = n;
+						},
+						"pr-diff",
+						{
+							searchQuery: q,
+							activeMatchLine: q ? 2 : undefined,
+							onLinesMeta: (m) => {
+								meta = m;
+							},
+						},
+					);
+					out[`detail|${cols}|draft+${name}|${q ?? "-"}|${scroll}`] = hash([
+						...lines,
+						JSON.stringify(meta),
+						String(reported),
+					]);
+				}
+			}
+		}
+	}
 	const repoTabs: RepoDetailTab[] = ["prs", "runs", "approval", "live", "changes", "skills"];
 	for (const cols of [110, 70]) {
 		for (const tab of repoTabs) {
@@ -479,6 +554,22 @@ const GOLDEN: Record<string, string> = {
 	"detail|70|comments|pr-diff|unified|verifyToken|1.3": "0826447e6311f833",
 	"detail|70|comments|pr-diff|unified|zzz-no-match|0.0": "a975cc81a985f5fd",
 	"detail|70|comments|pr-diff|unified|zzz-no-match|1.3": "a975cc81a985f5fd",
+	"detail|100|draft+review|-|0": "f4801096fa73a7cd",
+	"detail|100|draft+review|-|5": "f4801096fa73a7cd",
+	"detail|100|draft+review|verifyToken|0": "7cecc3a2000a8181",
+	"detail|100|draft+review|verifyToken|5": "7cecc3a2000a8181",
+	"detail|70|draft+review|-|0": "fa7042989066ffaa",
+	"detail|70|draft+review|-|5": "fa7042989066ffaa",
+	"detail|70|draft+review|verifyToken|0": "ffd4315eb6e045fe",
+	"detail|70|draft+review|verifyToken|5": "ffd4315eb6e045fe",
+	"detail|100|draft+push|-|0": "1b07fb357147d7cb",
+	"detail|100|draft+push|-|5": "1b07fb357147d7cb",
+	"detail|100|draft+push|verifyToken|0": "c0e28c6bb968a386",
+	"detail|100|draft+push|verifyToken|5": "c0e28c6bb968a386",
+	"detail|70|draft+push|-|0": "9d9aa291632273df",
+	"detail|70|draft+push|-|5": "9d9aa291632273df",
+	"detail|70|draft+push|verifyToken|0": "b7b2aed0f187583e",
+	"detail|70|draft+push|verifyToken|5": "b7b2aed0f187583e",
 	"repo|110|prs|unified|-|0|true": "40cf4ffa0273ed98",
 	"repo|110|prs|unified|-|0|false": "40cf4ffa0273ed98",
 	"repo|110|prs|unified|-|4|true": "40cf4ffa0273ed98",

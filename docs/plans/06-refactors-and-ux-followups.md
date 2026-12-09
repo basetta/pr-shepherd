@@ -97,11 +97,19 @@ Both files (~956 lines each) implement findings lists, search/section jumping, a
 - Both views import them. Handlers from 6.1 import the helpers for search/jump logic.
 - Keep render output byte-identical. Add snapshot-style tests from current output before the change.
 
+### Result
+- `src/tui/widgets/search-jump.ts`: `collectMatchLines`, `applySearchHighlight`, `renderSearchableWindow` (clamp + search + `onLinesMeta`). Replaces 7 copies of the same block.
+- `src/tui/widgets/diff-view.ts`: `renderSideBySideDiffLines`, `extractDiffFilePath`, `appendDiffBlock` (unified/side-by-side + section markers). Used by the Detail changes tab, the push preview, and the Repo changes tab.
+- `src/tui/widgets/findings-list.ts`: `findingLocation` only. The findings rows in Detail (table + reply pane) and Repo (flat list) are laid out too differently to share more without changing output.
+- To meet the size target, tab builders moved out: `views/detail-tabs.ts` (CI, transcript, comments) and `views/repo-run-tabs.ts` (runs, approval, live, changes).
+- Safety net: `test/tui-render-golden.test.ts` hashes 292 render cases (tabs x layouts x search x scroll, incl. push/review approvals). The hashes were made from the code before the refactor and still match.
+- Only known difference: scroll offsets below 0 are now clamped to 0 in the Detail view (no caller passes negatives).
+
 ### Acceptance Criteria
-- [ ] Duplicate logic removed from both views.
-- [ ] `detail.ts` and `repos.ts` each < 700 lines.
-- [ ] Render tests prove identical output for the same input.
-- [ ] `npm run check` passes.
+- [x] Duplicate logic removed from both views.
+- [x] `detail.ts` and `repos.ts` each < 700 lines.
+- [x] Render tests prove identical output for the same input.
+- [x] `npm run check` passes.
 
 ---
 
