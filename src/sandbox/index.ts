@@ -15,6 +15,7 @@ export {
 } from "./diff.ts";
 export { trustedGitArgs } from "./git-flags.ts";
 export {
+	globalSecretsHaveEntries,
 	NETWORK_OPT_IN_WARNING,
 	SANDBOX_OFF_WARNING,
 	SandboxManager,

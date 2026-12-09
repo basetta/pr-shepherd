@@ -2,8 +2,8 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 import { stdin as defaultInput, stdout as defaultOutput } from "node:process";
+import readline from "node:readline";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type {
 	ConversationId,
@@ -16,8 +16,8 @@ import type {
 	TaskGraphWatch,
 } from "@earendil-works/pi-durable";
 import { collectAvailableModels, type SelectableModel } from "../config.ts";
-import { formatBudgetInline, isBudgetExceededError, parseBudgetInput } from "../extension.ts";
 import { formatApprovalMarkdown, formatFindingMarkdown } from "../export.ts";
+import { formatBudgetInline, isBudgetExceededError, parseBudgetInput } from "../extension.ts";
 import { openExternalUrl } from "../git.ts";
 import {
 	buildEditorInvocation,
@@ -27,20 +27,20 @@ import {
 	spawnDetachedEditor,
 } from "../notify.ts";
 import {
-	summarizeTaskActivity,
 	type AgentActivity,
 	type AgentRunRow,
 	type AgentsOverview,
 	type PendingApproval,
 	type PrSummaryRow,
 	type RepoRunSummaryRow,
+	summarizeTaskActivity,
 } from "../shepherd.ts";
 import type { DiscoveredSkill } from "../skills.ts";
 import {
-	ShepherdRegistryDoc,
 	type FindingStatus,
 	type MergeMethod,
 	type ReviewEvent,
+	ShepherdRegistryDoc,
 	type ShepherdRegistryState,
 	type WatchedRepo,
 } from "../state.ts";
@@ -74,7 +74,6 @@ import {
 	renderPanel,
 } from "./theme.ts";
 import {
-	nextThinkingLevel,
 	type AgentsFilterMode,
 	type ChangesSubMode,
 	type DetailLinesMeta,
@@ -84,6 +83,7 @@ import {
 	type EventLogEntry,
 	type FilterMode,
 	type InputPromptState,
+	nextThinkingLevel,
 	type RepoDetailTab,
 	type RepoRunDetailSnapshot,
 	type RunTuiOptions,
@@ -97,11 +97,11 @@ import { renderDetailPane } from "./views/detail.ts";
 import {
 	compositeFloatingBox,
 	HELP_CATEGORIES,
+	type HelpCategory,
 	renderEventsPane,
 	renderHelpModal,
 	renderKeyLegend,
 	renderTextModal,
-	type HelpCategory,
 } from "./views/events.ts";
 import { renderModelPickerPane } from "./views/models.ts";
 import { renderRepoDetailPane, renderReposHub } from "./views/repos.ts";
@@ -143,15 +143,13 @@ export {
 	applySelectedRowBg,
 	formatCompactModel,
 	joinColumns,
+	type KeycapItem,
+	type PanelOptions,
 	padAnsiRight,
 	renderKeycaps,
 	renderPanel,
-	type KeycapItem,
-	type PanelOptions,
 } from "./theme.ts";
 export {
-	nextThinkingLevel,
-	THINKING_LEVEL_CYCLE,
 	type AgentsFilterMode,
 	type ChangesSubMode,
 	type DetailLinesMeta,
@@ -163,23 +161,25 @@ export {
 	type EventLogEntry,
 	type FilterMode,
 	type InputPromptState,
+	nextThinkingLevel,
 	type RunTuiOptions,
 	type SortMode,
 	type StatusFilterMode,
 	type TextModalState,
+	THINKING_LEVEL_CYCLE,
 	type ViewMode,
 } from "./types.ts";
 export { filterAgentRows, renderAgentsPane } from "./views/agents.ts";
 export { renderDetailPane, renderSideBySideDiffLines } from "./views/detail.ts";
 export {
 	compositeFloatingBox,
+	type FloatingBox,
+	type HelpModalOptions,
 	renderEventsPane,
 	renderHelpModal,
 	renderHelpPane,
 	renderKeyLegend,
 	renderTextModal,
-	type FloatingBox,
-	type HelpModalOptions,
 	type TextModalOptions,
 } from "./views/events.ts";
 export { renderModelPickerPane } from "./views/models.ts";
@@ -269,7 +269,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let initializedApprovals = false;
 
 	const recordLocalEvent = (msg: string) => {
-		const clean = stripAnsi(msg).replace(/[\r\n]+/g, " ").trim();
+		const clean = stripAnsi(msg)
+			.replace(/[\r\n]+/g, " ")
+			.trim();
 		if (!clean) return;
 		localEventLog.push({ at: Date.now(), message: clean });
 		if (localEventLog.length > 200) {
@@ -322,8 +324,13 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	let detail: DetailSnapshot | undefined;
 	let activeDetailPrKey: string | undefined;
 	let availableUpdate: Awaited<NonNullable<RunTuiOptions["updateCheck"]>> | undefined;
-	const DEFAULT_READY_STATUS = "Ready. Use ↑/↓ to browse PRs, Enter to inspect findings, m to choose model, ? for help.";
-	let statusMessage = DEFAULT_READY_STATUS;
+	const DEFAULT_READY_STATUS =
+		"Ready. Use ↑/↓ to browse PRs, Enter to inspect findings, m to choose model, ? for help.";
+	const initialSandboxNotice = options.shepherd.sandboxNotice?.();
+	if (initialSandboxNotice) {
+		recordLocalEvent(initialSandboxNotice);
+	}
+	let statusMessage = initialSandboxNotice ? `${YELLOW}${initialSandboxNotice}${RESET}` : DEFAULT_READY_STATUS;
 	let showHelpOverlay = false;
 	let helpScrollOffset = 0;
 	let helpCategory: HelpCategory = "all";
@@ -395,20 +402,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 	const openAgentsView = () => {
 		agentsReturnMode =
-			mode === "detail"
-				? "detail"
-				: mode === "repos"
-					? "repos"
-					: mode === "repo-detail"
-						? "repo-detail"
-						: "table";
+			mode === "detail" ? "detail" : mode === "repos" ? "repos" : mode === "repo-detail" ? "repo-detail" : "table";
 		const stalled = agentsOverview.stalledCount ?? agentsOverview.agents.filter((a) => a.isStalled).length;
 		agentsFilter =
-			agentActivity.workingCount > 0
-				? "running"
-				: pendingApprovals.length > 0 || stalled > 0
-					? "attention"
-					: "all";
+			agentActivity.workingCount > 0 ? "running" : pendingApprovals.length > 0 || stalled > 0 ? "attention" : "all";
 		selectedAgentIndex = 0;
 		agentsScrollOffset = 0;
 		mode = "agents";
@@ -542,11 +539,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		render();
 	};
 
-	const openSkillPicker = (
-		ownerRepo: string,
-		returnMode: "repos" | "repo-detail",
-		preselected?: readonly string[],
-	) => {
+	const openSkillPicker = (ownerRepo: string, returnMode: "repos" | "repo-detail", preselected?: readonly string[]) => {
 		skillPickerRepo = ownerRepo;
 		skillPickerReturnMode = returnMode;
 		skillPickerQuery = "";
@@ -577,13 +570,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 	const openModelPicker = (scope: "all" | "pr") => {
 		modelPickerReturnMode =
-			mode === "detail"
-				? "detail"
-				: mode === "agents"
-					? "agents"
-					: mode === "repo-detail"
-						? "repo-detail"
-						: "table";
+			mode === "detail" ? "detail" : mode === "agents" ? "agents" : mode === "repo-detail" ? "repo-detail" : "table";
 		let targetPr: string | undefined;
 		let targetRun: string | undefined;
 		if (mode === "repo-detail") {
@@ -660,9 +647,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 	const pendingApprovalFor = (row: PrSummaryRow | undefined): PendingApproval | undefined => {
 		if (!row) return undefined;
 		if (detail && detail.prKey === row.ref.key && detail.pendingApproval) return detail.pendingApproval;
-		return pendingApprovals.find(
-			(a) => a.conversationId === row.ref.conversationId || a.prKey === row.ref.key,
-		);
+		return pendingApprovals.find((a) => a.conversationId === row.ref.conversationId || a.prKey === row.ref.key);
 	};
 
 	const stopPrWatch = async () => {
@@ -1031,7 +1016,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			watchedRepoNames = repos.map((r) => r.ownerRepo);
 			if (snapshotViewerLogin) {
 				viewerLogin = snapshotViewerLogin;
-			} else if (!viewerLogin && !viewerLookupAttempted && repos.length > 0 && typeof options.shepherd.getViewerLogin === "function") {
+			} else if (
+				!viewerLogin &&
+				!viewerLookupAttempted &&
+				repos.length > 0 &&
+				typeof options.shepherd.getViewerLogin === "function"
+			) {
 				viewerLookupAttempted = true;
 				void options.shepherd
 					.getViewerLogin(BACKGROUND_CONTEXT)
@@ -1079,7 +1069,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				let notifiedCritical = false;
 				for (const row of nextRows) {
 					const newCrit = (row.state?.findings ?? []).find(
-						(f) => f.severity === "critical" && f.status === "open" && !seenCriticalFindingKeys.has(`${row.ref.key}:${f.id}`),
+						(f) =>
+							f.severity === "critical" &&
+							f.status === "open" &&
+							!seenCriticalFindingKeys.has(`${row.ref.key}:${f.id}`),
 					);
 					if (newCrit) {
 						notifyIfEnabled("PR Shepherd — Critical Finding", `${row.ref.key}: ${newCrit.title}`);
@@ -1197,12 +1190,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		const dailyOver = Boolean(dailyCap && dailyCost >= dailyCap);
 		const sessNear = Boolean(sessionCap && sessionCost >= sessionCap * 0.8);
 		const dailyNear = Boolean(dailyCap && dailyCost >= dailyCap * 0.8);
-		const costColor =
-			sessOver || dailyOver
-				? `${RED}${BOLD}`
-				: sessNear || dailyNear
-					? `${YELLOW}${BOLD}`
-					: GREEN;
+		const costColor = sessOver || dailyOver ? `${RED}${BOLD}` : sessNear || dailyNear ? `${YELLOW}${BOLD}` : GREEN;
 		const costText =
 			dailyOver && dailyCap
 				? `⚠ day ${formatCost(dailyCost)}/${formatCost(dailyCap)}`
@@ -1220,6 +1208,15 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		const updateBadge = availableUpdate
 			? ` ${YELLOW}${BOLD}↑ v${availableUpdate.latestVersion}${RESET}${BG_HEADER}`
 			: "";
+		const sbStatus = options.shepherd.getSandboxStatus?.();
+		const sandboxAlertBadge =
+			sbStatus?.executionKind === "unavailable"
+				? ` ${RED}${BOLD}sbx:unavail${RESET}${BG_HEADER}`
+				: sbStatus?.configuredMode === "off"
+					? ` ${YELLOW}unsandboxed${RESET}${BG_HEADER}`
+					: "";
+		const sandboxOkBadge =
+			sbStatus?.executionKind === "sbx" ? ` ${GREEN}sbx:${sbStatus.network}${RESET}${BG_HEADER}` : "";
 
 		const searchChip = searchQuery ? `/${searchQuery} ` : "";
 		const statusChip = statusFilter !== "all" ? `status:${statusFilter} ` : "";
@@ -1241,10 +1238,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		const prioritizedBadges = [
 			workingBadge,
 			approvalBadge,
+			sandboxAlertBadge,
 			updateBadge,
 			costBadge,
 			pollingBadge,
 			commentsBadge,
+			sandboxOkBadge,
 			viewerBadge,
 			thinkingBadge,
 			bellBadge,
@@ -1394,8 +1393,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				const rRuns = runsForRepo(activeRepo.ownerRepo);
 				const rSkills = repoSkillsCache.get(activeRepo.ownerRepo) ?? [];
 				const activeRun = rRuns[Math.max(0, Math.min(repoDetailRunIndex, Math.max(0, rRuns.length - 1)))];
-				const detailForRun =
-					activeRun && repoRunDetail?.runId === activeRun.ref.id ? repoRunDetail : undefined;
+				const detailForRun = activeRun && repoRunDetail?.runId === activeRun.ref.id ? repoRunDetail : undefined;
 				const activeRepoMatchLine =
 					repoDetailSearchQuery.trim() && lastRepoDetailLinesMeta.matchLines.length > 0
 						? lastRepoDetailLinesMeta.matchLines[
@@ -1723,7 +1721,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 
 			if (useDetailSidebar) {
 				const sidebarW = 34;
-				const activeIdx = currentRow ? Math.max(0, list.findIndex((r) => r.ref.key === currentRow.ref.key)) : selectedPrIndex;
+				const activeIdx = currentRow
+					? Math.max(
+							0,
+							list.findIndex((r) => r.ref.key === currentRow.ref.key),
+						)
+					: selectedPrIndex;
 				const sidebarContent = renderPrSidebar(
 					list,
 					activeIdx,
@@ -1780,7 +1783,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 				);
 			}
 		} else {
-			const cleanStatus = statusMessage.replace(/[\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
+			const cleanStatus = statusMessage
+				.replace(/[\r\n]+/g, " ")
+				.replace(/\s{2,}/g, " ")
+				.trim();
 			lines.push(truncateAnsi(` ${statusPrefix}${cleanStatus}`, cols));
 			lines.push(
 				truncateAnsi(
@@ -2194,8 +2200,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			return;
 		}
 
-		let nextEvent: ReviewEvent =
-			pending.event === "PUSH" || pending.event === "CREATE_PR" ? "COMMENT" : pending.event;
+		let nextEvent: ReviewEvent = pending.event === "PUSH" || pending.event === "CREATE_PR" ? "COMMENT" : pending.event;
 		const bodyLines: string[] = [];
 		for (const line of edited.split(/\r?\n/)) {
 			const evMatch = line.match(/^#\s*Event:\s*(COMMENT|APPROVE|REQUEST_CHANGES)\s*$/i);
@@ -2224,12 +2229,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 		});
 	};
 
-	const launchRepoRun = (
-		ownerRepo: string,
-		taskPrompt: string,
-		skills: readonly string[],
-		ignoreBudget = false,
-	) => {
+	const launchRepoRun = (ownerRepo: string, taskPrompt: string, skills: readonly string[], ignoreBudget = false) => {
 		runAsyncAction(`Starting repo agent on ${ownerRepo}...`, async () => {
 			try {
 				const started = await options.shepherd.startRepoRun(
@@ -2376,45 +2376,35 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 			});
 		} else if (state.kind === "merge-pr" && state.targetPrKey) {
 			const tokens = text.toLowerCase().split(/\s+/).filter(Boolean);
-			const method: MergeMethod = tokens.includes("rebase")
-				? "rebase"
-				: tokens.includes("merge")
-					? "merge"
-					: "squash";
+			const method: MergeMethod = tokens.includes("rebase") ? "rebase" : tokens.includes("merge") ? "merge" : "squash";
 			const auto = tokens.includes("auto") || tokens.includes("--auto");
 			const deleteBranch = tokens.includes("delete") || tokens.includes("--delete-branch");
-			runAsyncAction(
-				`${auto ? "Enabling auto-merge" : "Merging"} ${state.targetPrKey} (${method})...`,
-				async () => {
-					const res = await options.shepherd.mergePr(
-						state.targetPrKey!,
-						{ method, auto, deleteBranch },
-						BACKGROUND_CONTEXT,
-					);
-					return res.mergedImmediately
-						? `${GREEN}Merged ${res.ref.key} (${method}) and removed from table.${RESET}`
-						: `${GREEN}Enabled auto-merge (${method}) on ${res.ref.key}.${RESET}`;
-				},
-			);
+			runAsyncAction(`${auto ? "Enabling auto-merge" : "Merging"} ${state.targetPrKey} (${method})...`, async () => {
+				const res = await options.shepherd.mergePr(
+					state.targetPrKey!,
+					{ method, auto, deleteBranch },
+					BACKGROUND_CONTEXT,
+				);
+				return res.mergedImmediately
+					? `${GREEN}Merged ${res.ref.key} (${method}) and removed from table.${RESET}`
+					: `${GREEN}Enabled auto-merge (${method}) on ${res.ref.key}.${RESET}`;
+			});
 		} else if (state.kind === "rebase-pr" && state.targetPrKey) {
 			const targetBranch = text.replace(/^origin\//, "").trim() || undefined;
-			runAsyncAction(
-				`Rebasing ${state.targetPrKey} onto origin/${targetBranch ?? "base"}...`,
-				async () => {
-					const res = await options.shepherd.rebasePr(
-						state.targetPrKey!,
-						{ ...(targetBranch ? { targetBranch } : {}), askAgentOnConflict: true },
-						BACKGROUND_CONTEXT,
-					);
-					if (res.result.status === "rebased") {
-						return `${GREEN}Rebased ${res.ref.key} onto origin/${res.targetBase} -> ${res.result.headSha.slice(0, 8)} (pushed with lease).${RESET}`;
-					}
-					if (res.result.status === "up_to_date") {
-						return `${DIM}${res.result.output}${RESET}`;
-					}
-					return `${YELLOW}Rebase conflict on ${res.ref.key} (onto origin/${res.targetBase}) — handed to agent to resolve.${RESET}`;
-				},
-			);
+			runAsyncAction(`Rebasing ${state.targetPrKey} onto origin/${targetBranch ?? "base"}...`, async () => {
+				const res = await options.shepherd.rebasePr(
+					state.targetPrKey!,
+					{ ...(targetBranch ? { targetBranch } : {}), askAgentOnConflict: true },
+					BACKGROUND_CONTEXT,
+				);
+				if (res.result.status === "rebased") {
+					return `${GREEN}Rebased ${res.ref.key} onto origin/${res.targetBase} -> ${res.result.headSha.slice(0, 8)} (pushed with lease).${RESET}`;
+				}
+				if (res.result.status === "up_to_date") {
+					return `${DIM}${res.result.output}${RESET}`;
+				}
+				return `${YELLOW}Rebase conflict on ${res.ref.key} (onto origin/${res.targetBase}) — handed to agent to resolve.${RESET}`;
+			});
 		} else if (state.kind === "confirm-abort" && state.targetPrKey) {
 			if (!/^y(es)?$/i.test(text)) {
 				statusMessage = "Cancelled abort.";
@@ -2994,8 +2984,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						const chosenSkills = [...skillPickerSelected];
 						mode = skillPickerReturnMode;
 						if (targetRepo) {
-							const skillTag =
-								chosenSkills.length > 0 ? ` [${chosenSkills.join(", ")}]` : " (no skills — ad-hoc)";
+							const skillTag = chosenSkills.length > 0 ? ` [${chosenSkills.join(", ")}]` : " (no skills — ad-hoc)";
 							promptState = {
 								kind: "repo-run-prompt",
 								label: `Task for ${targetRepo}${skillTag}`,
@@ -3077,10 +3066,13 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						if (chosen) {
 							const ref: ModelRef = { provider: chosen.provider, modelId: chosen.modelId };
 							if (scope === "pr" && targetRun) {
-								runAsyncAction(`Setting model for repo run ${targetRun} to ${ref.provider}/${ref.modelId}...`, async () => {
-									await options.shepherd.setRepoRunModel(targetRun, ref, BACKGROUND_CONTEXT);
-									return `${GREEN}Model for repo run ${targetRun} set to ${ref.provider}/${ref.modelId}.${RESET}`;
-								});
+								runAsyncAction(
+									`Setting model for repo run ${targetRun} to ${ref.provider}/${ref.modelId}...`,
+									async () => {
+										await options.shepherd.setRepoRunModel(targetRun, ref, BACKGROUND_CONTEXT);
+										return `${GREEN}Model for repo run ${targetRun} set to ${ref.provider}/${ref.modelId}.${RESET}`;
+									},
+								);
 							} else if (scope === "pr" && targetPr) {
 								runAsyncAction(`Setting model for ${targetPr} to ${ref.provider}/${ref.modelId}...`, async () => {
 									await options.shepherd.setPrModel(targetPr, ref, BACKGROUND_CONTEXT);
@@ -3574,7 +3566,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							repoTabOrder[(repoTabOrder.indexOf(repoDetailTab) + delta + repoTabOrder.length) % repoTabOrder.length]!;
 						repoDetailScrollOffset = 0;
 						render();
-						if (repoDetailTab === "runs" || repoDetailTab === "approval" || repoDetailTab === "live" || repoDetailTab === "changes") {
+						if (
+							repoDetailTab === "runs" ||
+							repoDetailTab === "approval" ||
+							repoDetailTab === "live" ||
+							repoDetailTab === "changes"
+						) {
 							void refreshRepoRunDetail();
 						}
 						return;
@@ -3583,7 +3580,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						repoDetailTab = repoTabOrder[Number(str) - 1]!;
 						repoDetailScrollOffset = 0;
 						render();
-						if (repoDetailTab === "runs" || repoDetailTab === "approval" || repoDetailTab === "live" || repoDetailTab === "changes") {
+						if (
+							repoDetailTab === "runs" ||
+							repoDetailTab === "approval" ||
+							repoDetailTab === "live" ||
+							repoDetailTab === "changes"
+						) {
 							void refreshRepoRunDetail();
 						} else if (repoDetailTab === "skills" && activeRepo) {
 							void loadSkillsForRepo(activeRepo.ownerRepo);
@@ -3681,7 +3683,11 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					}
 					// Scrolling & finding navigation for runs/approval/live/changes
 					if (key.name === "up" || str === "k") {
-						if (repoDetailTab === "runs" && (activeDetail?.state?.findings.length ?? 0) > 0 && repoDetailScrollOffset === 0) {
+						if (
+							repoDetailTab === "runs" &&
+							(activeDetail?.state?.findings.length ?? 0) > 0 &&
+							repoDetailScrollOffset === 0
+						) {
 							repoDetailFindingIndex = Math.max(0, repoDetailFindingIndex - 1);
 						} else {
 							repoDetailScrollOffset = Math.max(0, repoDetailScrollOffset - 1);
@@ -3833,7 +3839,10 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						}
 						const inv = buildEditorInvocation(dirToOpen);
 						if (inv.mode === "gui") {
-							openPathInEditor(dirToOpen, activeRun ? `${activeRepo.ownerRepo}#${activeRun.ref.id}` : activeRepo.ownerRepo);
+							openPathInEditor(
+								dirToOpen,
+								activeRun ? `${activeRepo.ownerRepo}#${activeRun.ref.id}` : activeRepo.ownerRepo,
+							);
 						} else {
 							statusMessage = `${YELLOW}Select a file-anchored finding in 2:Runs & Report with O, or set PR_SHEPHERD_EDITOR=cursor.${RESET}`;
 							render();
@@ -4008,7 +4017,8 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					}
 					if (str === "v" || key.name === "tab") {
 						const delta = key.name === "tab" && key.shift ? -1 : 1;
-						filterMode = filterOrder[(filterOrder.indexOf(filterMode) + delta + filterOrder.length) % filterOrder.length]!;
+						filterMode =
+							filterOrder[(filterOrder.indexOf(filterMode) + delta + filterOrder.length) % filterOrder.length]!;
 						selectedPrIndex = 0;
 						prScrollOffset = 0;
 						statusMessage = `Filter: ${filterMode} (${filteredRows().length} PR(s))`;
@@ -4321,7 +4331,9 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						changesSubMode = changesSubMode === "pr-diff" ? "agent-edits" : "pr-diff";
 						textScrollOffset = 0;
 						statusMessage =
-							changesSubMode === "pr-diff" ? "Changes view: Full PR diff (base..head)" : "Changes view: Local agent edits";
+							changesSubMode === "pr-diff"
+								? "Changes view: Full PR diff (base..head)"
+								: "Changes view: Local agent edits";
 						render();
 						if (changesSubMode === "pr-diff") void refreshPrDiff(current?.ref.key);
 						else void refreshWorktreeChanges(current?.ref.key);
@@ -4394,8 +4406,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							if (res.result.rerunIds.length === 0 && res.result.failed.length > 0) {
 								throw new Error(res.result.failed[0]!.error);
 							}
-							const failedPart =
-								res.result.failed.length > 0 ? ` (${res.result.failed.length} failed to trigger)` : "";
+							const failedPart = res.result.failed.length > 0 ? ` (${res.result.failed.length} failed to trigger)` : "";
 							return `${GREEN}Re-ran ${res.result.rerunIds.length} failed GitHub Actions workflow run(s) on ${res.ref.key}${failedPart}.${RESET}`;
 						});
 						return;
@@ -4601,7 +4612,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						render();
 						return;
 					}
-					if (str === "d" && detailTab === "findings" && current && curDetailForAction?.findings[selectedFindingIndex]) {
+					if (
+						str === "d" &&
+						detailTab === "findings" &&
+						current &&
+						curDetailForAction?.findings[selectedFindingIndex]
+					) {
 						const finding = curDetailForAction.findings[selectedFindingIndex]!;
 						const nextStatus: FindingStatus =
 							finding.status === "open" ? "dismissed" : finding.status === "dismissed" ? "resolved" : "open";
@@ -4611,7 +4627,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						});
 						return;
 					}
-					if (str === "y" && detailTab === "findings" && current && curDetailForAction?.findings[selectedFindingIndex]) {
+					if (
+						str === "y" &&
+						detailTab === "findings" &&
+						current &&
+						curDetailForAction?.findings[selectedFindingIndex]
+					) {
 						const finding = curDetailForAction.findings[selectedFindingIndex]!;
 						const md = formatFindingMarkdown(finding, { prKey: current.ref.key, prUrl: current.ref.url });
 						const res = copyToClipboard(md);
@@ -4633,7 +4654,12 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 							return;
 						}
 					}
-					if (str === "O" && detailTab === "findings" && current && curDetailForAction?.findings[selectedFindingIndex]) {
+					if (
+						str === "O" &&
+						detailTab === "findings" &&
+						current &&
+						curDetailForAction?.findings[selectedFindingIndex]
+					) {
 						const finding = curDetailForAction.findings[selectedFindingIndex]!;
 						const worktreePath = current.state?.worktreePath || current.ref.worktreePath;
 						if (!worktreePath || !fs.existsSync(worktreePath)) {
@@ -4661,16 +4687,24 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 						openPathInEditor(absPath, locLabel, finding.line);
 						return;
 					}
-					if (str === "P" && detailTab === "findings" && current && curDetailForAction?.findings[selectedFindingIndex]) {
+					if (
+						str === "P" &&
+						detailTab === "findings" &&
+						current &&
+						curDetailForAction?.findings[selectedFindingIndex]
+					) {
 						const finding = curDetailForAction.findings[selectedFindingIndex]!;
-						runAsyncAction(`Drafting approval-gated GitHub review for ${finding.id} on ${current.ref.key}...`, async () => {
-							const res = await options.shepherd.draftReviewForPr(
-								current.ref.key,
-								{ findingId: finding.id },
-								BACKGROUND_CONTEXT,
-							);
-							return `${CYAN}Agent drafting GitHub comment for ${res.findingId} on ${res.ref.key} (${res.mode}) — check 2:Approval to approve/edit.${RESET}`;
-						});
+						runAsyncAction(
+							`Drafting approval-gated GitHub review for ${finding.id} on ${current.ref.key}...`,
+							async () => {
+								const res = await options.shepherd.draftReviewForPr(
+									current.ref.key,
+									{ findingId: finding.id },
+									BACKGROUND_CONTEXT,
+								);
+								return `${CYAN}Agent drafting GitHub comment for ${res.findingId} on ${res.ref.key} (${res.mode}) — check 2:Approval to approve/edit.${RESET}`;
+							},
+						);
 						return;
 					}
 				}
@@ -4710,11 +4744,7 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 									const errors: string[] = [];
 									for (const appr of batchApprovals) {
 										try {
-											await options.shepherd.decideApproval(
-												String(appr.taskId),
-												{ allow: true },
-												BACKGROUND_CONTEXT,
-											);
+											await options.shepherd.decideApproval(String(appr.taskId), { allow: true }, BACKGROUND_CONTEXT);
 											ok++;
 										} catch (err) {
 											errors.push(`${appr.prKey}: ${err instanceof Error ? err.message : String(err)}`);
@@ -4977,12 +5007,22 @@ export async function runInteractiveTui(options: RunTuiOptions): Promise<"quit" 
 					return;
 				}
 				if (str === "s") {
-					promptState = { kind: "steer", label: `Steer / message ${current.ref.key}`, targetPrKey: current.ref.key, value: "" };
+					promptState = {
+						kind: "steer",
+						label: `Steer / message ${current.ref.key}`,
+						targetPrKey: current.ref.key,
+						value: "",
+					};
 					render();
 					return;
 				}
 				if (str === "f") {
-					promptState = { kind: "fork", label: `Fork question for ${current.ref.key}`, targetPrKey: current.ref.key, value: "" };
+					promptState = {
+						kind: "fork",
+						label: `Fork question for ${current.ref.key}`,
+						targetPrKey: current.ref.key,
+						value: "",
+					};
 					render();
 					return;
 				}

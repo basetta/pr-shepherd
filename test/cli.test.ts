@@ -10,6 +10,14 @@ import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 import { executeRepoReplCommand, parseRunCommandArgs } from "../src/cli.ts";
 import { formatApprovalMarkdown, formatFindingMarkdown, formatPrReviewMarkdown } from "../src/export.ts";
 import type { GitHubAdapter } from "../src/git.ts";
+import {
+	formatPreflightReport,
+	type PreflightCmdRunner,
+	parseGitRemoteUrl,
+	runStartupPreflight,
+} from "../src/preflight.ts";
+import { PrShepherd } from "../src/shepherd.ts";
+import type { PrState, TrackedPrRef } from "../src/state.ts";
 import { checkForUpdate, compareSemver, detectInstallMethod } from "../src/update-check.ts";
 import { bumpSemver, classifyCommit, computeNextVersion, parseGitLogOutput } from "../tools/compute-next-version.ts";
 import { renderHomebrewFormula } from "../tools/render-homebrew-formula.ts";
@@ -20,9 +28,6 @@ import {
 	renderVersionSection,
 	upsertChangelog,
 } from "../tools/update-changelog.ts";
-import { formatPreflightReport, parseGitRemoteUrl, runStartupPreflight, type PreflightCmdRunner } from "../src/preflight.ts";
-import { PrShepherd } from "../src/shepherd.ts";
-import type { PrState, TrackedPrRef } from "../src/state.ts";
 import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
 
 test("formatPrReviewMarkdown renders summary, sorted findings with Q&A, and pending approval draft", () => {
@@ -240,11 +245,9 @@ test("CLI one-shot subcommands: status --json, approvals --json, gc --json, and 
 		const env = { ...process.env, XDG_CONFIG_HOME: path.join(tmpDir, "empty-xdg") };
 
 		// 1) status --json
-		const statusRes = await execFileAsync(
-			cliPath,
-			["status", "--json", "--db", dbPath, "--worktrees", worktreesDir],
-			{ env },
-		);
+		const statusRes = await execFileAsync(cliPath, ["status", "--json", "--db", dbPath, "--worktrees", worktreesDir], {
+			env,
+		});
 		const statusJson = JSON.parse(statusRes.stdout) as {
 			repoCount: number;
 			prCount: number;
@@ -270,11 +273,9 @@ test("CLI one-shot subcommands: status --json, approvals --json, gc --json, and 
 		assert.equal(approvalsJson[0]?.event, "REQUEST_CHANGES");
 
 		// 3) export <pr> to stdout and to file
-		const exportStdout = await execFileAsync(
-			cliPath,
-			["export", "42", "--db", dbPath, "--worktrees", worktreesDir],
-			{ env },
-		);
+		const exportStdout = await execFileAsync(cliPath, ["export", "42", "--db", dbPath, "--worktrees", worktreesDir], {
+			env,
+		});
 		assert.match(exportStdout.stdout, /# acme\/demo#42: Add debug admin bypass/);
 		assert.match(exportStdout.stdout, /\[CRITICAL\] f-1: Debug admin bypass/);
 		assert.match(exportStdout.stdout, /Please remove debug role\./);
@@ -345,7 +346,10 @@ test("startup preflight checks parse remotes, verify gh/ssh auth, and report act
 	assert.equal(okReport.ok, true);
 	// Deduplicates SSH checks across repos sharing git@github.com
 	assert.equal(sshCalls, 1);
-	assert.match(formatPreflightReport(okReport, false), /✓ AI model endpoint \(hai-proxy\): reachable \(http:\/\/localhost:6655\)/);
+	assert.match(
+		formatPreflightReport(okReport, false),
+		/✓ AI model endpoint \(hai-proxy\): reachable \(http:\/\/localhost:6655\)/,
+	);
 
 	// 2) SSH agent empty + missing repo + unauthenticated gh + unreachable local proxy (ECONNREFUSED)
 	const failingRunner: PreflightCmdRunner = async (file, args) => {
@@ -430,7 +434,10 @@ test("startup preflight checks parse remotes, verify gh/ssh auth, and report act
 		probeEndpoint: async () => ({ ok: true }),
 	});
 	assert.equal(authErrReport.ok, false);
-	assert.match(formatPreflightReport(authErrReport, false), /✗ AI model \(hai-proxy\): verification failed: 401 Unauthorized/);
+	assert.match(
+		formatPreflightReport(authErrReport, false),
+		/✗ AI model \(hai-proxy\): verification failed: 401 Unauthorized/,
+	);
 	assert.match(formatPreflightReport(authErrReport, false), /Authentication rejected by hai-proxy/);
 
 	// 3c) TCP ECONNREFUSED short-circuits before calling completeSimple
@@ -456,7 +463,10 @@ test("renderHomebrewFormula produces a valid Homebrew formula for GitHub Release
 		sha256: "a".repeat(64),
 	});
 	assert.match(rb, /class PrShepherd < Formula/);
-	assert.match(rb, /url "https:\/\/github\.com\/basetta\/pr-shepherd\/releases\/download\/v0\.2\.0\/pr-shepherd-0\.2\.0\.tgz"/);
+	assert.match(
+		rb,
+		/url "https:\/\/github\.com\/basetta\/pr-shepherd\/releases\/download\/v0\.2\.0\/pr-shepherd-0\.2\.0\.tgz"/,
+	);
 	assert.match(rb, /sha256 "a{64}"/);
 	assert.match(rb, /depends_on "gh"/);
 	assert.match(rb, /depends_on "node"/);
@@ -513,7 +523,10 @@ test("checkForUpdate compares semver, detects Homebrew installs, caches results 
 	assert.ok(compareSemver("v0.1.10", "0.1.9") > 0);
 	assert.equal(compareSemver("0.1.0", "v0.1.0"), 0);
 	assert.ok(compareSemver("0.1.0", "0.1.0-beta.1") > 0);
-	assert.equal(detectInstallMethod("/opt/homebrew/Cellar/pr-shepherd/0.1.0/libexec/lib/node_modules/pr-shepherd/dist/cli.js"), "homebrew");
+	assert.equal(
+		detectInstallMethod("/opt/homebrew/Cellar/pr-shepherd/0.1.0/libexec/lib/node_modules/pr-shepherd/dist/cli.js"),
+		"homebrew",
+	);
 	assert.equal(detectInstallMethod("/Users/dev/pr-shepherd/src/cli.ts"), "source");
 
 	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-update-check-"));
@@ -644,8 +657,14 @@ test("update-changelog parses Conventional Commits, renders sections, and idempo
 		clearUnreleased: true,
 	});
 	assert.match(released.content, /## \[Unreleased\]\n\n## \[0\.6\.0\] - 2026-12-04/);
-	assert.match(released.content, /\[Unreleased\]: https:\/\/github\.com\/basetta\/pr-shepherd\/compare\/v0\.6\.0\.\.\.HEAD/);
-	assert.match(released.content, /\[0\.6\.0\]: https:\/\/github\.com\/basetta\/pr-shepherd\/compare\/v0\.5\.0\.\.\.v0\.6\.0/);
+	assert.match(
+		released.content,
+		/\[Unreleased\]: https:\/\/github\.com\/basetta\/pr-shepherd\/compare\/v0\.6\.0\.\.\.HEAD/,
+	);
+	assert.match(
+		released.content,
+		/\[0\.6\.0\]: https:\/\/github\.com\/basetta\/pr-shepherd\/compare\/v0\.5\.0\.\.\.v0\.6\.0/,
+	);
 	assert.match(released.sectionBody, /### Added/);
 
 	// Re-running upsert for the exact same version replaces in place without duplicating
@@ -813,11 +832,8 @@ test("CLI one-shot and REPL repo commands: skills, run, runs, show-run, export-r
 
 			// REPL: run
 			const runLines: string[] = [];
-			await executeRepoReplCommand(
-				"run",
-				["acme/demo", "--skill", "sec-audit", "Audit", "auth.ts"],
-				shepherd,
-				(l) => runLines.push(l),
+			await executeRepoReplCommand("run", ["acme/demo", "--skill", "sec-audit", "Audit", "auth.ts"], shepherd, (l) =>
+				runLines.push(l),
 			);
 			assert.match(runLines.join("\n"), /Started repo run/);
 			const runsNow = await shepherd.listRepoRuns("acme/demo", BACKGROUND_CONTEXT);
@@ -947,9 +963,7 @@ test("CLI one-shot and REPL repo commands: skills, run, runs, show-run, export-r
 			assert.match(ansLines.join("\n"), /Answered f-1 on repo run/);
 
 			const steerLines: string[] = [];
-			await executeRepoReplCommand("steer-run", [runId, "Double-check", "tests"], shepherd2, (l) =>
-				steerLines.push(l),
-			);
+			await executeRepoReplCommand("steer-run", [runId, "Double-check", "tests"], shepherd2, (l) => steerLines.push(l));
 			assert.match(steerLines.join("\n"), new RegExp(`Sent .* to repo run ${runId}`));
 
 			const abortLines: string[] = [];
@@ -964,6 +978,166 @@ test("CLI one-shot and REPL repo commands: skills, run, runs, show-run, export-r
 			await assert.rejects(() => fs.stat(worktreePath));
 		} finally {
 			await shepherd2.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("preflight sandbox checks, one-shot config/status sandbox reporting, --init-config hint, and deferred shepherd.start()", async () => {
+	// 1) Preflight sandbox checks across off / missing sbx / global secrets / clean sbx
+	const baseRunner = async (file: string, args: readonly string[]) => {
+		if (file === "gh" && args[0] === "--version") return { stdout: "gh version 2.70.0\n", stderr: "", exitCode: 0 };
+		if (file === "gh" && args[0] === "auth") return { stdout: "Logged in", stderr: "", exitCode: 0 };
+		return { stdout: "", stderr: "", exitCode: 1 };
+	};
+
+	const offReport = await runStartupPreflight({
+		repos: [],
+		sandbox: { mode: "off", network: "deny" },
+		runner: baseRunner,
+	});
+	const offCheck = offReport.checks.find((c) => c.id === "sandbox");
+	assert.equal(offCheck?.status, "warn");
+	assert.match(offCheck?.detail ?? "", /--sandbox off/);
+
+	const missingReport = await runStartupPreflight({
+		repos: [],
+		sandbox: { mode: "sbx", network: "deny" },
+		runner: async (file, args) => {
+			if (file === "sbx") throw Object.assign(new Error("spawn sbx ENOENT"), { code: "ENOENT" });
+			return baseRunner(file, args);
+		},
+	});
+	const missingCheck = missingReport.checks.find((c) => c.id === "sandbox");
+	assert.equal(missingCheck?.status, "warn");
+	assert.match(missingCheck?.detail ?? "", /not found/);
+	assert.match(missingCheck?.hint ?? "", /--sandbox off/);
+
+	const secretReport = await runStartupPreflight({
+		repos: [],
+		sandbox: { mode: "sbx", network: "deny" },
+		runner: async (file, args) => {
+			if (file === "sbx" && args.includes("version")) return { stdout: "sbx 0.12.0\n", stderr: "", exitCode: 0 };
+			if (file === "sbx" && args.includes("secret")) {
+				return { stdout: JSON.stringify([{ name: "GH_TOKEN" }]), stderr: "", exitCode: 0 };
+			}
+			return baseRunner(file, args);
+		},
+	});
+	const secretCheck = secretReport.checks.find((c) => c.id === "sandbox");
+	assert.equal(secretCheck?.status, "warn");
+	assert.match(secretCheck?.detail ?? "", /global sbx secrets/);
+
+	const okReport = await runStartupPreflight({
+		repos: [],
+		sandbox: { mode: "sbx", network: "registries" },
+		runner: async (file, args) => {
+			if (file === "sbx" && args.includes("version")) return { stdout: "sbx 0.12.0\n", stderr: "", exitCode: 0 };
+			if (file === "sbx" && args.includes("secret")) return { stdout: "[]\n", stderr: "", exitCode: 0 };
+			return baseRunner(file, args);
+		},
+	});
+	const okCheck = okReport.checks.find((c) => c.id === "sandbox");
+	assert.equal(okCheck?.status, "ok");
+	assert.match(okCheck?.detail ?? "", /sbx 0\.12\.0 \(network: registries\)/);
+
+	// 2) CLI one-shot config --json, status --json, and --init-config hint
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-ux-cli-"));
+	try {
+		const cliPath = path.resolve(process.cwd(), "src/cli.ts");
+		const cfgPath = path.join(tmpDir, "config.toml");
+		const dbPath = path.join(tmpDir, "shepherd.sqlite");
+		const worktreesDir = path.join(tmpDir, "worktrees");
+		const env = {
+			...process.env,
+			XDG_CONFIG_HOME: path.join(tmpDir, "xdg"),
+			ANTHROPIC_API_KEY: "test-key",
+		};
+
+		const initRes = await execFileAsync(process.execPath, [cliPath, `--init-config=${cfgPath}`, "--sandbox=off"], {
+			env,
+		});
+		assert.match(initRes.stdout, /then run 'pr-shepherd'/);
+		assert.doesNotMatch(initRes.stdout, /npm start/);
+
+		const cfgRes = await execFileAsync(
+			process.execPath,
+			[
+				cliPath,
+				"config",
+				"--json",
+				`--config=${cfgPath}`,
+				`--db=${dbPath}`,
+				`--worktrees=${worktreesDir}`,
+				"--sandbox=off",
+			],
+			{ env },
+		);
+		const cfgJson = JSON.parse(cfgRes.stdout) as { sandbox: { configuredMode: string; executionKind: string } };
+		assert.equal(cfgJson.sandbox.configuredMode, "off");
+		assert.equal(cfgJson.sandbox.executionKind, "off");
+
+		const statusRes = await execFileAsync(
+			process.execPath,
+			[
+				cliPath,
+				"status",
+				"--json",
+				`--config=${cfgPath}`,
+				`--db=${dbPath}`,
+				`--worktrees=${worktreesDir}`,
+				"--sandbox=off",
+			],
+			{ env },
+		);
+		const statusJson = JSON.parse(statusRes.stdout) as { sandbox: { configuredMode: string; executionKind: string } };
+		assert.equal(statusJson.sandbox.configuredMode, "off");
+		assert.equal(statusJson.sandbox.executionKind, "off");
+
+		// 3) Single-open deferred start() initializes repos & poller cleanly without re-opening SQLite
+		const { repoPath } = await createTempGitRepo(tmpDir);
+		const faux = fauxProvider({ provider: "faux", models: [{ id: "m1" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		const adapter: GitHubAdapter = {
+			resolveOwnerRepo: async () => "acme/demo",
+			listOpenPrs: async () => [],
+			ensureWorktree: async () => repoPath,
+			getPrDiff: async () => ({ mode: "full", range: "HEAD~1..HEAD", changedFiles: "", diff: "", truncated: false }),
+			getPrChecksAndComments: async () => "",
+			postReview: async () => "ok",
+			pushPrChanges: async ({ baseHeadSha }) => ({ pushedSha: baseHeadSha, committed: false, output: "" }),
+		};
+		const shepherd = await PrShepherd.open(
+			{
+				config: {
+					dbPath: path.join(tmpDir, "single-open.sqlite"),
+					worktreesDir,
+					pollIntervalMs: 60_000,
+					approvalTtlMs: 60_000,
+					includeDrafts: false,
+					initialRepos: [repoPath],
+					model: { provider: "faux", modelId: "m1" },
+					sandbox: "off",
+					sandboxNetwork: "deny",
+				},
+				models,
+				adapter,
+				startPoller: false,
+				resumeTasks: false,
+				registerInitialRepos: false,
+				prepareSandbox: false,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			assert.equal((await shepherd.listRepos(BACKGROUND_CONTEXT)).length, 0);
+			await shepherd.start(BACKGROUND_CONTEXT);
+			assert.equal((await shepherd.listRepos(BACKGROUND_CONTEXT)).length, 1);
+			assert.equal(shepherd.getSandboxStatus().executionKind, "off");
+		} finally {
+			await shepherd.close(BACKGROUND_CONTEXT);
 		}
 	} finally {
 		await fs.rm(tmpDir, { recursive: true, force: true });

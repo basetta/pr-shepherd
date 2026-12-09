@@ -858,7 +858,7 @@ function isSandboxInjectableSecret(entry: unknown): boolean {
 	return true;
 }
 
-function globalSecretsHaveEntries(stdout: string): boolean {
+export function globalSecretsHaveEntries(stdout: string): boolean {
 	const trimmed = stdout.trim();
 	if (!trimmed) return true;
 	try {

@@ -7,81 +7,81 @@ import type { AssistantMessage, Models, ModelThinkingLevel, ToolCall, ToolResult
 import {
 	AgentDoc,
 	AssistantEntry,
-	createRegistry,
-	Harness,
-	LiveDoc,
-	UsageDoc,
 	type Conversation,
 	type ConversationId,
 	type ConversationWatch,
+	createRegistry,
+	Harness,
 	type HarnessOptions,
+	LiveDoc,
 	type LiveState,
 	type ModelRef,
 	type Storage,
 	type TaskId,
 	type ToolTaskInput,
+	UsageDoc,
 	type UsageState,
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
-	mergePrFilters,
-	resolveRepoOverride,
-	resolveRepoReviewPrompt,
 	type BudgetConfig,
 	type ConfigValueSource,
+	mergePrFilters,
 	type PrFilterConfig,
 	type RepoOverrideConfig,
+	resolveRepoOverride,
+	resolveRepoReviewPrompt,
 	type ShepherdConfig,
 	type ShepherdConfigSources,
 } from "./config.ts";
+import { formatPrReviewMarkdown, formatRepoRunMarkdown } from "./export.ts";
 import {
+	type BudgetCheckResult,
 	BudgetExceededError,
 	buildRepoRunInitialPrompt,
 	buildReviewPrompt,
 	checkBudgetExceeded,
 	createPrShepherdExtension,
 	utcDayKey,
-	type BudgetCheckResult,
 } from "./extension.ts";
-import { formatPrReviewMarkdown, formatRepoRunMarkdown } from "./export.ts";
-import { SandboxManager, type SandboxNetwork } from "./sandbox/index.ts";
 import {
 	createCliGitHubAdapter,
+	type GitHubAdapter,
 	inspectWorktreeChanges,
 	openExternalUrl,
-	pruneOrphanWorktreesOnDisk,
-	type GitHubAdapter,
 	type PrDiffResult,
+	pruneOrphanWorktreesOnDisk,
 	type RebasePrResult,
 	type RerunCiResult,
 	type WorktreeChangesResult,
 	type WorktreeGcResult,
 } from "./git.ts";
 import { inferModelPricing } from "./pi-models.ts";
-import { discoverSkills, loadSelectedSkills, type DiscoveredSkill } from "./skills.ts";
+import { SandboxManager, type SandboxNetwork } from "./sandbox/index.ts";
+import { type DiscoveredSkill, discoverSkills, loadSelectedSkills } from "./skills.ts";
 import {
-	CreatePrApproval,
-	makePrKey,
-	PollNowSignal,
-	pollSignalKey,
-	PostReviewApproval,
-	PrStateDoc,
-	PushChangesApproval,
-	RepoRunDoc,
-	ShepherdRegistryDoc,
 	type ApprovalKind,
+	CreatePrApproval,
 	type FindingStatus,
 	type InlineReviewComment,
 	type MergeMethod,
+	makePrKey,
+	PollNowSignal,
+	PostReviewApproval,
 	type PrCiStatus,
 	type PrCommentsSnapshot,
 	type PrFinding,
 	type PrLifecycleStatus,
 	type PrState,
+	PrStateDoc,
+	PushChangesApproval,
+	pollSignalKey,
+	RepoRunDoc,
 	type RepoRunState,
 	type RepoRunStatus,
 	type ReviewEvent,
+	ShepherdRegistryDoc,
 	type StoredLoadedSkill,
 	type TrackedPrRef,
 	type TrackedRepoRunRef,
@@ -289,9 +289,7 @@ export function summarizeUsageState(state: UsageState | undefined): UsageSummary
 			let cost = u.cost?.total ?? 0;
 			if (cost === 0 && tot > 0) {
 				const rates = inferModelPricing(model);
-				cost =
-					(inp * rates.input + out * rates.output + cr * rates.cacheRead + cw * rates.cacheWrite) /
-					1_000_000;
+				cost = (inp * rates.input + out * rates.output + cr * rates.cacheRead + cw * rates.cacheWrite) / 1_000_000;
 			}
 			inputTokens += inp;
 			outputTokens += out;
@@ -441,9 +439,7 @@ export function extractLiveDetail(live: LiveState | undefined): string | undefin
 		const lastText = lastNonEmptyLine(text);
 		if (lastText) return lastText;
 
-		const thinking = partial.content
-			.flatMap((block) => (block.type === "thinking" ? [block.thinking] : []))
-			.join("");
+		const thinking = partial.content.flatMap((block) => (block.type === "thinking" ? [block.thinking] : [])).join("");
 		const lastThinking = lastNonEmptyLine(thinking);
 		if (lastThinking) return `thinking: ${lastThinking}`;
 	}
@@ -480,9 +476,7 @@ export function extractLiveSteps(live: LiveState | undefined, maxSteps = 4): str
 			steps.push(line.length > 140 ? `${line.slice(0, 139)}…` : line);
 		}
 		if (textLines.length === 0) {
-			const thinking = partial.content
-				.flatMap((block) => (block.type === "thinking" ? [block.thinking] : []))
-				.join("");
+			const thinking = partial.content.flatMap((block) => (block.type === "thinking" ? [block.thinking] : [])).join("");
 			const lastThinking = lastNonEmptyLine(thinking);
 			if (lastThinking) steps.push(`thinking: ${lastThinking}`);
 		}
@@ -504,6 +498,13 @@ export function resolvePrUrl(ref: Pick<TrackedPrRef, "ownerRepo" | "number" | "u
 	return ref.url?.trim() || `https://github.com/${ref.ownerRepo}/pull/${ref.number}`;
 }
 
+export interface SandboxStatus {
+	readonly configuredMode: "sbx" | "off" | "legacy";
+	readonly executionKind: "sbx" | "off" | "unavailable";
+	readonly network: SandboxNetwork;
+	readonly notice?: string;
+}
+
 export interface OpenShepherdOptions {
 	readonly config: ShepherdConfig;
 	readonly models: Models;
@@ -514,6 +515,8 @@ export interface OpenShepherdOptions {
 	readonly onReport?: HarnessOptions["onReport"];
 	readonly startPoller?: boolean;
 	readonly resumeTasks?: boolean;
+	readonly registerInitialRepos?: boolean;
+	readonly prepareSandbox?: boolean;
 }
 
 export class PrShepherd {
@@ -535,6 +538,8 @@ export class PrShepherd {
 		postComments: ConfigValueSource;
 	};
 	readonly #sandbox?: SandboxManager;
+	readonly #hadPriorPollCycles: boolean;
+	#started: boolean;
 
 	private constructor(
 		harness: Harness,
@@ -554,7 +559,9 @@ export class PrShepherd {
 			thinkingLevel: ConfigValueSource;
 			postComments: ConfigValueSource;
 		},
-		sandbox?: SandboxManager,
+		sandbox: SandboxManager | undefined,
+		hadPriorPollCycles: boolean,
+		started: boolean,
 	) {
 		this.harness = harness;
 		this.#root = root;
@@ -570,10 +577,50 @@ export class PrShepherd {
 		this.#onEvent = onEvent;
 		this.#configSources = configSources;
 		this.#sandbox = sandbox;
+		this.#hadPriorPollCycles = hadPriorPollCycles;
+		this.#started = started;
 	}
 
 	sandboxNotice(): string | undefined {
 		return this.#sandbox?.startupNotice;
+	}
+
+	getSandboxStatus(): SandboxStatus {
+		const network = this.config.sandboxNetwork ?? "deny";
+		if (!this.#sandbox) {
+			return {
+				configuredMode: "legacy",
+				executionKind: "off",
+				network,
+			};
+		}
+		const notice = this.#sandbox.startupNotice;
+		return {
+			configuredMode: this.config.sandbox ?? "sbx",
+			executionKind: this.#sandbox.executionKind(),
+			network,
+			...(notice ? { notice } : {}),
+		};
+	}
+
+	async start(context: Context = BACKGROUND_CONTEXT): Promise<void> {
+		if (this.#started) return;
+		this.#started = true;
+		if (this.#sandbox) await this.#sandbox.prepare();
+		this.harness.resume();
+		for (const repoPath of this.config.initialRepos) {
+			await this.addRepo(repoPath, context);
+		}
+		await this.ensurePollerRunning(context);
+		if (this.#hadPriorPollCycles) {
+			this.pruneOrphanWorktrees(context)
+				.then((gc) => {
+					if (gc.removedPaths.length > 0) {
+						this.#onEvent?.(`Pruned ${gc.removedPaths.length} orphaned worktree(s) from ${this.config.worktreesDir}`);
+					}
+				})
+				.catch(() => {});
+		}
 	}
 
 	async releasePrSandbox(prKey: string): Promise<void> {
@@ -625,7 +672,7 @@ export class PrShepherd {
 						},
 					})
 				: undefined;
-		if (sandbox) await sandbox.prepare();
+		if (sandbox && options.prepareSandbox !== false) await sandbox.prepare();
 
 		const { extension, pollerTask } = createPrShepherdExtension({
 			adapter,
@@ -736,7 +783,9 @@ export class PrShepherd {
 				onReport: (report) => {
 					options.onReport?.(report);
 					if (!options.onReport) {
-						options.onEvent?.(`[report:${report.kind}] ${report.error instanceof Error ? report.error.message : String(report.error)}`);
+						options.onEvent?.(
+							`[report:${report.kind}] ${report.error instanceof Error ? report.error.message : String(report.error)}`,
+						);
 					}
 				},
 			},
@@ -812,6 +861,10 @@ export class PrShepherd {
 			}, context);
 		}
 
+		const hadPriorPollCycles = (existingReg?.pollCycle ?? 0) > 0;
+		const willStartImmediately =
+			options.resumeTasks !== false && options.registerInitialRepos !== false && options.startPoller !== false;
+
 		if (options.resumeTasks !== false) {
 			harness.resume();
 		}
@@ -831,11 +884,15 @@ export class PrShepherd {
 			options.onEvent,
 			configSources,
 			sandbox,
+			hadPriorPollCycles,
+			willStartImmediately,
 		);
 		shepherdRef.current = shepherd;
 
-		for (const repoPath of options.config.initialRepos) {
-			await shepherd.addRepo(repoPath, context);
+		if (options.registerInitialRepos !== false) {
+			for (const repoPath of options.config.initialRepos) {
+				await shepherd.addRepo(repoPath, context);
+			}
 		}
 
 		if (options.startPoller !== false && options.resumeTasks !== false) {
@@ -843,7 +900,7 @@ export class PrShepherd {
 		}
 
 		// Best-effort startup garbage collection for orphaned worktrees from prior sessions.
-		if (options.resumeTasks !== false && (existingReg?.pollCycle ?? 0) > 0) {
+		if (options.resumeTasks !== false && hadPriorPollCycles) {
 			shepherd
 				.pruneOrphanWorktrees(context)
 				.then((gc) => {
@@ -1014,11 +1071,7 @@ export class PrShepherd {
 	async removeRepo(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<WatchedRepo> {
 		const trimmed = identifier.trim();
 		const resolvedPath = path.resolve(
-			trimmed.startsWith("~/")
-				? path.join(os.homedir(), trimmed.slice(2))
-				: trimmed === "~"
-					? os.homedir()
-					: trimmed,
+			trimmed.startsWith("~/") ? path.join(os.homedir(), trimmed.slice(2)) : trimmed === "~" ? os.homedir() : trimmed,
 		);
 		const reg = await this.harness.snapshot(ShepherdRegistryDoc, context);
 		const repos = Object.values(reg?.repos ?? {});
@@ -1287,12 +1340,9 @@ export class PrShepherd {
 
 			const prKey = ref?.key ?? (prState?.forkedFromPrKey ? `${prState.forkedFromPrKey} (fork)` : undefined);
 			const runId = runRef?.id ?? (repoRunState?.id || undefined);
-			const ownerRepo = ref?.ownerRepo ?? runRef?.ownerRepo ?? prState?.ownerRepo ?? (repoRunState?.ownerRepo || undefined);
-			const repoShort = ownerRepo
-				? ownerRepo.includes("/")
-					? ownerRepo.split("/")[1]!
-					: ownerRepo
-				: undefined;
+			const ownerRepo =
+				ref?.ownerRepo ?? runRef?.ownerRepo ?? prState?.ownerRepo ?? (repoRunState?.ownerRepo || undefined);
+			const repoShort = ownerRepo ? (ownerRepo.includes("/") ? ownerRepo.split("/")[1]! : ownerRepo) : undefined;
 			const skills = runRef?.skills ?? repoRunState?.skills;
 			const label = ref
 				? `#${ref.number}`
@@ -1348,9 +1398,7 @@ export class PrShepherd {
 							: (prState?.status ?? "idle");
 
 			const title =
-				ref?.title ??
-				prState?.title ??
-				(isRepoRun ? (repoRunState?.taskPrompt || runRef?.prompt) : undefined);
+				ref?.title ?? prState?.title ?? (isRepoRun ? repoRunState?.taskPrompt || runRef?.prompt : undefined);
 
 			agents.push({
 				kind: isRepoRun ? "repo" : "pr",
@@ -1669,10 +1717,7 @@ export class PrShepherd {
 		return snapshot.dailyCostUsd;
 	}
 
-	async getBudgetStatus(
-		identifier?: string,
-		context: Context = BACKGROUND_CONTEXT,
-	): Promise<BudgetCheckResult> {
+	async getBudgetStatus(identifier?: string, context: Context = BACKGROUND_CONTEXT): Promise<BudgetCheckResult> {
 		const activeBudget = this.#budgetRef.current;
 		if (!activeBudget) return { exceeded: false };
 		const convId = identifier ? (await this.resolvePr(identifier, context)).conversationId : undefined;
@@ -1775,7 +1820,11 @@ export class PrShepherd {
 		return { ...ref, worktreePath: effectiveWorktreePath, lastSubmittedSha: ref.headSha };
 	}
 
-	async steerPr(identifier: string, message: string, context: Context = BACKGROUND_CONTEXT): Promise<{
+	async steerPr(
+		identifier: string,
+		message: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{
 		readonly ref: TrackedPrRef;
 		readonly mode: "woke_approval" | "steer" | "followUp";
 	}> {
@@ -1941,7 +1990,11 @@ export class PrShepherd {
 		return { ref, output, mergedImmediately: !auto };
 	}
 
-	async forkPr(identifier: string, question: string, context: Context = BACKGROUND_CONTEXT): Promise<{
+	async forkPr(
+		identifier: string,
+		question: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{
 		readonly ref: TrackedPrRef;
 		readonly forkConversationId: ConversationId;
 		readonly answer: string;
@@ -2317,7 +2370,7 @@ export class PrShepherd {
 				targetFinding.file && targetFinding.line
 					? `- Include an inline comment in \`comments\` at \`${targetFinding.file}:${targetFinding.line}\` (verify the line is on the RIGHT side of the PR diff first; if not, include the location clearly in \`body\`).`
 					: "- Put the comment clearly in `body`.",
-				"- Use `event: \"COMMENT\"` unless the finding is a clear blocking bug warranting `REQUEST_CHANGES`.",
+				'- Use `event: "COMMENT"` unless the finding is a clear blocking bug warranting `REQUEST_CHANGES`.',
 				"- Do NOT repeat other unrelated findings in this single-finding review draft.",
 			);
 		} else {
@@ -2429,7 +2482,10 @@ export class PrShepherd {
 		return { ref, output };
 	}
 
-	async watchPr(identifier: string, context: Context = BACKGROUND_CONTEXT): Promise<{
+	async watchPr(
+		identifier: string,
+		context: Context = BACKGROUND_CONTEXT,
+	): Promise<{
 		readonly ref: TrackedPrRef;
 		readonly watch: ConversationWatch;
 	}> {
@@ -2587,9 +2643,7 @@ export class PrShepherd {
 		}
 		const runIds = [
 			...new Set(
-				failedChecks
-					.map((c) => c.runId?.trim())
-					.filter((id): id is string => Boolean(id && /^\d+$/.test(id))),
+				failedChecks.map((c) => c.runId?.trim()).filter((id): id is string => Boolean(id && /^\d+$/.test(id))),
 			),
 		];
 		if (runIds.length === 0) {
@@ -3122,9 +3176,7 @@ export class PrShepherd {
 		const trimmedPrompt = options.prompt?.trim() ?? "";
 		const effectivePrompt =
 			trimmedPrompt ||
-			(loadedSkills.length > 0
-				? `Execute the selected skill(s): ${loadedSkills.map((s) => s.name).join(", ")}.`
-				: "");
+			(loadedSkills.length > 0 ? `Execute the selected skill(s): ${loadedSkills.map((s) => s.name).join(", ")}.` : "");
 		if (!effectivePrompt) {
 			throw new Error("Provide a task prompt or select at least one skill to start a repo run.");
 		}
@@ -3248,10 +3300,7 @@ export class PrShepherd {
 		return { ref, state };
 	}
 
-	async listRepoRuns(
-		repoIdentifier?: string,
-		context: Context = BACKGROUND_CONTEXT,
-	): Promise<RepoRunSummaryRow[]> {
+	async listRepoRuns(repoIdentifier?: string, context: Context = BACKGROUND_CONTEXT): Promise<RepoRunSummaryRow[]> {
 		const repo = repoIdentifier ? await this.resolveRepo(repoIdentifier, context) : undefined;
 		const snap = await this.getTuiSnapshot(context);
 		const runs = snap.repoRuns ?? [];
@@ -3271,9 +3320,7 @@ export class PrShepherd {
 		const prefixMatches = runs.filter((r) => r.id.startsWith(trimmed));
 		if (prefixMatches.length === 1) return prefixMatches[0]!;
 		if (prefixMatches.length > 1) {
-			throw new Error(
-				`Ambiguous repo run "${identifier}" (matches ${prefixMatches.map((r) => r.id).join(", ")}).`,
-			);
+			throw new Error(`Ambiguous repo run "${identifier}" (matches ${prefixMatches.map((r) => r.id).join(", ")}).`);
 		}
 		throw new Error(`Repo run "${identifier}" not found.`);
 	}

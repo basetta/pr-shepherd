@@ -10,9 +10,11 @@ import {
 	collectAvailableModels,
 	createConfiguredModels,
 	detectModelFromEnv,
+	extractPositionalArgs,
 	loadConfigFile,
 	loadShepherdRuntimeConfig,
 	mergePrFilters,
+	normalizeCliArgv,
 	parseCliConfig,
 	resolveRepoOverride,
 	writeStarterConfig,
@@ -41,7 +43,13 @@ test("Pi models.json loader: registers hai-proxy and hai-proxy-openai with mixed
 						api: "anthropic-messages",
 						compat: { supportsEagerToolInputStreaming: false },
 						models: [
-							{ id: "anthropic--claude-4.6-sonnet", reasoning: true, input: ["text", "image"], contextWindow: 1000000, maxTokens: 64000 },
+							{
+								id: "anthropic--claude-4.6-sonnet",
+								reasoning: true,
+								input: ["text", "image"],
+								contextWindow: 1000000,
+								maxTokens: 64000,
+							},
 						],
 					},
 					"hai-proxy-openai": {
@@ -50,7 +58,14 @@ test("Pi models.json loader: registers hai-proxy and hai-proxy-openai with mixed
 						api: "openai-completions",
 						models: [
 							{ id: "gpt-5.6-luna", input: ["text", "image"], maxTokensField: "max_completion_tokens" },
-							{ id: "gpt-6-astra", api: "openai-responses", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 100000 },
+							{
+								id: "gpt-6-astra",
+								api: "openai-responses",
+								reasoning: true,
+								input: ["text", "image"],
+								contextWindow: 200000,
+								maxTokens: 100000,
+							},
 						],
 					},
 				},
@@ -78,7 +93,10 @@ test("Pi models.json loader: registers hai-proxy and hai-proxy-openai with mixed
 		assert.deepEqual(piConfig.authProviders, ["github-copilot"]);
 		assert.deepEqual(piConfig.defaultModel, { provider: "hai-proxy", modelId: "anthropic--claude-4.6-sonnet" });
 		assert.equal(piConfig.defaultThinkingLevel, "medium");
-		assert.deepEqual(piConfig.enabledModels, ["hai-proxy/anthropic--claude-4.6-sonnet", "hai-proxy-openai/gpt-6-astra"]);
+		assert.deepEqual(piConfig.enabledModels, [
+			"hai-proxy/anthropic--claude-4.6-sonnet",
+			"hai-proxy-openai/gpt-6-astra",
+		]);
 		assert.equal(piConfig.appendSystem, "Use short sentences and active voice.");
 
 		const sonnet = models.getModel("hai-proxy", "anthropic--claude-4.6-sonnet");
@@ -225,10 +243,10 @@ test("config.toml full model config: [providers.*], thinking_level, enabled_mode
 		});
 		assert.equal(envOverride.config.thinkingLevel, "xhigh");
 
-		const cliOverride = loadShepherdRuntimeConfig(
-			["--thinking", "high", "--model", "shorthand/fast-model"],
-			{ ...env, PR_SHEPHERD_THINKING_LEVEL: "xhigh" },
-		);
+		const cliOverride = loadShepherdRuntimeConfig(["--thinking", "high", "--model", "shorthand/fast-model"], {
+			...env,
+			PR_SHEPHERD_THINKING_LEVEL: "xhigh",
+		});
 		assert.equal(cliOverride.config.thinkingLevel, "high");
 		assert.deepEqual(cliOverride.config.model, { provider: "shorthand", modelId: "fast-model" });
 
@@ -283,14 +301,8 @@ test("config.toml parses [filters] and shouldAutoReviewPr evaluates author/label
 			shouldAutoReviewPr({ author: "Dependabot[bot]" }, { ignoreAuthors: ["dependabot[bot]"] }).autoReview,
 			false,
 		);
-		assert.equal(
-			shouldAutoReviewPr({ author: "charlie" }, { includeAuthors: ["alice", "bob"] }).autoReview,
-			false,
-		);
-		assert.equal(
-			shouldAutoReviewPr({ author: "Alice" }, { includeAuthors: ["alice", "bob"] }).autoReview,
-			true,
-		);
+		assert.equal(shouldAutoReviewPr({ author: "charlie" }, { includeAuthors: ["alice", "bob"] }).autoReview, false);
+		assert.equal(shouldAutoReviewPr({ author: "Alice" }, { includeAuthors: ["alice", "bob"] }).autoReview, true);
 		assert.equal(
 			shouldAutoReviewPr({ author: "alice", labels: ["bug", "WIP"] }, { ignoreLabels: ["wip"] }).autoReview,
 			false,
@@ -300,8 +312,7 @@ test("config.toml parses [filters] and shouldAutoReviewPr evaluates author/label
 			false,
 		);
 		assert.equal(
-			shouldAutoReviewPr({ author: "alice", labels: ["Needs-Review"] }, { includeLabels: ["needs-review"] })
-				.autoReview,
+			shouldAutoReviewPr({ author: "alice", labels: ["Needs-Review"] }, { includeLabels: ["needs-review"] }).autoReview,
 			true,
 		);
 		// Approved on GitHub by another reviewer skips auto-review by default, unless skipApproved: false
@@ -311,10 +322,7 @@ test("config.toml parses [filters] and shouldAutoReviewPr evaluates author/label
 		});
 		assert.equal(peerApproved.autoReview, false);
 		assert.match(peerApproved.reason ?? "", /approved on GitHub by @bob/);
-		assert.equal(
-			shouldAutoReviewPr({ author: "alice", reviewDecision: "APPROVED" }).autoReview,
-			false,
-		);
+		assert.equal(shouldAutoReviewPr({ author: "alice", reviewDecision: "APPROVED" }).autoReview, false);
 		assert.equal(
 			shouldAutoReviewPr({ author: "alice", approvedBy: ["bob"], reviewDecision: "APPROVED" }, { skipApproved: false })
 				.autoReview,
@@ -522,7 +530,7 @@ test("CLI binary executes directly via shebang and handles --help and --version"
 	assert.match(verOut.trim(), /^pr-shepherd \d+\.\d+\.\d+/);
 });
 
-test("config.toml parses [repo.\"owner/repo\"] overrides and merges per-repo filters", async () => {
+test('config.toml parses [repo."owner/repo"] overrides and merges per-repo filters', async () => {
 	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-repo-overrides-"));
 	try {
 		const cfgPath = path.join(tmpDir, "config.toml");
@@ -735,13 +743,7 @@ test("skip_own_prs config parsing, shouldAutoReviewPr with viewerLogin, and self
 		const cfgPath = path.join(tmpDir, "config.toml");
 		await fs.writeFile(
 			cfgPath,
-			[
-				"[filters]",
-				"skip_own_prs = true",
-				"",
-				'[repo."acme/self-check".filters]',
-				"skip_own_prs = false",
-			].join("\n"),
+			["[filters]", "skip_own_prs = true", "", '[repo."acme/self-check".filters]', "skip_own_prs = false"].join("\n"),
 			"utf8",
 		);
 		const { data: loaded } = loadConfigFile({ configPath: cfgPath });
@@ -756,9 +758,15 @@ test("skip_own_prs config parsing, shouldAutoReviewPr with viewerLogin, and self
 		assert.match(ownSkip.reason ?? "", /own PR \(@Alice\)/);
 
 		// Does not skip teammate's PR or when viewerLogin is unknown
-		assert.equal(shouldAutoReviewPr({ author: "bob" }, { skipOwnPrs: true }, { viewerLogin: "alice" }).autoReview, true);
+		assert.equal(
+			shouldAutoReviewPr({ author: "bob" }, { skipOwnPrs: true }, { viewerLogin: "alice" }).autoReview,
+			true,
+		);
 		assert.equal(shouldAutoReviewPr({ author: "alice" }, { skipOwnPrs: true }).autoReview, true);
-		assert.equal(shouldAutoReviewPr({ author: "alice" }, { skipOwnPrs: false }, { viewerLogin: "alice" }).autoReview, true);
+		assert.equal(
+			shouldAutoReviewPr({ author: "alice" }, { skipOwnPrs: false }, { viewerLogin: "alice" }).autoReview,
+			true,
+		);
 
 		// Self-check hint included in review prompt only when author matches viewerLogin
 		const ownPrompt = buildReviewPrompt({
@@ -793,15 +801,7 @@ test("[budget] config parsing (TOML, env, CLI), writeStarterConfig, and checkBud
 	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-budget-cfg-"));
 	try {
 		const cfgPath = path.join(tmpDir, "config.toml");
-		await fs.writeFile(
-			cfgPath,
-			[
-				"[budget]",
-				"max_cost_per_pr = 0.75",
-				"max_session_cost = 4.50",
-			].join("\n"),
-			"utf8",
-		);
+		await fs.writeFile(cfgPath, ["[budget]", "max_cost_per_pr = 0.75", "max_session_cost = 4.50"].join("\n"), "utf8");
 
 		const { data: loaded } = loadConfigFile({ configPath: cfgPath });
 		assert.deepEqual(loaded.budget, { maxCostPerPr: 0.75, maxSessionCost: 4.5 });
@@ -812,10 +812,10 @@ test("[budget] config parsing (TOML, env, CLI), writeStarterConfig, and checkBud
 		});
 		assert.deepEqual(fromEnv.config.budget, { maxCostPerPr: 1.25, maxSessionCost: 4.5 });
 
-		const fromCli = parseCliConfig(
-			["--config", cfgPath, "--max-cost-per-pr", "0.40", "--max-session-cost", "2.00"],
-			{ PR_SHEPHERD_MAX_COST_PER_PR: "1.25", PR_SHEPHERD_MAX_SESSION_COST: "10.0" },
-		);
+		const fromCli = parseCliConfig(["--config", cfgPath, "--max-cost-per-pr", "0.40", "--max-session-cost", "2.00"], {
+			PR_SHEPHERD_MAX_COST_PER_PR: "1.25",
+			PR_SHEPHERD_MAX_SESSION_COST: "10.0",
+		});
 		assert.deepEqual(fromCli.config.budget, { maxCostPerPr: 0.4, maxSessionCost: 2.0 });
 
 		// writeStarterConfig writes [budget] section
@@ -828,14 +828,24 @@ test("[budget] config parsing (TOML, env, CLI), writeStarterConfig, and checkBud
 
 		// checkBudgetExceeded logic
 		assert.equal(checkBudgetExceeded(undefined, { prCostUsd: 99, sessionCostUsd: 99 }).exceeded, false);
-		assert.equal(checkBudgetExceeded({ maxCostPerPr: 0.5, maxSessionCost: 2.0 }, { prCostUsd: 0.49, sessionCostUsd: 1.99 }).exceeded, false);
+		assert.equal(
+			checkBudgetExceeded({ maxCostPerPr: 0.5, maxSessionCost: 2.0 }, { prCostUsd: 0.49, sessionCostUsd: 1.99 })
+				.exceeded,
+			false,
+		);
 
-		const prExceeded = checkBudgetExceeded({ maxCostPerPr: 0.5, maxSessionCost: 2.0 }, { prCostUsd: 0.5, sessionCostUsd: 1.2 });
+		const prExceeded = checkBudgetExceeded(
+			{ maxCostPerPr: 0.5, maxSessionCost: 2.0 },
+			{ prCostUsd: 0.5, sessionCostUsd: 1.2 },
+		);
 		assert.equal(prExceeded.exceeded, true);
 		assert.equal(prExceeded.scope, "pr");
 		assert.match(prExceeded.reason ?? "", /PR budget reached \(\$0\.50 \/ \$0\.50 max_cost_per_pr\)/);
 
-		const sessExceeded = checkBudgetExceeded({ maxCostPerPr: 0.5, maxSessionCost: 2.0 }, { prCostUsd: 0.6, sessionCostUsd: 2.1 });
+		const sessExceeded = checkBudgetExceeded(
+			{ maxCostPerPr: 0.5, maxSessionCost: 2.0 },
+			{ prCostUsd: 0.6, sessionCostUsd: 2.1 },
+		);
 		assert.equal(sessExceeded.exceeded, true);
 		assert.equal(sessExceeded.scope, "session");
 		assert.match(sessExceeded.reason ?? "", /Session budget reached \(\$2\.10 \/ \$2\.00 max_session_cost\)/);
@@ -850,12 +860,7 @@ test("auto_investigate_ci config parsing (TOML, per-repo override, env, CLI) and
 		const cfgPath = path.join(tmpDir, "config.toml");
 		await fs.writeFile(
 			cfgPath,
-			[
-				"auto_investigate_ci = false",
-				"",
-				'[repo."acme/flaky"]',
-				"auto_investigate_ci = true",
-			].join("\n"),
+			["auto_investigate_ci = false", "", '[repo."acme/flaky"]', "auto_investigate_ci = true"].join("\n"),
 			"utf8",
 		);
 		const { data: loaded } = loadConfigFile({ configPath: cfgPath });
@@ -896,12 +901,7 @@ test("max_daily_cost parsing (TOML, env, CLI), checkBudgetExceeded daily scope, 
 		const cfgPath = path.join(tmpDir, "config.toml");
 		await fs.writeFile(
 			cfgPath,
-			[
-				"[budget]",
-				"max_cost_per_pr = 0.50",
-				"max_daily_cost = 2.25",
-				"max_session_cost = 10.00",
-			].join("\n"),
+			["[budget]", "max_cost_per_pr = 0.50", "max_daily_cost = 2.25", "max_session_cost = 10.00"].join("\n"),
 			"utf8",
 		);
 		const { data: loaded } = loadConfigFile({ configPath: cfgPath });
@@ -945,4 +945,55 @@ test("max_daily_cost parsing (TOML, env, CLI), checkBudgetExceeded daily scope, 
 	} finally {
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
+});
+
+test("CLI flag normalization supports --flag=value and rejects unknown or malformed flags", () => {
+	const parsed = parseCliConfig(
+		[
+			"--sandbox=off",
+			"--sandbox-network=registries",
+			"--model=faux/fast-1",
+			"--thinking=high",
+			"--max-cost-per-pr=1.25",
+		],
+		{},
+		undefined,
+		undefined,
+		{ cwd: process.cwd(), preloadedFile: { data: {} } },
+	);
+	assert.equal(parsed.config.sandbox, "off");
+	assert.equal(parsed.config.sandboxNetwork, "registries");
+	assert.deepEqual(parsed.config.model, { provider: "faux", modelId: "fast-1" });
+	assert.equal(parsed.config.thinkingLevel, "high");
+	assert.equal(parsed.config.budget?.maxCostPerPr, 1.25);
+
+	assert.deepEqual(extractPositionalArgs(["--sandbox=off", "status", "--json"]), ["status"]);
+	assert.deepEqual(extractPositionalArgs(["--model=faux/m1", "--", "--literal"]), ["--literal"]);
+	assert.deepEqual(normalizeCliArgv(["-c=/tmp/cfg.toml", "--", "--foo=bar"]), [
+		"-c",
+		"/tmp/cfg.toml",
+		"--",
+		"--foo=bar",
+	]);
+
+	assert.throws(
+		() => parseCliConfig(["--sandbx", "off"], {}, undefined, undefined, { preloadedFile: { data: {} } }),
+		/Unknown option: --sandbx/,
+	);
+	assert.throws(
+		() => parseCliConfig(["--notify=true"], {}, undefined, undefined, { preloadedFile: { data: {} } }),
+		/does not accept a value/,
+	);
+	assert.throws(
+		() => parseCliConfig(["--model"], {}, undefined, undefined, { preloadedFile: { data: {} } }),
+		/Missing value for --model/,
+	);
+	assert.throws(
+		() => parseCliConfig(["--model", "no-slash"], {}, undefined, undefined, { preloadedFile: { data: {} } }),
+		/Invalid value for --model/,
+	);
+	assert.throws(
+		() => parseCliConfig(["--thinking", "turbo"], {}, undefined, undefined, { preloadedFile: { data: {} } }),
+		/Invalid value for --thinking/,
+	);
 });

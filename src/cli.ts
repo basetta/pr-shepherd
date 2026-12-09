@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-import fs from "node:fs/promises";
 import { readFileSync, realpathSync } from "node:fs";
+import fs from "node:fs/promises";
 import path from "node:path";
-import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
+import readline from "node:readline/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AssistantMessage, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
@@ -11,15 +11,17 @@ import type { ConversationView, LiveState, ModelRef } from "@earendil-works/pi-d
 import {
 	collectAvailableModels,
 	defaultUserConfigPath,
+	extractPositionalArgs,
 	loadShepherdRuntimeConfig,
+	normalizeCliArgv,
 	writeStarterConfig,
 } from "./config.ts";
 import { formatBudgetInline, parseBudgetInput } from "./extension.ts";
-import { VALID_THINKING_LEVELS, type LoadedPiConfig } from "./pi-models.ts";
+import { type LoadedPiConfig, VALID_THINKING_LEVELS } from "./pi-models.ts";
 import { formatPreflightReport, runStartupPreflight } from "./preflight.ts";
 import { extractAssistantText, PrShepherd } from "./shepherd.ts";
 import type { MergeMethod } from "./state.ts";
-import { runInteractiveTui, type EventLogEntry } from "./tui.ts";
+import { type EventLogEntry, runInteractiveTui } from "./tui.ts";
 import { checkForUpdate, type UpdateCheckResult } from "./update-check.ts";
 
 const DIM = "\x1b[2m";
@@ -38,8 +40,9 @@ Usage:
   pr-shepherd <command> [args] [options]
 
 Commands (one-shot, non-interactive):
-  doctor [--json]            Run startup preflight checks (repos, gh CLI auth, SSH git auth, model config)
-  status [--json]            Show watched repos, tracked PRs, findings, and pending approvals
+  doctor [--json]            Run startup preflight checks (repos, gh CLI auth, SSH git auth, sandbox, model config)
+  status [--json]            Show watched repos, tracked PRs, findings, sandbox state, and pending approvals
+  config [--json]            Show effective configuration, value sources, and sandbox status
   approvals [--json]         List parked GitHub review, git push, and PR creation approvals
   gc [--json]                Prune orphaned PR and repo-run worktrees on disk
   export <pr> [file.md]      Export PR findings & Q&A as Markdown (stdout or file)
@@ -79,56 +82,10 @@ Options:
   --repl                     Launch in line-based command REPL instead of TUI`);
 }
 
-const VALUE_FLAGS = new Set([
-	"--config",
-	"-c",
-	"--repo",
-	"-r",
-	"--db",
-	"--worktrees",
-	"--poll-ms",
-	"--max-concurrency",
-	"--max-open-prs",
-	"--max-cost-per-pr",
-	"--max-cost-per-run",
-	"--max-daily-cost",
-	"--max-session-cost",
-	"--sandbox",
-	"--sandbox-network",
-	"--sandbox-agent",
-	"--sandbox-template",
-	"--pi-agent-dir",
-	"--skill-dir",
-	"--thinking",
-	"--thinking-level",
-	"--model",
-]);
-
-function extractPositionalArgs(argv: readonly string[]): string[] {
-	const out: string[] = [];
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i]!;
-		if (arg === "--") {
-			out.push(...argv.slice(i + 1));
-			break;
-		}
-		if (VALUE_FLAGS.has(arg)) {
-			i++;
-			continue;
-		}
-		if (arg === "--init-config") {
-			if (argv[i + 1] && !argv[i + 1]!.startsWith("-")) i++;
-			continue;
-		}
-		if (arg.startsWith("-")) continue;
-		out.push(arg);
-	}
-	return out;
-}
-
 const ONE_SHOT_COMMANDS = new Set([
 	"doctor",
 	"status",
+	"config",
 	"approvals",
 	"gc",
 	"export",
@@ -136,6 +93,12 @@ const ONE_SHOT_COMMANDS = new Set([
 	"runs",
 	"export-run",
 ]);
+
+function formatSandboxTag(status: ReturnType<PrShepherd["getSandboxStatus"]>): string {
+	if (status.executionKind === "unavailable") return "sbx:unavailable";
+	if (status.executionKind === "off") return "unsandboxed";
+	return `sbx:${status.network}`;
+}
 
 async function runOneShotCommand(
 	command: string,
@@ -166,6 +129,9 @@ async function runOneShotCommand(
 			modelConfigured: meta?.modelConfigured ?? true,
 			modelLabel: `${model.provider}/${model.modelId}`,
 			...(meta?.models ? { models: meta.models, modelRef: model } : {}),
+			...(shepherd.config.sandbox
+				? { sandbox: { mode: shepherd.config.sandbox, network: shepherd.config.sandboxNetwork } }
+				: {}),
 		});
 		if (asJson) {
 			console.log(JSON.stringify(report, null, 2));
@@ -178,6 +144,49 @@ async function runOneShotCommand(
 		return;
 	}
 
+	if (command === "config") {
+		const sandbox = shepherd.getSandboxStatus();
+		const sources = shepherd.getConfigSources();
+		const payload = {
+			configPath: shepherd.config.configPath ?? null,
+			dbPath: shepherd.config.dbPath,
+			worktreesDir: shepherd.config.worktreesDir,
+			postComments: shepherd.getPostComments(),
+			model: shepherd.getDefaultModel(),
+			thinkingLevel: shepherd.getThinkingLevel() ?? null,
+			pollIntervalMs: shepherd.config.pollIntervalMs,
+			maxConcurrentReviews: shepherd.config.maxConcurrentReviews ?? 3,
+			includeDrafts: shepherd.config.includeDrafts,
+			autoInvestigateCi: Boolean(shepherd.config.autoInvestigateCi),
+			notify: Boolean(shepherd.config.notify),
+			budget: shepherd.getBudget() ?? null,
+			sandbox,
+			sources,
+		};
+		if (asJson) {
+			console.log(JSON.stringify(payload, null, 2));
+			return;
+		}
+		console.log(`PR Shepherd Configuration [${formatSandboxTag(sandbox)}]`);
+		console.log(`  configPath:           ${payload.configPath ?? "(none — using CLI/env/defaults)"}`);
+		console.log(`  dbPath:               ${payload.dbPath}`);
+		console.log(`  worktreesDir:         ${payload.worktreesDir}`);
+		console.log(`  postComments:         ${payload.postComments}  [source: ${sources.postComments}]`);
+		console.log(
+			`  sandbox:              ${sandbox.configuredMode} (active: ${sandbox.executionKind}, network: ${sandbox.network})`,
+		);
+		if (sandbox.notice) {
+			console.log(`  sandboxNotice:        ${sandbox.notice}`);
+		}
+		console.log(
+			`  model:                ${payload.model.provider}/${payload.model.modelId}  [source: ${sources.model}]`,
+		);
+		console.log(`  thinkingLevel:        ${payload.thinkingLevel ?? "(default)"}  [source: ${sources.thinkingLevel}]`);
+		console.log(`  pollIntervalMs:       ${payload.pollIntervalMs}`);
+		console.log(`  maxConcurrentReviews: ${payload.maxConcurrentReviews}`);
+		return;
+	}
+
 	if (command === "status") {
 		const [repos, prs, approvals, viewerLogin] = await Promise.all([
 			shepherd.listRepos(BACKGROUND_CONTEXT),
@@ -185,12 +194,14 @@ async function runOneShotCommand(
 			shepherd.listPendingApprovals(BACKGROUND_CONTEXT),
 			shepherd.getViewerLogin(BACKGROUND_CONTEXT).catch(() => undefined),
 		]);
+		const sandbox = shepherd.getSandboxStatus();
 		const payload = {
 			dbPath: shepherd.config.dbPath,
 			postComments: shepherd.getPostComments(),
 			model: shepherd.getDefaultModel(),
 			thinkingLevel: shepherd.getThinkingLevel() ?? null,
 			viewerLogin: viewerLogin ?? null,
+			sandbox,
 			repoCount: repos.length,
 			prCount: prs.length,
 			approvalCount: approvals.length,
@@ -218,8 +229,11 @@ async function runOneShotCommand(
 		}
 		const viewerNote = payload.viewerLogin ? ` (@${payload.viewerLogin})` : "";
 		console.log(
-			`PR Shepherd Status${viewerNote} — ${payload.repoCount} repo(s), ${payload.prCount} PR(s), ${payload.approvalCount} pending approval(s)`,
+			`PR Shepherd Status${viewerNote} [${formatSandboxTag(sandbox)}] — ${payload.repoCount} repo(s), ${payload.prCount} PR(s), ${payload.approvalCount} pending approval(s)`,
 		);
+		if (sandbox.notice) {
+			console.log(`  ${YELLOW}! ${sandbox.notice}${RESET}`);
+		}
 		const normViewer = payload.viewerLogin?.toLowerCase();
 		for (const p of payload.prs) {
 			const approverBadge =
@@ -271,9 +285,7 @@ async function runOneShotCommand(
 			console.log(JSON.stringify(res, null, 2));
 			return;
 		}
-		console.log(
-			`Pruned ${res.removedPaths.length} orphaned worktree(s) across ${res.prunedRepos.length} repo(s).`,
-		);
+		console.log(`Pruned ${res.removedPaths.length} orphaned worktree(s) across ${res.prunedRepos.length} repo(s).`);
 		for (const err of res.errors) {
 			console.error(`  warning: ${err}`);
 		}
@@ -374,7 +386,8 @@ async function runOneShotCommand(
 			const openF = r.state?.findings.filter((f) => f.status === "open").length ?? 0;
 			const totalF = r.state?.findings.length ?? 0;
 			const skillTag = r.ref.skills.length > 0 ? ` skills:${r.ref.skills.join(",")}` : "";
-			const prTag = r.state?.createdPr?.url || r.ref.createdPrUrl ? ` pr:${r.state?.createdPr?.url ?? r.ref.createdPrUrl}` : "";
+			const prTag =
+				r.state?.createdPr?.url || r.ref.createdPrUrl ? ` pr:${r.state?.createdPr?.url ?? r.ref.createdPrUrl}` : "";
 			console.log(
 				`  ${r.ref.id}  ${r.ref.ownerRepo}  [${status}]${skillTag}  findings:${openF}/${totalF}  cost:${formatCostUsd(r.usage?.totalCost ?? 0)}${prTag}  ${r.ref.prompt}`,
 			);
@@ -411,15 +424,16 @@ function readPackageVersion(): string {
 }
 
 async function main(): Promise<void> {
-	const argv = process.argv.slice(2);
-	if (argv.includes("--help") || argv.includes("-h")) {
+	const rawArgv = process.argv.slice(2);
+	if (rawArgv.includes("--help") || rawArgv.includes("-h")) {
 		printCliUsage();
 		return;
 	}
-	if (argv.includes("--version") || argv.includes("-v")) {
+	if (rawArgv.includes("--version") || rawArgv.includes("-v")) {
 		console.log(`pr-shepherd ${readPackageVersion()}`);
 		return;
 	}
+	const argv = normalizeCliArgv(rawArgv);
 	const forceRepl = argv.includes("--repl");
 	const initConfigIdx = argv.indexOf("--init-config");
 	const positional = extractPositionalArgs(argv);
@@ -429,21 +443,22 @@ async function main(): Promise<void> {
 
 	if (initConfigIdx >= 0) {
 		const maybePath = argv[initConfigIdx + 1];
-		const target =
-			maybePath && !maybePath.startsWith("-") ? maybePath : defaultUserConfigPath(process.env);
+		const target = maybePath && !maybePath.startsWith("-") ? maybePath : defaultUserConfigPath(process.env);
 		const written = writeStarterConfig(target, config, { force: argv.includes("--force") });
 		console.log(`${GREEN}Wrote PR Shepherd TOML config to ${written}${RESET}`);
-		console.log(`${DIM}Edit db_path, post_comments (true/false), repos, etc., then run 'npm start'.${RESET}`);
+		console.log(`${DIM}Edit db_path, post_comments (true/false), repos, etc., then run 'pr-shepherd'.${RESET}`);
 		return;
 	}
 
 	if (oneShotCmd) {
+		const needsSandboxPrepare = oneShotCmd === "status" || oneShotCmd === "config";
 		const shepherd = await PrShepherd.open(
 			{
 				config: oneShotCmd === "doctor" ? { ...config, initialRepos: [] } : config,
 				models,
 				startPoller: false,
 				resumeTasks: false,
+				prepareSandbox: needsSandboxPrepare,
 			},
 			BACKGROUND_CONTEXT,
 		);
@@ -478,29 +493,27 @@ async function main(): Promise<void> {
 		}
 	};
 
+	// Open SQLite and Harness once; defer sandbox/poller/task resumption until after preflight passes.
+	const shepherd = await PrShepherd.open(
+		{
+			config,
+			models,
+			onEvent: emitEvent,
+			startPoller: false,
+			resumeTasks: false,
+			registerInitialRepos: false,
+			prepareSandbox: false,
+		},
+		BACKGROUND_CONTEXT,
+	);
+
 	const skipPreflight = argv.includes("--skip-preflight");
 	if (!skipPreflight) {
-		// Probe stored repos without starting the poller or resuming durable tasks
-		const probe = await PrShepherd.open(
-			{
-				config: { ...config, initialRepos: [] },
-				models,
-				startPoller: false,
-				resumeTasks: false,
-			},
-			BACKGROUND_CONTEXT,
-		);
-		let probeRepos: Awaited<ReturnType<PrShepherd["listRepos"]>> = [];
-		let probeModel: ModelRef = config.model;
-		try {
-			probeRepos = await probe.listRepos(BACKGROUND_CONTEXT);
-			probeModel = probe.getDefaultModel();
-		} finally {
-			await probe.close(BACKGROUND_CONTEXT);
-		}
-		const seenPaths = new Set(probeRepos.map((r) => path.resolve(r.localPath)));
+		const storedRepos = await shepherd.listRepos(BACKGROUND_CONTEXT);
+		const probeModel = shepherd.getDefaultModel();
+		const seenPaths = new Set(storedRepos.map((r) => path.resolve(r.localPath)));
 		const mergedRepos = [
-			...probeRepos,
+			...storedRepos,
 			...config.initialRepos
 				.filter((p) => !seenPaths.has(path.resolve(p)))
 				.map((p) => ({
@@ -514,6 +527,7 @@ async function main(): Promise<void> {
 			modelLabel: `${probeModel.provider}/${probeModel.modelId}`,
 			models,
 			modelRef: probeModel,
+			...(config.sandbox ? { sandbox: { mode: config.sandbox, network: config.sandboxNetwork } } : {}),
 		});
 		if (!preflight.ok) {
 			console.log(formatPreflightReport(preflight, Boolean(output.isTTY)));
@@ -540,22 +554,19 @@ async function main(): Promise<void> {
 				}
 				if (aborted) {
 					console.log("");
+					await shepherd.close(BACKGROUND_CONTEXT);
 					process.exit(1);
 				}
 			}
 		}
 	}
 
-	const shepherd = await PrShepherd.open(
-		{
-			config,
-			models,
-			onEvent: emitEvent,
-		},
-		BACKGROUND_CONTEXT,
-	);
+	await shepherd.start(BACKGROUND_CONTEXT);
+	let startInTui = Boolean(!forceRepl && input.isTTY && output.isTTY);
 	const sandboxNotice = shepherd.sandboxNotice();
-	if (sandboxNotice) console.log(`${YELLOW}${sandboxNotice}${RESET}`);
+	if (sandboxNotice && !startInTui) {
+		console.log(`${YELLOW}${sandboxNotice}${RESET}`);
+	}
 	let activeModel: ModelRef = shepherd.getDefaultModel();
 
 	let closing = false;
@@ -567,7 +578,6 @@ async function main(): Promise<void> {
 		process.exit(0);
 	};
 
-	let startInTui = Boolean(!forceRepl && input.isTTY && output.isTTY);
 	// Non-blocking, 24h-cached check against GitHub Releases (never delays startup or throws).
 	const updateCheck = checkForUpdate({ currentVersion: readPackageVersion() });
 
@@ -666,7 +676,9 @@ async function runRepl(options: {
 				? [shepherd.config.configPath]
 				: []),
 		];
-		console.log(`  Proxies: ${piConfig.loadedProviders.join(", ")} ${DIM}(from ${sources.join(", ") || "config"})${RESET}`);
+		console.log(
+			`  Proxies: ${piConfig.loadedProviders.join(", ")} ${DIM}(from ${sources.join(", ") || "config"})${RESET}`,
+		);
 	}
 	if (piConfig.authProviders.length > 0) {
 		console.log(`  Auth:    ${piConfig.authProviders.join(", ")} ${DIM}(from ${piConfig.authPath})${RESET}`);
@@ -732,6 +744,9 @@ async function runRepl(options: {
 							modelLabel: `${curModel.provider}/${curModel.modelId}`,
 							models,
 							modelRef: curModel,
+							...(shepherd.config.sandbox
+								? { sandbox: { mode: shepherd.config.sandbox, network: shepherd.config.sandboxNetwork } }
+								: {}),
 						});
 						console.log(formatPreflightReport(report, Boolean(output.isTTY)));
 						break;
@@ -749,9 +764,15 @@ async function runRepl(options: {
 							console.log(
 								`  postComments:         ${shepherd.getPostComments() ? `${GREEN}true${RESET} (approval-gated GitHub reviews)` : `${YELLOW}false${RESET} (local-only reviews)`}  ${DIM}[source: ${sources.postComments}]${RESET}`,
 							);
+							const sbStatus = shepherd.getSandboxStatus();
+							const sbColor =
+								sbStatus.executionKind === "sbx" ? GREEN : sbStatus.executionKind === "unavailable" ? RED : YELLOW;
 							console.log(
-								`  sandbox:              ${shepherd.config.sandbox ?? "(host tools)"}  network=${shepherd.config.sandboxNetwork ?? "deny"}`,
+								`  sandbox:              ${sbColor}${formatSandboxTag(sbStatus)}${RESET}  ${DIM}(configured: ${sbStatus.configuredMode})${RESET}`,
 							);
+							if (sbStatus.notice) {
+								console.log(`  sandboxNotice:        ${YELLOW}${sbStatus.notice}${RESET}`);
+							}
 							console.log(`  pollIntervalMs:       ${shepherd.config.pollIntervalMs}`);
 							console.log(`  maxConcurrentReviews: ${shepherd.config.maxConcurrentReviews ?? 3}`);
 							if (shepherd.config.autoInvestigateCi) {
@@ -760,10 +781,18 @@ async function runRepl(options: {
 							const activeBudget = shepherd.getBudget();
 							if (activeBudget) {
 								const parts = [
-									...(activeBudget.maxCostPerPr !== undefined ? [`max_cost_per_pr=$${activeBudget.maxCostPerPr.toFixed(2)}`] : []),
-									...(activeBudget.maxCostPerRun !== undefined ? [`max_cost_per_run=$${activeBudget.maxCostPerRun.toFixed(2)}`] : []),
-									...(activeBudget.maxDailyCost !== undefined ? [`max_daily_cost=$${activeBudget.maxDailyCost.toFixed(2)}`] : []),
-									...(activeBudget.maxSessionCost !== undefined ? [`max_session_cost=$${activeBudget.maxSessionCost.toFixed(2)}`] : []),
+									...(activeBudget.maxCostPerPr !== undefined
+										? [`max_cost_per_pr=$${activeBudget.maxCostPerPr.toFixed(2)}`]
+										: []),
+									...(activeBudget.maxCostPerRun !== undefined
+										? [`max_cost_per_run=$${activeBudget.maxCostPerRun.toFixed(2)}`]
+										: []),
+									...(activeBudget.maxDailyCost !== undefined
+										? [`max_daily_cost=$${activeBudget.maxDailyCost.toFixed(2)}`]
+										: []),
+									...(activeBudget.maxSessionCost !== undefined
+										? [`max_session_cost=$${activeBudget.maxSessionCost.toFixed(2)}`]
+										: []),
 								];
 								if (parts.length > 0) console.log(`  budget:               ${parts.join(", ")}`);
 							}
@@ -774,10 +803,16 @@ async function runRepl(options: {
 								shepherd.config.disabledSkills?.length
 							) {
 								const skillBits = [
-									...(shepherd.config.skillSources?.length ? [`sources=${shepherd.config.skillSources.join(",")}`] : []),
+									...(shepherd.config.skillSources?.length
+										? [`sources=${shepherd.config.skillSources.join(",")}`]
+										: []),
 									...(shepherd.config.skillDirs?.length ? [`dirs=${shepherd.config.skillDirs.join(",")}`] : []),
-									...(shepherd.config.enabledSkills?.length ? [`enabled=${shepherd.config.enabledSkills.join(",")}`] : []),
-									...(shepherd.config.disabledSkills?.length ? [`disabled=${shepherd.config.disabledSkills.join(",")}`] : []),
+									...(shepherd.config.enabledSkills?.length
+										? [`enabled=${shepherd.config.enabledSkills.join(",")}`]
+										: []),
+									...(shepherd.config.disabledSkills?.length
+										? [`disabled=${shepherd.config.disabledSkills.join(",")}`]
+										: []),
 								];
 								console.log(`  skills:               ${skillBits.join(" | ")}`);
 							}
@@ -1006,7 +1041,8 @@ async function runRepl(options: {
 						} else {
 							for (const row of rows) {
 								const openFindings = row.state?.findings.filter((f) => f.status === "open").length ?? 0;
-								const elapsed = row.busy && row.startedAt !== undefined ? ` ${formatDurationMs(now - row.startedAt)}` : "";
+								const elapsed =
+									row.busy && row.startedAt !== undefined ? ` ${formatDurationMs(now - row.startedAt)}` : "";
 								const isApproved = Boolean(
 									row.state?.postedReviews.some((r) => r.sha === row.ref.headSha && r.event === "APPROVE"),
 								);
@@ -1056,7 +1092,11 @@ async function runRepl(options: {
 						}
 						const tail = rest.slice(1);
 						const deleteBranch = tail.includes("--delete-branch");
-						const comment = tail.filter((t) => t !== "--delete-branch").join(" ").trim() || undefined;
+						const comment =
+							tail
+								.filter((t) => t !== "--delete-branch")
+								.join(" ")
+								.trim() || undefined;
 						const { ref, output: resOut } = await shepherd.closePr(
 							id,
 							{ ...(comment ? { comment } : {}), ...(deleteBranch ? { deleteBranch } : {}) },
@@ -1205,8 +1245,7 @@ async function runRepl(options: {
 						if (res.result.rerunIds.length === 0 && res.result.failed.length > 0) {
 							console.log(`${RED}Failed to re-run CI on ${res.ref.key}: ${res.result.failed[0]!.error}${RESET}`);
 						} else {
-							const failedPart =
-								res.result.failed.length > 0 ? ` (${res.result.failed.length} failed to trigger)` : "";
+							const failedPart = res.result.failed.length > 0 ? ` (${res.result.failed.length} failed to trigger)` : "";
 							console.log(
 								`${GREEN}Re-ran ${res.result.rerunIds.length} failed GitHub Actions workflow run(s) on ${res.ref.key}${failedPart}.${RESET}`,
 							);
@@ -1262,7 +1301,11 @@ async function runRepl(options: {
 									: c.kind === "review_comment"
 										? `[INLINE ${c.path ?? ""}${c.line ? `:${c.line}` : ""}]`
 										: "[COMMENT]";
-							const resolvedBadge = c.isResolved ? ` ${GREEN}[RESOLVED]${RESET}` : c.isOutdated ? ` ${DIM}[OUTDATED]${RESET}` : "";
+							const resolvedBadge = c.isResolved
+								? ` ${GREEN}[RESOLVED]${RESET}`
+								: c.isOutdated
+									? ` ${DIM}[OUTDATED]${RESET}`
+									: "";
 							console.log(`  ${CYAN}${tag}${RESET}${resolvedBadge} @${c.author}${ts}`);
 							for (const bodyLine of c.body.split("\n")) {
 								console.log(`    ${bodyLine}`);
@@ -1389,7 +1432,9 @@ async function runRepl(options: {
 									: `Pending GitHub Review Approval [${details.pendingApproval.event}]:`;
 							console.log(`\n${YELLOW}${BOLD}${header}${RESET}`);
 							console.log(details.pendingApproval.body);
-							console.log(`${DIM}Run 'approve ${details.ref.number}' or 'reject ${details.ref.number} <reason>'${RESET}`);
+							console.log(
+								`${DIM}Run 'approve ${details.ref.number}' or 'reject ${details.ref.number} <reason>'${RESET}`,
+							);
 						}
 						if (details.recentMessages.length > 0) {
 							console.log(`\n${BOLD}Recent Transcript (last 6):${RESET}`);
@@ -1410,7 +1455,9 @@ async function runRepl(options: {
 							break;
 						}
 						const res = await shepherd.answerFinding(prId, findingId, reply, BACKGROUND_CONTEXT);
-						console.log(`${GREEN}Answered ${res.findingId} on ${res.ref.key} — agent started working (${res.delivery}).${RESET}`);
+						console.log(
+							`${GREEN}Answered ${res.findingId} on ${res.ref.key} — agent started working (${res.delivery}).${RESET}`,
+						);
 						break;
 					}
 					case "steer": {
@@ -1474,15 +1521,15 @@ async function runRepl(options: {
 										console.log(`${DIM}Branch: ${a.branchName} → ${a.baseBranch ?? "default"}${RESET}`);
 									}
 									console.log(a.body);
-									console.log(
-										`${DIM}Approve: approve ${idHint}   |   Reject: reject ${idHint} <feedback>${RESET}`,
-									);
+									console.log(`${DIM}Approve: approve ${idHint}   |   Reject: reject ${idHint} <feedback>${RESET}`);
 								} else {
 									const kindLabel =
 										a.kind === "push" ? (a.forceWithLease ? "FORCE PUSH (--force-with-lease)" : "PUSH") : a.event;
 									console.log(`\n${YELLOW}${BOLD}[${a.prKey}] Task ${a.taskId} — ${kindLabel}${RESET} (${a.prTitle})`);
 									console.log(a.body);
-									console.log(`${DIM}Approve: approve ${a.prNumber}   |   Reject: reject ${a.prNumber} <feedback>${RESET}`);
+									console.log(
+										`${DIM}Approve: approve ${a.prNumber}   |   Reject: reject ${a.prNumber} <feedback>${RESET}`,
+									);
 								}
 							}
 							console.log("");
@@ -1611,7 +1658,9 @@ async function runRepl(options: {
 						}
 						if (targetPr) {
 							const ref = await shepherd.setPrModel(targetPr, nextModel, BACKGROUND_CONTEXT);
-							console.log(`${GREEN}Updated model for ${ref.key} to ${nextModel.provider}/${nextModel.modelId}.${RESET}`);
+							console.log(
+								`${GREEN}Updated model for ${ref.key} to ${nextModel.provider}/${nextModel.modelId}.${RESET}`,
+							);
 						} else {
 							await shepherd.setModel(nextModel, BACKGROUND_CONTEXT);
 							options.onModelChanged(nextModel);
@@ -1642,7 +1691,9 @@ async function runRepl(options: {
 					case "prune-worktrees": {
 						const gc = await shepherd.pruneOrphanWorktrees(BACKGROUND_CONTEXT);
 						if (gc.removedPaths.length === 0) {
-							console.log(`${DIM}No orphaned worktrees found in ${shepherd.config.worktreesDir} (pruned ${gc.prunedRepos.length} repo(s)).${RESET}`);
+							console.log(
+								`${DIM}No orphaned worktrees found in ${shepherd.config.worktreesDir} (pruned ${gc.prunedRepos.length} repo(s)).${RESET}`,
+							);
 						} else {
 							console.log(
 								`${GREEN}Removed ${gc.removedPaths.length} orphaned worktree(s) and pruned ${gc.prunedRepos.length} repo(s):${RESET}`,
@@ -1803,16 +1854,7 @@ export function parseRunCommandArgs(args: readonly string[]): {
 }
 
 export async function executeRepoReplCommand(
-	cmd:
-		| "skills"
-		| "run"
-		| "runs"
-		| "show-run"
-		| "steer-run"
-		| "answer-run"
-		| "abort-run"
-		| "export-run"
-		| "delete-run",
+	cmd: "skills" | "run" | "runs" | "show-run" | "steer-run" | "answer-run" | "abort-run" | "export-run" | "delete-run",
 	rest: readonly string[],
 	shepherd: PrShepherd,
 	log: (line: string) => void = (line) => console.log(line),
@@ -1863,7 +1905,11 @@ export async function executeRepoReplCommand(
 			const repoArg = rest[0]?.trim() || undefined;
 			const runs = await shepherd.listRepoRuns(repoArg, BACKGROUND_CONTEXT);
 			if (runs.length === 0) {
-				log(repoArg ? `No repo runs found for ${repoArg}.` : "No repo runs recorded yet. Start one with: run <repo> [--skill <name>] <prompt>");
+				log(
+					repoArg
+						? `No repo runs found for ${repoArg}.`
+						: "No repo runs recorded yet. Start one with: run <repo> [--skill <name>] <prompt>",
+				);
 				return;
 			}
 			const now = Date.now();
@@ -1943,9 +1989,7 @@ export async function executeRepoReplCommand(
 			if (details.pendingApproval) {
 				const a = details.pendingApproval;
 				const draftTag = a.prDraft ? " [DRAFT]" : "";
-				log(
-					`\n${YELLOW}${BOLD}Pending PR Creation Approval${draftTag}:${RESET} ${a.prTitle}`,
-				);
+				log(`\n${YELLOW}${BOLD}Pending PR Creation Approval${draftTag}:${RESET} ${a.prTitle}`);
 				if (a.branchName) {
 					log(`${DIM}Branch: ${a.branchName} → ${a.baseBranch ?? details.ref.baseBranch}${RESET}`);
 				}

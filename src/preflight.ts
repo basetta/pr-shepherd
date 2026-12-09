@@ -3,6 +3,7 @@ import net from "node:net";
 import type { Models } from "@earendil-works/pi-ai";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import { runCmd } from "./git.ts";
+import { globalSecretsHaveEntries, type SandboxNetwork } from "./sandbox/index.ts";
 import type { WatchedRepo } from "./state.ts";
 
 export type PreflightStatus = "ok" | "warn" | "fail";
@@ -128,6 +129,11 @@ export async function runStartupPreflight(options: {
 	readonly models?: Models;
 	readonly modelRef?: ModelRef;
 	readonly modelVerifyTimeoutMs?: number;
+	readonly sandbox?: {
+		readonly mode?: "sbx" | "off";
+		readonly network?: SandboxNetwork;
+		readonly bin?: string;
+	};
 	readonly runner?: PreflightCmdRunner;
 	readonly pathExists?: (p: string) => Promise<boolean>;
 	readonly probeEndpoint?: PreflightEndpointProbe;
@@ -266,9 +272,7 @@ export async function runStartupPreflight(options: {
 					},
 				);
 				const combined = `${res.stdout}\n${res.stderr}`.trim();
-				const authed =
-					res.exitCode === 0 ||
-					/successfully authenticated|welcome to gitlab/i.test(combined);
+				const authed = res.exitCode === 0 || /successfully authenticated|welcome to gitlab/i.test(combined);
 				if (authed) {
 					return {
 						id: `ssh:${target}`,
@@ -292,7 +296,7 @@ export async function runStartupPreflight(options: {
 								? "No SSH keys loaded in ssh-agent. Run: ssh-add --apple-use-keychain (or ssh-add ~/.ssh/<key>)"
 								: "No SSH keys loaded in ssh-agent. Run: ssh-add ~/.ssh/<key>";
 					} else if (agentRes.exitCode === 2 || /could not open a connection/i.test(agentOut)) {
-						agentHint = "ssh-agent is not running. Start it (`eval \"$(ssh-agent -s)\"`) and run `ssh-add`.";
+						agentHint = 'ssh-agent is not running. Start it (`eval "$(ssh-agent -s)"`) and run `ssh-add`.';
 					}
 				} catch {
 					// keep default hint
@@ -323,7 +327,8 @@ export async function runStartupPreflight(options: {
 
 	const modelVerifyPromise: Promise<PreflightCheck | undefined> = (async () => {
 		const modelRef = options.modelRef;
-		const modelDef = options.models && modelRef ? options.models.getModel(modelRef.provider, modelRef.modelId) : undefined;
+		const modelDef =
+			options.models && modelRef ? options.models.getModel(modelRef.provider, modelRef.modelId) : undefined;
 		const providerName = modelRef?.provider ?? options.modelLabel?.split("/")[0] ?? "model";
 		const rawUrl = (options.modelBaseUrl ?? modelDef?.baseUrl)?.trim();
 
@@ -461,12 +466,102 @@ export async function runStartupPreflight(options: {
 		return undefined;
 	})();
 
-	const [ghChecks, sshChecks, modelVerifyCheck] = await Promise.all([
+	const sandboxCheckPromise: Promise<PreflightCheck | undefined> = (async () => {
+		const mode = options.sandbox?.mode;
+		if (!mode) return undefined;
+		if (mode === "off") {
+			return {
+				id: "sandbox",
+				label: "Agent sandbox",
+				status: "warn",
+				detail: "disabled (--sandbox off; agent tools run directly on host)",
+				hint: 'Remove --sandbox off or set sandbox = "sbx" to isolate agent code in Docker Sandboxes.',
+			};
+		}
+		const bin = options.sandbox?.bin ?? "sbx";
+		const network = options.sandbox?.network ?? "deny";
+		const probeCwd = process.cwd();
+		let versionRes: { readonly stdout: string; readonly stderr: string; readonly exitCode: number };
+		try {
+			versionRes = await runner(bin, ["--no-input", "version"], probeCwd, {
+				allowExitCodes: [0, 1, 2, 126, 127],
+				timeoutMs: 5_000,
+			});
+		} catch {
+			return {
+				id: "sandbox",
+				label: "Agent sandbox",
+				status: "warn",
+				detail: `${bin} CLI not found (agent code execution will be disabled)`,
+				hint: 'Install Docker Sandboxes (sbx) and sign in, or opt out explicitly with --sandbox off / sandbox = "off".',
+			};
+		}
+		if (versionRes.exitCode !== 0) {
+			return {
+				id: "sandbox",
+				label: "Agent sandbox",
+				status: "warn",
+				detail: `${bin} CLI unavailable (agent code execution will be disabled)`,
+				hint: 'Install Docker Sandboxes (sbx) and sign in, or opt out explicitly with --sandbox off / sandbox = "off".',
+			};
+		}
+		const versionLine =
+			versionRes.stdout
+				.split(/\r?\n/)
+				.map((l) => l.trim())
+				.find((l) => l.length > 0) ?? "available";
+
+		try {
+			const secretRes = await runner(bin, ["--no-input", "secret", "ls", "--global", "--json"], probeCwd, {
+				allowExitCodes: [0, 1, 2, 126, 127],
+				timeoutMs: 5_000,
+			});
+			if (secretRes.exitCode !== 0) {
+				return {
+					id: "sandbox",
+					label: "Agent sandbox",
+					status: "warn",
+					detail: `${versionLine} (could not inspect global sbx secrets)`,
+					hint: "Verify sbx authentication/daemon status with 'sbx secret ls --global --json'.",
+				};
+			}
+			if (globalSecretsHaveEntries(secretRes.stdout)) {
+				return {
+					id: "sandbox",
+					label: "Agent sandbox",
+					status: "warn",
+					detail: `${versionLine} (global sbx secrets detected; sandboxes will be refused)`,
+					hint: "Remove global sbx secrets ('sbx secret rm --global <name>') or scope them per-sandbox.",
+				};
+			}
+		} catch {
+			return {
+				id: "sandbox",
+				label: "Agent sandbox",
+				status: "warn",
+				detail: `${versionLine} (could not inspect global sbx secrets)`,
+				hint: "Verify sbx authentication/daemon status with 'sbx secret ls --global --json'.",
+			};
+		}
+
+		return {
+			id: "sandbox",
+			label: "Agent sandbox",
+			status: "ok",
+			detail: `${versionLine} (network: ${network})`,
+		};
+	})();
+
+	const [ghChecks, sshChecks, modelVerifyCheck, sandboxCheck] = await Promise.all([
 		ghChecksPromise,
 		sshChecksPromise,
 		modelVerifyPromise,
+		sandboxCheckPromise,
 	]);
 	checks.push(...ghChecks, ...sshChecks);
+	if (sandboxCheck) {
+		checks.push(sandboxCheck);
+	}
 
 	// 3. Model / provider configuration & verification check
 	if (options.modelConfigured !== undefined) {
@@ -507,11 +602,7 @@ export function formatPreflightReport(report: PreflightReport, useColor = true):
 	const lines: string[] = [`${bold}PR Shepherd — Preflight Check${reset}`];
 	for (const c of report.checks) {
 		const icon =
-			c.status === "ok"
-				? `${green}✓${reset}`
-				: c.status === "warn"
-					? `${yellow}!${reset}`
-					: `${red}✗${reset}`;
+			c.status === "ok" ? `${green}✓${reset}` : c.status === "warn" ? `${yellow}!${reset}` : `${red}✗${reset}`;
 		lines.push(`  ${icon} ${bold}${c.label}${reset}: ${c.detail}`);
 		if (c.hint && c.status !== "ok") {
 			lines.push(`    ${dim}→ ${c.hint}${reset}`);

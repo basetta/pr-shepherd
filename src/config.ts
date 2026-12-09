@@ -1115,8 +1115,104 @@ export function writeStarterConfig(
 	return resolved;
 }
 
+export const CLI_VALUE_FLAGS: ReadonlySet<string> = new Set([
+	"--config",
+	"-c",
+	"--repo",
+	"-r",
+	"--db",
+	"--worktrees",
+	"--poll-ms",
+	"--max-concurrency",
+	"--max-open-prs",
+	"--max-cost-per-pr",
+	"--max-cost-per-run",
+	"--max-daily-cost",
+	"--max-session-cost",
+	"--sandbox",
+	"--sandbox-network",
+	"--sandbox-agent",
+	"--sandbox-template",
+	"--pi-agent-dir",
+	"--skill-dir",
+	"--thinking",
+	"--thinking-level",
+	"--model",
+]);
+
+export const CLI_BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
+	"--help",
+	"-h",
+	"--version",
+	"-v",
+	"--repl",
+	"--json",
+	"--force",
+	"--skip-preflight",
+	"--init-config",
+	"--no-comment",
+	"--no-comments",
+	"--comment",
+	"--comments",
+	"--notify",
+	"--include-drafts",
+	"--auto-investigate-ci",
+	"--no-auto-investigate-ci",
+	"--no-auto-review",
+	"--auto-review",
+]);
+
+/** Expand `--flag=value` / `-c=value` tokens into separate `[flag, value]` entries (stopping at `--`). */
+export function normalizeCliArgv(argv: readonly string[]): string[] {
+	const out: string[] = [];
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (arg === "--") {
+			out.push(...argv.slice(i));
+			break;
+		}
+		if (arg.startsWith("-") && arg.length > 2) {
+			const eq = arg.indexOf("=");
+			if (eq > 0) {
+				const flag = arg.slice(0, eq);
+				const value = arg.slice(eq + 1);
+				if (CLI_BOOLEAN_FLAGS.has(flag) && flag !== "--init-config") {
+					throw new Error(`Option ${flag} does not accept a value. Run 'pr-shepherd --help' to see available options.`);
+				}
+				out.push(flag, value);
+				continue;
+			}
+		}
+		out.push(arg);
+	}
+	return out;
+}
+
+export function extractPositionalArgs(rawArgv: readonly string[]): string[] {
+	const argv = normalizeCliArgv(rawArgv);
+	const out: string[] = [];
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (arg === "--") {
+			out.push(...argv.slice(i + 1));
+			break;
+		}
+		if (CLI_VALUE_FLAGS.has(arg)) {
+			i++;
+			continue;
+		}
+		if (arg === "--init-config") {
+			if (argv[i + 1] && !argv[i + 1]!.startsWith("-")) i++;
+			continue;
+		}
+		if (arg.startsWith("-")) continue;
+		out.push(arg);
+	}
+	return out;
+}
+
 export function loadShepherdRuntimeConfig(
-	argv: readonly string[],
+	rawArgv: readonly string[],
 	env: NodeJS.ProcessEnv = process.env,
 	options?: { readonly cwd?: string },
 ): {
@@ -1125,10 +1221,12 @@ export function loadShepherdRuntimeConfig(
 	readonly models: MutableModels;
 	readonly piConfig: LoadedPiConfig;
 } {
+	const argv = normalizeCliArgv(rawArgv);
 	const cwd = options?.cwd ?? process.cwd();
 	let cliConfigPath: string | undefined;
 	let cliPiDir: string | undefined;
 	for (let i = 0; i < argv.length; i++) {
+		if (argv[i] === "--") break;
 		if (argv[i] === "--config" || argv[i] === "-c") {
 			const next = argv[++i];
 			if (next) cliConfigPath = next;
@@ -1158,7 +1256,7 @@ export function loadShepherdRuntimeConfig(
 }
 
 export function parseCliConfig(
-	argv: readonly string[],
+	rawArgv: readonly string[],
 	env: NodeJS.ProcessEnv = process.env,
 	piConfig?: LoadedPiConfig,
 	models?: MutableModels,
@@ -1170,10 +1268,12 @@ export function parseCliConfig(
 	readonly config: ShepherdConfig;
 	readonly detection: ProviderDetection;
 } {
+	const argv = normalizeCliArgv(rawArgv);
 	const cwd = options?.cwd ?? process.cwd();
 
 	let cliConfigPath: string | undefined;
 	for (let i = 0; i < argv.length; i++) {
+		if (argv[i] === "--") break;
 		if (argv[i] === "--config" || argv[i] === "-c") {
 			const next = argv[++i];
 			if (next) cliConfigPath = next;
@@ -1321,25 +1421,27 @@ export function parseCliConfig(
 	if (env.PR_SHEPHERD_SBX_AGENT?.trim()) sandboxAgent = env.PR_SHEPHERD_SBX_AGENT.trim();
 	if (env.PR_SHEPHERD_SBX_TEMPLATE?.trim()) sandboxTemplate = env.PR_SHEPHERD_SBX_TEMPLATE.trim();
 
+	const requireFlagValue = (flag: string, idx: number): string => {
+		const next = argv[idx];
+		if (next === undefined || next === "") {
+			throw new Error(`Missing value for ${flag}.`);
+		}
+		return next;
+	};
+
 	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i];
+		const arg = argv[i]!;
+		if (arg === "--") break;
 		if (arg === "--config" || arg === "-c") {
-			i++;
+			requireFlagValue(arg, ++i);
 		} else if (arg === "--repo" || arg === "-r") {
-			const next = argv[++i];
-			if (next) addRepoPath(next, cwd);
+			addRepoPath(requireFlagValue(arg, ++i), cwd);
 		} else if (arg === "--db") {
-			const next = argv[++i];
-			if (next) {
-				dbPath = expandHomePath(next, cwd);
-				dbPathExplicit = true;
-			}
+			dbPath = expandHomePath(requireFlagValue(arg, ++i), cwd);
+			dbPathExplicit = true;
 		} else if (arg === "--worktrees") {
-			const next = argv[++i];
-			if (next) {
-				worktreesDir = expandHomePath(next, cwd);
-				worktreesExplicit = true;
-			}
+			worktreesDir = expandHomePath(requireFlagValue(arg, ++i), cwd);
+			worktreesExplicit = true;
 		} else if (arg === "--no-comment" || arg === "--no-comments") {
 			postComments = false;
 			explicitPostComments = true;
@@ -1349,54 +1451,50 @@ export function parseCliConfig(
 			explicitPostComments = true;
 			postCommentsSource = "cli";
 		} else if (arg === "--poll-ms") {
-			const next = argv[++i];
-			if (next) pollIntervalMs = parsePositiveInt(next, pollIntervalMs);
+			pollIntervalMs = parsePositiveInt(requireFlagValue(arg, ++i), pollIntervalMs);
 		} else if (arg === "--max-concurrency") {
-			const next = argv[++i];
-			if (next) maxConcurrentReviews = parsePositiveInt(next, maxConcurrentReviews);
+			maxConcurrentReviews = parsePositiveInt(requireFlagValue(arg, ++i), maxConcurrentReviews);
 		} else if (arg === "--max-open-prs") {
-			const next = argv[++i];
-			if (next) maxOpenPrs = parsePositiveInt(next, maxOpenPrs);
+			maxOpenPrs = parsePositiveInt(requireFlagValue(arg, ++i), maxOpenPrs);
 		} else if (arg === "--max-cost-per-pr") {
-			const next = argv[++i];
-			const parsed = parseOptionalPositiveFloat(next);
+			const parsed = parseOptionalPositiveFloat(requireFlagValue(arg, ++i));
 			if (parsed !== undefined) maxCostPerPr = parsed;
 		} else if (arg === "--max-cost-per-run") {
-			const next = argv[++i];
-			const parsed = parseOptionalPositiveFloat(next);
+			const parsed = parseOptionalPositiveFloat(requireFlagValue(arg, ++i));
 			if (parsed !== undefined) maxCostPerRun = parsed;
 		} else if (arg === "--max-daily-cost") {
-			const next = argv[++i];
-			const parsed = parseOptionalPositiveFloat(next);
+			const parsed = parseOptionalPositiveFloat(requireFlagValue(arg, ++i));
 			if (parsed !== undefined) maxDailyCost = parsed;
 		} else if (arg === "--max-session-cost") {
-			const next = argv[++i];
-			const parsed = parseOptionalPositiveFloat(next);
+			const parsed = parseOptionalPositiveFloat(requireFlagValue(arg, ++i));
 			if (parsed !== undefined) maxSessionCost = parsed;
 		} else if (arg === "--notify") {
 			notify = true;
 		} else if (arg === "--pi-agent-dir") {
-			const next = argv[++i];
-			if (next) piAgentDir = expandHomePath(next, cwd);
+			piAgentDir = expandHomePath(requireFlagValue(arg, ++i), cwd);
 		} else if (arg === "--skill-dir") {
-			const next = argv[++i];
-			if (next?.trim()) cliSkillDirs.push(expandHomePath(next.trim(), cwd));
+			const next = requireFlagValue(arg, ++i).trim();
+			if (next) cliSkillDirs.push(expandHomePath(next, cwd));
 		} else if (arg === "--thinking" || arg === "--thinking-level") {
-			const next = argv[++i]?.trim();
-			if (next && VALID_THINKING_LEVELS.has(next)) {
-				thinkingLevel = next as ModelThinkingLevel;
-				explicitThinkingLevel = true;
-				thinkingLevelSource = "cli";
+			const next = requireFlagValue(arg, ++i).trim();
+			if (!VALID_THINKING_LEVELS.has(next)) {
+				throw new Error(
+					`Invalid value for ${arg}: "${next}". Expected one of: ${[...VALID_THINKING_LEVELS].join(", ")}.`,
+				);
 			}
+			thinkingLevel = next as ModelThinkingLevel;
+			explicitThinkingLevel = true;
+			thinkingLevelSource = "cli";
 		} else if (arg === "--model") {
-			const next = argv[++i];
-			if (next?.includes("/")) {
-				const slash = next.indexOf("/");
-				model = { provider: next.slice(0, slash), modelId: next.slice(slash + 1) };
-				detection = { model, configured: true, source: "--model flag" };
-				explicitModel = true;
-				modelSource = "cli";
+			const next = requireFlagValue(arg, ++i);
+			const slash = next.indexOf("/");
+			if (slash <= 0 || slash >= next.length - 1) {
+				throw new Error(`Invalid value for --model: "${next}". Expected <provider>/<model-id>.`);
 			}
+			model = { provider: next.slice(0, slash), modelId: next.slice(slash + 1) };
+			detection = { model, configured: true, source: "--model flag" };
+			explicitModel = true;
+			modelSource = "cli";
 		} else if (arg === "--include-drafts") {
 			includeDrafts = true;
 		} else if (arg === "--auto-investigate-ci") {
@@ -1418,11 +1516,17 @@ export function parseCliConfig(
 			const parsed = parseSandboxNetwork(next);
 			if (parsed) sandboxNetwork = parsed;
 		} else if (arg === "--sandbox-agent") {
-			const next = argv[++i];
-			if (next?.trim()) sandboxAgent = next.trim();
+			const next = requireFlagValue(arg, ++i).trim();
+			if (next) sandboxAgent = next;
 		} else if (arg === "--sandbox-template") {
-			const next = argv[++i];
-			if (next?.trim()) sandboxTemplate = next.trim();
+			const next = requireFlagValue(arg, ++i).trim();
+			if (next) sandboxTemplate = next;
+		} else if (arg === "--init-config") {
+			if (argv[i + 1] && !argv[i + 1]!.startsWith("-")) i++;
+		} else if (CLI_BOOLEAN_FLAGS.has(arg)) {
+			// CLI-only flags handled by src/cli.ts (e.g. --repl, --json, --force, --skip-preflight).
+		} else if (arg.startsWith("-") && arg.length > 1) {
+			throw new Error(`Unknown option: ${arg}. Run 'pr-shepherd --help' to see available options.`);
 		}
 	}
 

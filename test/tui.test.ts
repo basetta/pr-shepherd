@@ -21,6 +21,8 @@ import {
 	applyPromptKey,
 	applySelectedRowBg,
 	compositeFloatingBox,
+	type DetailLinesMeta,
+	type DetailSnapshot,
 	filterAgentRows,
 	filterPrRows,
 	filterSkills,
@@ -33,6 +35,7 @@ import {
 	formatTokens,
 	getEffectivePrStatus,
 	highlightSearchMatches,
+	type InputPromptState,
 	joinColumns,
 	nextThinkingLevel,
 	padRight,
@@ -62,9 +65,6 @@ import {
 	truncatePlain,
 	visibleLength,
 	wrapText,
-	type DetailLinesMeta,
-	type DetailSnapshot,
-	type InputPromptState,
 } from "../src/tui.ts";
 
 const DEFAULT_MODEL: ModelRef = { provider: "anthropic", modelId: "claude-sonnet-4-5" };
@@ -507,7 +507,13 @@ test("renderAgentsPane, renderModelPickerPane, renderEventsPane, and renderWorki
 
 	const modelLines = renderModelPickerPane(
 		[
-			{ provider: "anthropic", modelId: "claude-sonnet-4-5", api: "anthropic-messages", tag: "configured", reasoning: true },
+			{
+				provider: "anthropic",
+				modelId: "claude-sonnet-4-5",
+				api: "anthropic-messages",
+				tag: "configured",
+				reasoning: true,
+			},
 			{ provider: "openai", modelId: "gpt-5", api: "openai-responses", tag: "catalog", reasoning: true },
 		],
 		0,
@@ -701,7 +707,7 @@ test("runInteractiveTui: arrow navigation + immediate Enter renders PR detail wi
 	const changesCalls: string[] = [];
 	let registryListener: ((call: { kind: "value" }) => void) | undefined;
 
-	const fakeWatch = <T,>(value: T) => ({
+	const fakeWatch = <T>(value: T) => ({
 		value,
 		start(listener: (call: { kind: "value"; value: T }) => void) {
 			if (value && typeof value === "object" && "prs" in value) {
@@ -910,7 +916,7 @@ test("runInteractiveTui: pressing Enter on an idle REVIEWING PR starts reviewPrN
 	];
 
 	const reviewCalls: string[] = [];
-	const fakeWatch = <T,>(value: T) => ({
+	const fakeWatch = <T>(value: T) => ({
 		value,
 		start() {},
 		async stop() {},
@@ -1057,7 +1063,7 @@ test("runInteractiveTui: requires double Ctrl+C within 2s when agents are active
 	const prRows: PrSummaryRow[] = [
 		makePrRow(prRef, { busy: true, state: makePrState(prRef, { status: "reviewing", findings: [] }) }),
 	];
-	const fakeWatch = <T,>(value: T) => ({
+	const fakeWatch = <T>(value: T) => ({
 		value,
 		start() {},
 		async stop() {},
@@ -1187,11 +1193,26 @@ test("formatAge, sortPrRows, responsive PR table with AGE/DRAFT, and enriched Ag
 		},
 	);
 
-	assert.deepEqual(sortPrRows([prNew, prOld], "oldest").map((r) => r.ref.number), [10, 11]);
-	assert.deepEqual(sortPrRows([prOld, prNew], "newest").map((r) => r.ref.number), [11, 10]);
-	assert.deepEqual(sortPrRows([prOld, prNew], "updated").map((r) => r.ref.number), [11, 10]);
-	assert.deepEqual(sortPrRows([prOld, prNew], "findings").map((r) => r.ref.number), [11, 10]);
-	assert.deepEqual(sortPrRows([prNew, prOld], "status").map((r) => r.ref.number), [10, 11]);
+	assert.deepEqual(
+		sortPrRows([prNew, prOld], "oldest").map((r) => r.ref.number),
+		[10, 11],
+	);
+	assert.deepEqual(
+		sortPrRows([prOld, prNew], "newest").map((r) => r.ref.number),
+		[11, 10],
+	);
+	assert.deepEqual(
+		sortPrRows([prOld, prNew], "updated").map((r) => r.ref.number),
+		[11, 10],
+	);
+	assert.deepEqual(
+		sortPrRows([prOld, prNew], "findings").map((r) => r.ref.number),
+		[11, 10],
+	);
+	assert.deepEqual(
+		sortPrRows([prNew, prOld], "status").map((r) => r.ref.number),
+		[10, 11],
+	);
 
 	// Wide table shows AGE, REPO, AUTHOR, FINDINGS, and [DRAFT]
 	const widePlain = renderPrTable([prOld, prNew], 0, 0, "⠋", 130, 6, () => {}, now)
@@ -1233,7 +1254,15 @@ test("formatAge, sortPrRows, responsive PR table with AGE/DRAFT, and enriched Ag
 		startedAt: now - 40_000,
 		turns: 3,
 		model: DEFAULT_MODEL,
-		usage: { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 1200, totalCost: 0.01, byModel: [] },
+		usage: {
+			inputTokens: 1000,
+			outputTokens: 200,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			totalTokens: 1200,
+			totalCost: 0.01,
+			byModel: [],
+		},
 	};
 	const stalledAgent: AgentRunRow = {
 		conversationId: 2 as ConversationId,
@@ -1247,7 +1276,15 @@ test("formatAge, sortPrRows, responsive PR table with AGE/DRAFT, and enriched Ag
 		isStalled: true,
 		activity: "stalled in reviewing (press r to retry)",
 		lastActivityAt: now - 2 * 3_600_000,
-		usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+		usage: {
+			inputTokens: 0,
+			outputTokens: 0,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			totalTokens: 0,
+			totalCost: 0,
+			byModel: [],
+		},
 	};
 	const idleAgent: AgentRunRow = {
 		conversationId: 3 as ConversationId,
@@ -1259,13 +1296,30 @@ test("formatAge, sortPrRows, responsive PR table with AGE/DRAFT, and enriched Ag
 		status: "idle",
 		prStatus: "reviewed",
 		activity: "reviewed",
-		usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+		usage: {
+			inputTokens: 0,
+			outputTokens: 0,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			totalTokens: 0,
+			totalCost: 0,
+			byModel: [],
+		},
 	};
 
 	const allAgents = [workingAgent, stalledAgent, idleAgent];
-	assert.deepEqual(filterAgentRows(allAgents, "running").map((a) => a.prNumber), [12]);
-	assert.deepEqual(filterAgentRows(allAgents, "attention").map((a) => a.prNumber), [12, 3646]);
-	assert.deepEqual(filterAgentRows(allAgents, "all").map((a) => a.prNumber), [12, 3646, 15]);
+	assert.deepEqual(
+		filterAgentRows(allAgents, "running").map((a) => a.prNumber),
+		[12],
+	);
+	assert.deepEqual(
+		filterAgentRows(allAgents, "attention").map((a) => a.prNumber),
+		[12, 3646],
+	);
+	assert.deepEqual(
+		filterAgentRows(allAgents, "all").map((a) => a.prNumber),
+		[12, 3646, 15],
+	);
 
 	const overview: AgentsOverview = {
 		agents: allAgents,
@@ -1276,7 +1330,20 @@ test("formatAge, sortPrRows, responsive PR table with AGE/DRAFT, and enriched Ag
 		maxConcurrentReviews: 3,
 		polling: false,
 	};
-	const agentsPlain = renderAgentsPane(overview, allAgents, 0, 0, "all", DEFAULT_MODEL, new Map(), "⠙", now, 130, 22, () => {})
+	const agentsPlain = renderAgentsPane(
+		overview,
+		allAgents,
+		0,
+		0,
+		"all",
+		DEFAULT_MODEL,
+		new Map(),
+		"⠙",
+		now,
+		130,
+		22,
+		() => {},
+	)
 		.map(stripAnsi)
 		.join("\n");
 	assert.match(agentsPlain, /Slots:1\/3/);
@@ -1300,10 +1367,28 @@ test("status filtering, repo filtering, human/bot filter, smart search tokens, a
 		{ awaitingApproval: true },
 	);
 	const rReviewing = makePrRow(
-		{ number: 3, ownerRepo: "acme/api", title: "Stalled reviewing PR", author: "app/renovate", headRef: "renovate/foo", isDraft: true },
-		{ state: makePrState(makePrRef({ number: 3, ownerRepo: "acme/api", headSha: "1111111" }), { status: "reviewing", lastReviewedSha: "0000000" }) },
+		{
+			number: 3,
+			ownerRepo: "acme/api",
+			title: "Stalled reviewing PR",
+			author: "app/renovate",
+			headRef: "renovate/foo",
+			isDraft: true,
+		},
+		{
+			state: makePrState(makePrRef({ number: 3, ownerRepo: "acme/api", headSha: "1111111" }), {
+				status: "reviewing",
+				lastReviewedSha: "0000000",
+			}),
+		},
 	);
-	const rApprovedRef = makePrRef({ number: 4, ownerRepo: "acme/api", title: "Approved PR", author: "carol", headSha: "aaaa111" });
+	const rApprovedRef = makePrRef({
+		number: 4,
+		ownerRepo: "acme/api",
+		title: "Approved PR",
+		author: "carol",
+		headSha: "aaaa111",
+	});
 	const rApproved = makePrRow(rApprovedRef, {
 		state: makePrState(rApprovedRef, {
 			status: "reviewed",
@@ -1324,24 +1409,54 @@ test("status filtering, repo filtering, human/bot filter, smart search tokens, a
 	assert.equal(getEffectivePrStatus(rQueued), "queued");
 
 	// Human vs Bots filter
-	assert.deepEqual(filterPrRows(rows, "human", "").map((r) => r.ref.number), [1, 2, 4, 5]);
-	assert.deepEqual(filterPrRows(rows, "bots", "").map((r) => r.ref.number), [3]);
+	assert.deepEqual(
+		filterPrRows(rows, "human", "").map((r) => r.ref.number),
+		[1, 2, 4, 5],
+	);
+	assert.deepEqual(
+		filterPrRows(rows, "bots", "").map((r) => r.ref.number),
+		[3],
+	);
 
 	// Status & repo filter options
-	assert.deepEqual(filterPrRows(rows, "all", "", { statusFilter: "reviewing" }).map((r) => r.ref.number), [3]);
-	assert.deepEqual(filterPrRows(rows, "all", "", { statusFilter: "approved" }).map((r) => r.ref.number), [4]);
-	assert.deepEqual(filterPrRows(rows, "all", "", { repoFilter: "acme/cli" }).map((r) => r.ref.number), [1, 2]);
+	assert.deepEqual(
+		filterPrRows(rows, "all", "", { statusFilter: "reviewing" }).map((r) => r.ref.number),
+		[3],
+	);
+	assert.deepEqual(
+		filterPrRows(rows, "all", "", { statusFilter: "approved" }).map((r) => r.ref.number),
+		[4],
+	);
+	assert.deepEqual(
+		filterPrRows(rows, "all", "", { repoFilter: "acme/cli" }).map((r) => r.ref.number),
+		[1, 2],
+	);
 	assert.deepEqual(
 		filterPrRows(rows, "all", "", { statusFilter: "approval", repoFilter: "acme/cli" }).map((r) => r.ref.number),
 		[2],
 	);
 
 	// Smart search tokens & negation
-	assert.deepEqual(filterPrRows(rows, "all", "status:queued").map((r) => r.ref.number), [5]);
-	assert.deepEqual(filterPrRows(rows, "all", "-renovate repo:api").map((r) => r.ref.number), [4, 5]);
-	assert.deepEqual(filterPrRows(rows, "all", "label:security @bob").map((r) => r.ref.number), [2]);
-	assert.deepEqual(filterPrRows(rows, "all", "is:draft is:stalled").map((r) => r.ref.number), [3]);
-	assert.deepEqual(filterPrRows(rows, "all", "-is:bot ci:fail").map((r) => r.ref.number), [5]);
+	assert.deepEqual(
+		filterPrRows(rows, "all", "status:queued").map((r) => r.ref.number),
+		[5],
+	);
+	assert.deepEqual(
+		filterPrRows(rows, "all", "-renovate repo:api").map((r) => r.ref.number),
+		[4, 5],
+	);
+	assert.deepEqual(
+		filterPrRows(rows, "all", "label:security @bob").map((r) => r.ref.number),
+		[2],
+	);
+	assert.deepEqual(
+		filterPrRows(rows, "all", "is:draft is:stalled").map((r) => r.ref.number),
+		[3],
+	);
+	assert.deepEqual(
+		filterPrRows(rows, "all", "-is:bot ci:fail").map((r) => r.ref.number),
+		[5],
+	);
 
 	// Filter bar renders counts and active status/repo/search chips
 	const bar = stripAnsi(
@@ -1501,7 +1616,7 @@ test("runInteractiveTui: [ / ] switches PRs inside Detail view and Shift+Tab rev
 		makePrRow(pr2, { state: makePrState(pr2, { status: "reviewed", summary: "Summary two", findings: [] }) }),
 	];
 
-	const fakeWatch = <T,>(value: T) => ({
+	const fakeWatch = <T>(value: T) => ({
 		value,
 		start() {},
 		async stop() {},
@@ -1528,7 +1643,15 @@ test("runInteractiveTui: [ / ] switches PRs inside Detail view and Shift+Tab rev
 		}),
 		getAgentsOverview: async (): Promise<AgentsOverview> => ({
 			agents: [],
-			sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			sessionUsage: {
+				inputTokens: 0,
+				outputTokens: 0,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				totalTokens: 0,
+				totalCost: 0,
+				byModel: [],
+			},
 			workingCount: 0,
 			awaitingApprovalCount: 0,
 			stalledCount: 0,
@@ -1574,7 +1697,12 @@ test("runInteractiveTui: [ / ] switches PRs inside Detail view and Shift+Tab rev
 	const tuiPromise = runInteractiveTui({
 		shepherd: fakeShepherd,
 		models: { getProviders: () => [], getModels: () => [], getModel: () => undefined } as unknown as Models,
-		piConfig: { agentDir: "/tmp/pi", loadedProviders: [], authProviders: [], enabledModels: [] } as unknown as LoadedPiConfig,
+		piConfig: {
+			agentDir: "/tmp/pi",
+			loadedProviders: [],
+			authProviders: [],
+			enabledModels: [],
+		} as unknown as LoadedPiConfig,
 		currentModel: () => DEFAULT_MODEL,
 		onModelChanged: () => {},
 		input: fakeInput,
@@ -1620,7 +1748,7 @@ test("runInteractiveTui: K (abort) and X (reset worktree) require y/N confirmati
 	let abortCalls = 0;
 	let resetCalls = 0;
 
-	const fakeWatch = <T,>(value: T) => ({
+	const fakeWatch = <T>(value: T) => ({
 		value,
 		start() {},
 		async stop() {},
@@ -1647,7 +1775,15 @@ test("runInteractiveTui: K (abort) and X (reset worktree) require y/N confirmati
 		}),
 		getAgentsOverview: async (): Promise<AgentsOverview> => ({
 			agents: [],
-			sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			sessionUsage: {
+				inputTokens: 0,
+				outputTokens: 0,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				totalTokens: 0,
+				totalCost: 0,
+				byModel: [],
+			},
 			workingCount: 0,
 			awaitingApprovalCount: 0,
 			stalledCount: 0,
@@ -1681,7 +1817,12 @@ test("runInteractiveTui: K (abort) and X (reset worktree) require y/N confirmati
 	const tuiPromise = runInteractiveTui({
 		shepherd: fakeShepherd,
 		models: { getProviders: () => [], getModels: () => [], getModel: () => undefined } as unknown as Models,
-		piConfig: { agentDir: "/tmp/pi", loadedProviders: [], authProviders: [], enabledModels: [] } as unknown as LoadedPiConfig,
+		piConfig: {
+			agentDir: "/tmp/pi",
+			loadedProviders: [],
+			authProviders: [],
+			enabledModels: [],
+		} as unknown as LoadedPiConfig,
 		currentModel: () => DEFAULT_MODEL,
 		onModelChanged: () => {},
 		input: fakeInput,
@@ -1875,7 +2016,15 @@ test("renderDetailPane supports in-tab search highlighting, section markers, and
 		}),
 		getAgentsOverview: async (): Promise<AgentsOverview> => ({
 			agents: [],
-			sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			sessionUsage: {
+				inputTokens: 0,
+				outputTokens: 0,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				totalTokens: 0,
+				totalCost: 0,
+				byModel: [],
+			},
 			workingCount: 0,
 			awaitingApprovalCount: 0,
 			stalledCount: 0,
@@ -1902,7 +2051,14 @@ test("renderDetailPane supports in-tab search highlighting, section markers, and
 		}),
 		getAgentChanges: async () => ({
 			ref: pr1,
-			changes: { hasChanges: false, source: "none", worktreePath: "/tmp/wt-301", localCommits: [], diffStat: "", diff: "" },
+			changes: {
+				hasChanges: false,
+				source: "none",
+				worktreePath: "/tmp/wt-301",
+				localCommits: [],
+				diffStat: "",
+				diff: "",
+			},
 		}),
 		forkPr: async (_id: string, q: string) => ({
 			ref: pr1,
@@ -1927,7 +2083,12 @@ test("renderDetailPane supports in-tab search highlighting, section markers, and
 	const tuiPromise = runInteractiveTui({
 		shepherd: fakeShepherd,
 		models: { getProviders: () => [], getModels: () => [], getModel: () => undefined } as unknown as Models,
-		piConfig: { agentDir: "/tmp/pi", loadedProviders: [], authProviders: [], enabledModels: [] } as unknown as LoadedPiConfig,
+		piConfig: {
+			agentDir: "/tmp/pi",
+			loadedProviders: [],
+			authProviders: [],
+			enabledModels: [],
+		} as unknown as LoadedPiConfig,
 		currentModel: () => DEFAULT_MODEL,
 		onModelChanged: () => {},
 		input: fakeInput,
@@ -2089,7 +2250,15 @@ test("runInteractiveTui: wide terminal renders split-pane layout and 'z' toggles
 			stalledCount: 0,
 			maxConcurrentReviews: 3,
 			polling: false,
-			sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			sessionUsage: {
+				inputTokens: 0,
+				outputTokens: 0,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				totalTokens: 0,
+				totalCost: 0,
+				byModel: [],
+			},
 			agents: [],
 		}),
 		watchPr: async () => inertWatch(),
@@ -2232,7 +2401,9 @@ test("GitHub identity awareness: Mine/Req filters, @me & is:requested tokens, an
 		author: "teammate",
 		requestedReviewers: ["me-dev"],
 	});
-	const reqRow = makePrRow(reqRef, { state: makePrState(reqRef, { status: "reviewed", requestedReviewers: ["me-dev"] }) });
+	const reqRow = makePrRow(reqRef, {
+		state: makePrState(reqRef, { status: "reviewed", requestedReviewers: ["me-dev"] }),
+	});
 
 	const selfApprRef = makePrRef({
 		number: 803,
@@ -2317,9 +2488,19 @@ test("GitHub identity awareness: Mine/Req filters, @me & is:requested tokens, an
 		.join("\n");
 	assert.match(reqPreview, /👀 REVIEW REQUESTED from @me-dev/);
 
-	const selfApprPreview = renderTablePreviewPane(selfApprRow, undefined, undefined, new Map(), "⠋", Date.now(), 100, 10, {
-		viewerLogin: "me-dev",
-	})
+	const selfApprPreview = renderTablePreviewPane(
+		selfApprRow,
+		undefined,
+		undefined,
+		new Map(),
+		"⠋",
+		Date.now(),
+		100,
+		10,
+		{
+			viewerLogin: "me-dev",
+		},
+	)
 		.map(stripAnsi)
 		.join("\n");
 	assert.match(selfApprPreview, /✓ APPROVED ON GITHUB by you \(@me-dev\)/);
@@ -2428,7 +2609,15 @@ test("6:Comments tab renders selectable threads with resolved/outdated badges an
 		}),
 		getAgentsOverview: async () => ({
 			agents: [],
-			sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			sessionUsage: {
+				inputTokens: 0,
+				outputTokens: 0,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				totalTokens: 0,
+				totalCost: 0,
+				byModel: [],
+			},
 			workingCount: 0,
 			awaitingApprovalCount: 0,
 			stalledCount: 0,
@@ -2440,7 +2629,15 @@ test("6:Comments tab renders selectable threads with resolved/outdated badges an
 			ref,
 			state,
 			model: DEFAULT_MODEL,
-			usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			usage: {
+				inputTokens: 0,
+				outputTokens: 0,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				totalTokens: 0,
+				totalCost: 0,
+				byModel: [],
+			},
 			live: undefined,
 			recentMessages: [],
 			pendingApproval: undefined,
@@ -2625,7 +2822,15 @@ test("Phase 3: inline push diff preview in 2:Approval, side-by-side diff in 4:Ch
 		}),
 		getAgentsOverview: async () => ({
 			agents: [],
-			sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			sessionUsage: {
+				inputTokens: 0,
+				outputTokens: 0,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				totalTokens: 0,
+				totalCost: 0,
+				byModel: [],
+			},
 			workingCount: 0,
 			awaitingApprovalCount: 1,
 			stalledCount: 0,
@@ -2637,7 +2842,15 @@ test("Phase 3: inline push diff preview in 2:Approval, side-by-side diff in 4:Ch
 			ref,
 			state,
 			model: DEFAULT_MODEL,
-			usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+			usage: {
+				inputTokens: 0,
+				outputTokens: 0,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				totalTokens: 0,
+				totalCost: 0,
+				byModel: [],
+			},
 			live: undefined,
 			recentMessages: [],
 			pendingApproval: pendingPush,
@@ -2717,7 +2930,15 @@ test("Phase 5: multi-select Space/A batch workflows in PR table and [budget] dis
 			postedReviews: [],
 		},
 		model: DEFAULT_MODEL,
-		usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 150, totalCost: cost, byModel: [] },
+		usage: {
+			inputTokens: 100,
+			outputTokens: 50,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			totalTokens: 150,
+			totalCost: cost,
+			byModel: [],
+		},
 		busy: false,
 		awaitingApproval: false,
 	});
@@ -2727,19 +2948,9 @@ test("Phase 5: multi-select Space/A batch workflows in PR table and [budget] dis
 
 	// 1. renderPrTable displays [✓] / [ ] selection markers when selectedKeys is non-empty
 	const tableText = stripAnsi(
-		renderPrTable(
-			[r1, r2],
-			0,
-			0,
-			"⠋",
-			100,
-			8,
-			() => {},
-			Date.now(),
-			undefined,
-			undefined,
-			new Set([r1.ref.key]),
-		).join("\n"),
+		renderPrTable([r1, r2], 0, 0, "⠋", 100, 8, () => {}, Date.now(), undefined, undefined, new Set([r1.ref.key])).join(
+			"\n",
+		),
 	);
 	assert.match(tableText, /SEL\s+PR/);
 	assert.match(tableText, /\[✓\]\s+#901/);
@@ -2773,7 +2984,15 @@ test("Phase 5: multi-select Space/A batch workflows in PR table and [budget] dis
 				usage: r2.usage!,
 			},
 		],
-		sessionUsage: { inputTokens: 200, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 300, totalCost: 1.0, byModel: [] },
+		sessionUsage: {
+			inputTokens: 200,
+			outputTokens: 100,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			totalTokens: 300,
+			totalCost: 1.0,
+			byModel: [],
+		},
 		usageByRepo: [
 			{ ownerRepo: "acme/api", repoShort: "api", prCount: 3, totalTokens: 220, totalCost: 0.7 },
 			{ ownerRepo: "acme/web", repoShort: "web", prCount: 2, totalTokens: 80, totalCost: 0.3 },
@@ -2893,7 +3112,10 @@ test("Phase 5: multi-select Space/A batch workflows in PR table and [budget] dis
 	await new Promise((r) => setTimeout(r, 40));
 	fakeInput.write("K");
 	await new Promise((r) => setTimeout(r, 40));
-	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Abort active agent runs\/approvals on 2 selected PR\(s\)\?/);
+	assert.match(
+		stripAnsi(frames[frames.length - 1] ?? ""),
+		/Abort active agent runs\/approvals on 2 selected PR\(s\)\?/,
+	);
 	fakeInput.write("y");
 	await new Promise((r) => setTimeout(r, 80));
 	assert.deepEqual(abortedKeys, [r1.ref.key, r2.ref.key]);
@@ -3139,7 +3361,15 @@ test("Repos Hub, Skill Picker, 6-Tab Repo Inspector, and Agents [REPO] rows rend
 				},
 			],
 		},
-		usage: { inputTokens: 2000, outputTokens: 500, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 2500, totalCost: 0.042, byModel: [] },
+		usage: {
+			inputTokens: 2000,
+			outputTokens: 500,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			totalTokens: 2500,
+			totalCost: 0.042,
+			byModel: [],
+		},
 		busy: false,
 		awaitingApproval: true,
 		approvalKind: "create_pr",
@@ -3398,7 +3628,15 @@ test("runInteractiveTui: w opens Repos Hub, n opens Skill Picker -> budget overr
 					activity: r.ref.status,
 					usage: r.usage!,
 				})),
-				sessionUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+				sessionUsage: {
+					inputTokens: 0,
+					outputTokens: 0,
+					cacheReadTokens: 0,
+					cacheWriteTokens: 0,
+					totalTokens: 0,
+					totalCost: 0,
+					byModel: [],
+				},
 				workingCount: 0,
 				awaitingApprovalCount: 0,
 				polling: false,
@@ -3464,7 +3702,15 @@ test("runInteractiveTui: w opens Repos Hub, n opens Skill Picker -> budget overr
 						},
 					],
 				},
-				usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, totalCost: 0, byModel: [] },
+				usage: {
+					inputTokens: 0,
+					outputTokens: 0,
+					cacheReadTokens: 0,
+					cacheWriteTokens: 0,
+					totalTokens: 0,
+					totalCost: 0,
+					byModel: [],
+				},
 				busy: false,
 				awaitingApproval: false,
 			};
@@ -3600,6 +3846,88 @@ test("runInteractiveTui: w opens Repos Hub, n opens Skill Picker -> budget overr
 	fakeInput.write("w");
 	await new Promise((r) => setTimeout(r, 50));
 	assert.match(stripAnsi(frames[frames.length - 1] ?? ""), /Repos Hub \(1\)/);
+
+	fakeInput.write("\x03");
+	await tuiPromise;
+});
+
+test("runInteractiveTui: displays sandbox status badge and surfaces sandbox startup notice in status bar and Events", async () => {
+	const fakeInput = new PassThrough() as PassThrough & { isTTY: boolean; setRawMode: (raw: boolean) => void };
+	fakeInput.isTTY = true;
+	fakeInput.setRawMode = () => {};
+
+	const frames: string[] = [];
+	const fakeOutput = new PassThrough() as PassThrough & { isTTY?: boolean; columns?: number; rows?: number };
+	fakeOutput.isTTY = true;
+	fakeOutput.columns = 132;
+	fakeOutput.rows = 30;
+	fakeOutput.on("data", (chunk) => frames.push(chunk.toString("utf8")));
+	const inertWatch = () => ({ value: { docs: {}, tasks: {} }, start() {}, async stop() {} });
+
+	const notice = "sbx CLI not found; install Docker Sandboxes or pass --sandbox off.";
+	const fakeShepherd = {
+		harness: { watchDoc: async () => inertWatch(), watchTaskGraph: async () => inertWatch() },
+		getDefaultModel: () => DEFAULT_MODEL,
+		getPostComments: () => false,
+		getThinkingLevel: () => undefined,
+		getBudget: () => undefined,
+		sandboxNotice: () => notice,
+		getSandboxStatus: () => ({
+			configuredMode: "sbx" as const,
+			executionKind: "unavailable" as const,
+			network: "deny" as const,
+			notice,
+		}),
+		getTuiSnapshot: async () => ({
+			rows: [],
+			repos: [],
+			repoRuns: [],
+			approvals: [],
+			activity: {
+				workingCount: 0,
+				awaitingApprovalCount: 0,
+				polling: false,
+				workingConversationIds: new Set<ConversationId>(),
+				workingAgents: [],
+			},
+			overview: {
+				agents: [],
+				sessionUsage: {
+					inputTokens: 0,
+					outputTokens: 0,
+					cacheReadTokens: 0,
+					cacheWriteTokens: 0,
+					totalTokens: 0,
+					totalCost: 0,
+					byModel: [],
+				},
+				workingCount: 0,
+				awaitingApprovalCount: 0,
+				polling: false,
+			},
+		}),
+	} as unknown as PrShepherd;
+
+	const tuiPromise = runInteractiveTui({
+		shepherd: fakeShepherd,
+		models: { getModels: () => [], getModel: () => undefined, getAvailable: async () => [] } as unknown as Models,
+		piConfig: { agentDir: "/tmp", loadedProviders: [], authProviders: [], enabledModels: [] } as LoadedPiConfig,
+		currentModel: () => DEFAULT_MODEL,
+		onModelChanged: () => {},
+		input: fakeInput as unknown as NodeJS.ReadStream,
+		output: fakeOutput as unknown as NodeJS.WriteStream,
+	});
+
+	await new Promise((r) => setTimeout(r, 80));
+	const initialFrame = stripAnsi(frames[frames.length - 1] ?? "");
+	assert.match(initialFrame, /sbx:unavail/);
+	assert.match(initialFrame, /sbx CLI not found/);
+
+	// Open Events view ('e') -> notice was recorded in event log
+	fakeInput.write("e");
+	await new Promise((r) => setTimeout(r, 60));
+	const eventsFrame = stripAnsi(frames[frames.length - 1] ?? "");
+	assert.match(eventsFrame, /sbx CLI not found/);
 
 	fakeInput.write("\x03");
 	await tuiPromise;
