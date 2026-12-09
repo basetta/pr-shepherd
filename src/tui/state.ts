@@ -1,6 +1,7 @@
+import type { ConversationId, ConversationWatch, DocumentWatch, TaskGraphWatch } from "@earendil-works/pi-durable";
 import type { AgentActivity, AgentsOverview, PendingApproval, PrSummaryRow, RepoRunSummaryRow } from "../shepherd.ts";
 import type { DiscoveredSkill } from "../skills.ts";
-import type { WatchedRepo } from "../state.ts";
+import type { ShepherdRegistryState, WatchedRepo } from "../state.ts";
 import type {
 	AgentsFilterMode,
 	ChangesSubMode,
@@ -223,5 +224,67 @@ export function createTuiState(init: TuiStateInit): TuiState {
 		helpSearchFocused: false,
 		promptState: undefined,
 		busyAction: false,
+	};
+}
+
+/** Long-lived runtime handles of the TUI: watches, timers, sequence counters, and lifecycle flags. */
+export interface TuiRuntime {
+	taskWatch: TaskGraphWatch | undefined;
+	registryWatch: DocumentWatch<ShepherdRegistryState> | undefined;
+	activePrWatch: ConversationWatch | undefined;
+	watchedPrKey: string | undefined;
+	watchSeq: number;
+	activeRepoRunWatch: ConversationWatch | undefined;
+	watchedRepoRunId: string | undefined;
+	repoWatchSeq: number;
+	refreshTimer: NodeJS.Timeout | undefined;
+	detailTimer: NodeJS.Timeout | undefined;
+	refreshInFlight: boolean;
+	refreshQueued: boolean;
+	detailSeq: number;
+	detailInFlightKey: string | undefined;
+	detailQueued: boolean;
+	changesSeq: number;
+	changesInFlightKey: string | undefined;
+	prDiffSeq: number;
+	prDiffInFlightKey: string | undefined;
+	spinnerTimer: NodeJS.Timeout | undefined;
+	workingRefreshTimer: NodeJS.Timeout | undefined;
+	spinnerFrame: number;
+	workingSince: Map<ConversationId, number>;
+	closed: boolean;
+	exitAction: "quit" | "repl";
+	/** Resolves the promise that `runInteractiveTui` awaits. Set once the TUI starts. */
+	resolveDone: ((action: "quit" | "repl") => void) | undefined;
+}
+
+export function createTuiRuntime(): TuiRuntime {
+	return {
+		taskWatch: undefined,
+		registryWatch: undefined,
+		activePrWatch: undefined,
+		watchedPrKey: undefined,
+		watchSeq: 0,
+		activeRepoRunWatch: undefined,
+		watchedRepoRunId: undefined,
+		repoWatchSeq: 0,
+		refreshTimer: undefined,
+		detailTimer: undefined,
+		refreshInFlight: false,
+		refreshQueued: false,
+		detailSeq: 0,
+		detailInFlightKey: undefined,
+		detailQueued: false,
+		changesSeq: 0,
+		changesInFlightKey: undefined,
+		prDiffSeq: 0,
+		prDiffInFlightKey: undefined,
+		spinnerTimer: undefined,
+		workingRefreshTimer: undefined,
+		spinnerFrame: 0,
+		workingSince: new Map<ConversationId, number>(),
+		closed: false,
+		exitAction: "quit",
+		resolveDone: undefined,
 	};
 }

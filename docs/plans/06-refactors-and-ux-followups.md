@@ -74,16 +74,16 @@ Parallel work is safe only on different files. 6.1/6.2/6.7 all touch `src/tui/`,
 - [x] Step 1 (state store): all 84 UI state variables moved into `TuiState` in `src/tui/state.ts` (`createTuiState`). `src/tui/index.ts` uses `ui.<field>`. Done with a TypeScript-API codemod, so no behavior change. `npm run check` passes.
 - [x] Step 2 (key handlers): the `onKeypress` closure is now a ~140-line dispatcher. Handlers live in `src/tui/handlers/` (`prompts`, `modals`, `skills`, `models`, `global`, `events`, `agents`, `repos`, `repo-detail`, `table`, `detail`, `batch`, `pr-actions`). Each handler is `(ctx, str, key[, current]) => boolean`; `true` means the key was consumed. `TuiContext` (`handlers/context.ts`) carries `ui`, `options` and the helper closures. Done with a TypeScript-API codemod (no logic edits).
 - [x] Step 3 (tests): `test/tui-handlers.test.ts` drives handlers with a fake context and no TTY.
-- [ ] Step 4 (size): `src/tui/index.ts` is still ~2.7k lines (target < 800). Remaining big closures: `render` (~700), `submitPrompt` (~390), `refreshData` (~180), `editPendingApprovalInEditor` (~175), plus ~25 helper closures (open*/watch/refresh*). Plan: lift `finish` out of the promise executor, build `ctx` early with getters, then move `render` -> `src/tui/render.ts`, `submitPrompt` and `editPendingApprovalInEditor` -> `src/tui/handlers/`, and the helper groups (watches, refresh, openers) into `src/tui/controller/*.ts`. `render` reads `spinnerFrame` and `closed`, which other code assigns: expose them with getters or move `spinnerFrame` into `TuiState`.
+- [x] Step 4 (size): runtime handles (watches, timers, counters, `closed`) moved into `TuiRuntime` (`rt`) in `state.ts`. All helper closures moved into `src/tui/controller/{selectors,navigation,watches,refresh,render,actions}.ts` and `src/tui/handlers/submit-prompt.ts`. Each is `fn(ctx, ...args)`. `ctx` (`TuiContext`) is built once in `index.ts` with thin wrappers. `src/tui/index.ts` is now ~390 lines (lifecycle, ctx, dispatcher).
 - Note for Task 6.7: `:` is already a global key in the closure (`str === ":"`). Check what it does before adding the palette.
 
 ### Acceptance Criteria
-- [ ] Public exports of `src/tui.ts` and `src/tui/index.ts` unchanged.
-- [ ] `src/tui/index.ts` < 800 lines. (open, see Step 4)
+- [x] Public exports of `src/tui.ts` and `src/tui/index.ts` unchanged.
+- [x] `src/tui/index.ts` < 800 lines.
 - [x] Each handler file < 800 lines.
-- [ ] Hotkeys and help text unchanged (diff `?` help output before/after).
+- [x] Hotkeys and help text unchanged (diff `?` help output before/after).
 - [x] New handler tests pass without a TTY.
-- [ ] `npm run check` passes.
+- [x] `npm run check` passes.
 
 ---
 
