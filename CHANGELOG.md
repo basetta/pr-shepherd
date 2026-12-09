@@ -8,6 +8,13 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-09
+
+### Added
+
+- **skills:** Discover skills from Pi packages/extensions and enabled Claude plugins ([`b73757a`](https://github.com/basetta/pr-shepherd/commit/b73757a0843711fe6ae9f80fb1671d087cd60757))
+- **ux:** Surface sandbox status in doctor/status/TUI, tighten CLI flags, and avoid double startup open ([`090a77f`](https://github.com/basetta/pr-shepherd/commit/090a77fb40252d627618632c0bdf578ec01b63d0))
+
 ## [0.11.0] - 2026-12-09
 
 ### Added
@@ -206,7 +213,8 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 - Split monolithic test/shepherd.test.ts into domain-focused test files ([`07611d3`](https://github.com/basetta/pr-shepherd/commit/07611d3ea1bed693054b671aa37cafbcf5c16d30))
 - Initial Commit ([`90281de`](https://github.com/basetta/pr-shepherd/commit/90281de4b8f73bf498beb717f8d830bd77d0996d))
 
-[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/basetta/pr-shepherd/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/basetta/pr-shepherd/compare/v0.10.2...v0.11.0
 [0.10.2]: https://github.com/basetta/pr-shepherd/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/basetta/pr-shepherd/compare/v0.10.0...v0.10.1
