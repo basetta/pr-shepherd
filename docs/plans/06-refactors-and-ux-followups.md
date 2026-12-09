@@ -125,12 +125,18 @@ Both files (~956 lines each) implement findings lists, search/section jumping, a
 - Step B (dedup): add shared helpers in `src/shepherd/shared.ts` for: finding-answer wake-up, budget check, approval resolution. Both PR and repo-run paths call them.
 - Add a test that proves each shared helper is used by both paths (e.g. `overrideBranch` is honored in both).
 
+### Result
+- Step A (move, commit `e719a4d`): `PrShepherd` is a facade over a `ShepherdCore` object. Method bodies live in `src/shepherd/{lifecycle,settings,snapshots,approvals,pr-ops,pr-github,repo-run-ops}.ts` as `fn(core, ...args)`. Types and pure helpers live in `types.ts`, `activity.ts`, `transcript.ts`, `run-state.ts`. `src/shepherd.ts` re-exports the same names. Calls between public methods go through `core.self`, so overrides and mocks still work.
+- Step B (dedup): `src/shepherd/shared.ts` has `deliverHumanInput` (wake parked approval, else steer/follow-up), `assertWithinBudget`, `applyFindingAnswer`, and `buildFindingAnswerPromptHead`. `steerPr`/`steerRepoRun` and `answerFinding`/`answerRepoFinding` now use them. The PR path no longer keeps its own copy of the "wake parked approval" signal code.
+- Tests: `test/shepherd-shared.test.ts` (helpers) plus the existing `findings`, `shepherd` and `repo-agent` tests cover both paths.
+- Open: `snapshots.ts` (~750 lines) and `pr-ops.ts` (~740 lines) are over the 600-line module target. `getTuiSnapshot` alone is ~330 lines. Split them in a later pass.
+
 ### Acceptance Criteria
-- [ ] `PrShepherd` public API unchanged (method names, signatures, events).
-- [ ] `src/shepherd.ts` < 1000 lines.
-- [ ] Shared helpers have tests for the PR path and the repo-run path.
-- [ ] `test/shepherd.test.ts`, `repo-agent.test.ts`, `rebase-push.test.ts` pass with only import-path edits.
-- [ ] `npm run check` passes.
+- [x] `PrShepherd` public API unchanged (method names, signatures, events).
+- [x] `src/shepherd.ts` < 1000 lines.
+- [x] Shared helpers have tests for the PR path and the repo-run path.
+- [x] `test/shepherd.test.ts`, `repo-agent.test.ts`, `rebase-push.test.ts` pass with only import-path edits.
+- [x] `npm run check` passes.
 
 ---
 

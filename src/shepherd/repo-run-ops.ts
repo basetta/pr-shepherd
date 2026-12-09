@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { type ConversationWatch, LiveDoc, type ModelRef } from "@earendil-works/pi-durable";
+import type { ConversationWatch, ModelRef } from "@earendil-works/pi-durable";
 import { resolveRepoOverride } from "../config.ts";
 import { formatRepoRunMarkdown } from "../export.ts";
-import { BudgetExceededError, buildRepoRunInitialPrompt, checkBudgetExceeded } from "../extension.ts";
+import { buildRepoRunInitialPrompt } from "../extension.ts";
 import { inspectWorktreeChanges, type WorktreeChangesResult } from "../git.ts";
 import { type DiscoveredSkill, discoverSkills, loadSelectedSkills } from "../skills.ts";
 import {
@@ -18,7 +18,7 @@ import {
 } from "../state.ts";
 import { dismissParkedApprovalForConv } from "./approvals.ts";
 import type { ShepherdCore } from "./core.ts";
-import { getBudgetUsageSnapshot } from "./settings.ts";
+import { applyFindingAnswer, assertWithinBudget, buildFindingAnswerPromptHead, deliverHumanInput } from "./shared.ts";
 
 export async function resolveRepo(
 	core: ShepherdCore,
@@ -91,13 +91,8 @@ export async function startRepoRun(
 	const repo = await core.self.resolveRepo(repoIdentifier, context);
 	const ov = resolveRepoOverride(core.config.repoOverrides, repo.ownerRepo);
 
-	const activeBudget = core.budgetRef.current;
-	if (!options.ignoreBudget && activeBudget) {
-		const usage = await getBudgetUsageSnapshot(core, undefined, context);
-		const budgetCheck = checkBudgetExceeded(activeBudget, usage);
-		if (budgetCheck.exceeded) {
-			throw new BudgetExceededError(budgetCheck);
-		}
+	if (!options.ignoreBudget) {
+		await assertWithinBudget(core, undefined, context);
 	}
 
 	const requestedSkillNames = options.skills !== undefined ? [...options.skills] : [...(ov?.defaultSkills ?? [])];
@@ -337,24 +332,11 @@ export async function steerRepoRun(
 		}
 	}, context);
 
-	const woke = await dismissParkedApprovalForConv(
+	const mode = await deliverHumanInput(
 		core,
+		conv,
 		ref.conversationId,
-		`Human sent a new instruction:\n\n${prompt}`,
-		context,
-	);
-	if (woke) {
-		return { ref, mode: "woke_approval" };
-	}
-
-	const live = await core.harness.snapshot(LiveDoc, ref.conversationId, context);
-	const mode = live?.run ? "steer" : "followUp";
-	await conv.submit(
-		{
-			type: "input",
-			content: prompt,
-			whenBusy: "steer",
-		},
+		{ content: prompt, wakeNote: `Human sent a new instruction:\n\n${prompt}` },
 		context,
 	);
 	return { ref, mode };
@@ -378,62 +360,35 @@ export async function answerRepoFinding(
 	const nowMs = core.now();
 	const { findingInfo, otherOpen } = await conv.commit(async (tx) => {
 		const doc = await tx.doc(RepoRunDoc, ref.conversationId);
-		const target = doc.findings.find((f) => f.id === findingId);
-		if (!target) throw new Error(`Finding "${findingId}" not found on repo run ${ref.id}`);
-		target.userResponse = answer;
-		delete target.agentResponse;
+		const applied = applyFindingAnswer(
+			doc,
+			findingId,
+			answer,
+			`Finding "${findingId}" not found on repo run ${ref.id}`,
+		);
 		doc.status = "running";
 		doc.updatedAt = nowMs;
-		const others = doc.findings
-			.filter((f) => f.id !== target.id && f.status === "open")
-			.map((f) => ({ id: f.id, severity: f.severity, title: f.title, file: f.file, line: f.line }));
-		return {
-			findingInfo: {
-				id: target.id,
-				severity: target.severity,
-				title: target.title,
-				file: target.file,
-				line: target.line,
-			},
-			otherOpen: others,
-		};
+		return applied;
 	}, context);
 
-	const loc = findingInfo.file ? ` (${findingInfo.file}${findingInfo.line ? `:${findingInfo.line}` : ""})` : "";
-	const otherOpenBlock =
-		otherOpen.length > 0
-			? [
-					"",
-					"Other currently open findings on this repo run:",
-					...otherOpen.map((f) => {
-						const fLoc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
-						return `- ${f.id} [${f.severity}] "${f.title}"${fLoc}`;
-					}),
-				]
-			: [];
 	const prompt = [
-		`Human response submitted under finding ${findingInfo.id} [${findingInfo.severity}] "${findingInfo.title}"${loc}:`,
-		answer,
-		...otherOpenBlock,
+		...buildFindingAnswerPromptHead({
+			findingInfo,
+			answer,
+			otherOpen,
+			otherOpenHeading: "Other currently open findings on this repo run:",
+		}),
 		"",
 		"Start working on this response immediately:",
 		"- Update all affected findings via `record_repo_report` (including a concise, self-contained `agentResponse` on each addressed finding).",
 		"- If the human asks to implement or fix something in the repository, make the edits directly in the isolated worktree, verify with tests/checks, update `record_repo_report`, and call `create_github_pr` (approval-gated) when ready to open a PR.",
 	].join("\n");
 
-	const woke = await dismissParkedApprovalForConv(core, ref.conversationId, prompt, context);
-	if (woke) {
-		return { ref, findingId: findingInfo.id, delivery: "woke_approval" };
-	}
-
-	const live = await core.harness.snapshot(LiveDoc, ref.conversationId, context);
-	const delivery = live?.run ? "steer" : "followUp";
-	await conv.submit(
-		{
-			type: "input",
-			content: prompt,
-			whenBusy: "steer",
-		},
+	const delivery = await deliverHumanInput(
+		core,
+		conv,
+		ref.conversationId,
+		{ content: prompt, wakeNote: prompt },
 		context,
 	);
 	return { ref, findingId: findingInfo.id, delivery };

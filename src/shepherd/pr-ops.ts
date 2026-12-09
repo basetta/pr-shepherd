@@ -8,23 +8,21 @@ import {
 	type ModelRef,
 } from "@earendil-works/pi-durable";
 import { formatPrReviewMarkdown } from "../export.ts";
-import { BudgetExceededError, buildReviewPrompt, checkBudgetExceeded } from "../extension.ts";
+import { buildReviewPrompt } from "../extension.ts";
 import { openExternalUrl, type RebasePrResult } from "../git.ts";
 import {
 	type FindingStatus,
 	type MergeMethod,
-	PostReviewApproval,
 	type PrFinding,
 	type PrState,
 	PrStateDoc,
-	PushChangesApproval,
 	ShepherdRegistryDoc,
 	type TrackedPrRef,
 } from "../state.ts";
 import { resolvePrUrl } from "./activity.ts";
 import { dismissParkedApprovalForConv } from "./approvals.ts";
 import type { ShepherdCore } from "./core.ts";
-import { getBudgetUsageSnapshot } from "./settings.ts";
+import { applyFindingAnswer, assertWithinBudget, buildFindingAnswerPromptHead, deliverHumanInput } from "./shared.ts";
 import { extractAssistantText } from "./transcript.ts";
 
 export async function openPr(
@@ -105,18 +103,12 @@ export async function reviewPrNow(
 	options?: { readonly ignoreBudget?: boolean },
 ): Promise<TrackedPrRef> {
 	const ref = await core.self.resolvePr(identifier, context);
-	const activeBudget = core.budgetRef.current;
+	const _activeBudget = core.budgetRef.current;
 	if (options?.ignoreBudget) {
 		core.budgetOverrideConversations.add(ref.conversationId);
 	} else {
 		core.budgetOverrideConversations.delete(ref.conversationId);
-		if (activeBudget) {
-			const usage = await getBudgetUsageSnapshot(core, ref.conversationId, context);
-			const budgetCheck = checkBudgetExceeded(activeBudget, usage);
-			if (budgetCheck.exceeded) {
-				throw new BudgetExceededError(budgetCheck);
-			}
-		}
+		await assertWithinBudget(core, ref.conversationId, context);
 	}
 	const conv = await core.harness.conversation(ref.conversationId, context);
 	if (!conv) throw new Error(`Conversation ${ref.conversationId} not found for ${ref.key}`);
@@ -212,23 +204,13 @@ export async function steerPr(
 	const effectiveMessage = `${message}${openHint}`;
 
 	// If parked on a review/push approval gate, wake it immediately with the human's steering instruction.
-	const woke = await dismissParkedApprovalForConv(
+	const mode = await deliverHumanInput(
 		core,
+		conv,
 		ref.conversationId,
-		`Human steered this PR with new instructions (discard previous pending draft and act on this immediately):\n${effectiveMessage}`,
-		context,
-	);
-	if (woke) {
-		return { ref, mode: "woke_approval" };
-	}
-
-	const live = await core.harness.snapshot(LiveDoc, ref.conversationId, context);
-	const mode = live?.run ? "steer" : "followUp";
-	await conv.submit(
 		{
-			type: "input",
 			content: effectiveMessage,
-			whenBusy: "steer",
+			wakeNote: `Human steered this PR with new instructions (discard previous pending draft and act on this immediately):\n${effectiveMessage}`,
 		},
 		context,
 	);
@@ -663,41 +645,16 @@ export async function answerFinding(
 
 	const { findingInfo, otherOpen } = await conv.commit(async (tx) => {
 		const doc = await tx.doc(PrStateDoc, ref.conversationId);
-		const target = doc.findings.find((f) => f.id === findingId);
-		if (!target) throw new Error(`Finding "${findingId}" not found on ${ref.key}`);
-		target.userResponse = answer;
-		delete target.agentResponse;
-		const others = doc.findings
-			.filter((f) => f.id !== target.id && f.status === "open")
-			.map((f) => ({ id: f.id, severity: f.severity, title: f.title, file: f.file, line: f.line }));
-		return {
-			findingInfo: {
-				id: target.id,
-				severity: target.severity,
-				title: target.title,
-				file: target.file,
-				line: target.line,
-			},
-			otherOpen: others,
-		};
+		return applyFindingAnswer(doc, findingId, answer, `Finding "${findingId}" not found on ${ref.key}`);
 	}, context);
 
-	const loc = findingInfo.file ? ` (${findingInfo.file}${findingInfo.line ? `:${findingInfo.line}` : ""})` : "";
-	const otherOpenBlock =
-		otherOpen.length > 0
-			? [
-					"",
-					"Other currently open findings/questions on this PR:",
-					...otherOpen.map((f) => {
-						const fLoc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
-						return `- ${f.id} [${f.severity}] "${f.title}"${fLoc}`;
-					}),
-				]
-			: [];
 	const prompt = [
-		`Human response submitted under finding ${findingInfo.id} [${findingInfo.severity}] "${findingInfo.title}"${loc}:`,
-		answer,
-		...otherOpenBlock,
+		...buildFindingAnswerPromptHead({
+			findingInfo,
+			answer,
+			otherOpen,
+			otherOpenHeading: "Other currently open findings/questions on this PR:",
+		}),
 		"",
 		"Start working on this response immediately:",
 		"- Evaluate the human's response against ALL open findings/questions above — not only " +
@@ -711,30 +668,11 @@ export async function answerFinding(
 
 	// If post_github_review or push_pr_changes is currently parked on an approval gate for this PR,
 	// unpark it immediately with the human's answer so the agent starts working right away.
-	const approvals = await core.self.listPendingApprovals(context);
-	const parked = approvals.find((a) => a.conversationId === ref.conversationId);
-	if (parked) {
-		const signalToken = parked.kind === "push" ? PushChangesApproval : PostReviewApproval;
-		const sigResult = await core.harness.signal(
-			parked.taskId,
-			signalToken,
-			parked.signalKey,
-			{ allow: false, note: prompt },
-			context,
-		);
-		if (sigResult === "delivered") {
-			return { ref, findingId: findingInfo.id, delivery: "woke_approval" };
-		}
-	}
-
-	const live = await core.harness.snapshot(LiveDoc, ref.conversationId, context);
-	const delivery = live?.run ? "steer" : "followUp";
-	await conv.submit(
-		{
-			type: "input",
-			content: prompt,
-			whenBusy: "steer",
-		},
+	const delivery = await deliverHumanInput(
+		core,
+		conv,
+		ref.conversationId,
+		{ content: prompt, wakeNote: prompt },
 		context,
 	);
 	return { ref, findingId: findingInfo.id, delivery };
