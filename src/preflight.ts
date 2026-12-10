@@ -370,7 +370,8 @@ export async function runStartupPreflight(options: {
 					};
 				}
 			} catch (err) {
-				const msg = err instanceof Error ? err.message : String(err);
+				const cause = err instanceof Error ? err.cause : undefined;
+				const msg = cause instanceof Error ? cause.message : err instanceof Error ? err.message : String(err);
 				return {
 					id: "model-verify",
 					label: `AI model (${providerName})`,

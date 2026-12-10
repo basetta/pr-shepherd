@@ -1,11 +1,13 @@
 import type { Models, MutableModels } from "@earendil-works/pi-ai";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import type { ModelRef } from "@earendil-works/pi-durable";
+import { createEnvAuthContext } from "../pi-config-value.ts";
 import {
 	createPiCredentialStore,
 	type LoadedPiConfig,
 	loadPiCustomProviders,
 	type PiModelConfig,
+	type PiModelOverrideConfig,
 	type PiProviderConfig,
 	registerCustomProviders,
 	resolvePiAgentDir,
@@ -33,7 +35,15 @@ export function createConfiguredModels(options?: {
 }): { readonly models: MutableModels; readonly piConfig: LoadedPiConfig } {
 	const agentDir = options?.piAgentDir ?? resolvePiAgentDir(options?.env);
 	const credentials = createPiCredentialStore(agentDir);
-	const models = builtinModels(credentials ? { credentials } : undefined);
+	const authContext = options?.env ? createEnvAuthContext(options.env) : undefined;
+	const models = builtinModels(
+		credentials || authContext
+			? {
+					...(credentials ? { credentials } : {}),
+					...(authContext ? { authContext } : {}),
+				}
+			: undefined,
+	);
 	const basePiConfig = loadPiCustomProviders(models, {
 		agentDir,
 		env: options?.env,
@@ -41,7 +51,9 @@ export function createConfiguredModels(options?: {
 
 	const configProviders =
 		options?.extraProviders && Object.keys(options.extraProviders).length > 0
-			? registerCustomProviders(models, options.extraProviders, options.extraProvidersSource ?? "config.toml")
+			? registerCustomProviders(models, options.extraProviders, options.extraProvidersSource ?? "config.toml", {
+					env: options?.env,
+				})
 			: [];
 
 	const mergedLoadedProviders = [...new Set([...basePiConfig.loadedProviders, ...configProviders])];
@@ -94,7 +106,9 @@ export function detectModelFromEnv(
 	// Otherwise, if custom proxy providers were loaded from models.json, pick the first one.
 	if (piConfig && piConfig.loadedProviders.length > 0 && models) {
 		const firstProvider = piConfig.loadedProviders[0]!;
-		const firstModel = models.getModels(firstProvider)[0];
+		const preset = DEFAULT_PROVIDER_MODELS.find((entry) => entry.provider === firstProvider);
+		const presetModel = preset ? models.getModel(firstProvider, preset.modelId) : undefined;
+		const firstModel = presetModel ?? models.getModels(firstProvider)[0];
 		if (firstModel) {
 			return {
 				model: { provider: firstProvider, modelId: firstModel.id },
@@ -122,15 +136,9 @@ export function detectModelFromEnv(
 	};
 }
 
-export function normalizeProviderModel(entry: unknown): PiModelConfig | undefined {
-	if (typeof entry === "string" && entry.trim()) {
-		return { id: entry.trim() };
-	}
+function normalizeModelOverride(entry: unknown): PiModelOverrideConfig | undefined {
 	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
 	const obj = entry as Record<string, unknown>;
-	const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : undefined;
-	if (!id) return undefined;
-
 	const rawCost =
 		obj.cost && typeof obj.cost === "object" && !Array.isArray(obj.cost)
 			? (obj.cost as Record<string, unknown>)
@@ -166,15 +174,8 @@ export function normalizeProviderModel(entry: unknown): PiModelConfig | undefine
 		? obj.input.filter((v): v is "text" | "image" => v === "text" || v === "image")
 		: undefined;
 
-	return {
-		id,
+	const override: PiModelOverrideConfig = {
 		...(typeof obj.name === "string" && obj.name.trim() ? { name: obj.name.trim() } : {}),
-		...(typeof obj.api === "string" && obj.api.trim() ? { api: obj.api.trim() } : {}),
-		...(typeof obj.base_url === "string" && obj.base_url.trim()
-			? { baseUrl: obj.base_url.trim() }
-			: typeof obj.baseUrl === "string" && obj.baseUrl.trim()
-				? { baseUrl: obj.baseUrl.trim() }
-				: {}),
 		...(typeof obj.reasoning === "boolean" ? { reasoning: obj.reasoning } : {}),
 		...(rawInput && rawInput.length > 0 ? { input: rawInput } : {}),
 		...(typeof obj.context_window === "number" && obj.context_window > 0
@@ -196,6 +197,30 @@ export function normalizeProviderModel(entry: unknown): PiModelConfig | undefine
 		...(compat ? { compat } : {}),
 		...(cost ? { cost } : {}),
 	};
+
+	return Object.keys(override).length > 0 ? override : undefined;
+}
+
+export function normalizeProviderModel(entry: unknown): PiModelConfig | undefined {
+	if (typeof entry === "string" && entry.trim()) {
+		return { id: entry.trim() };
+	}
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
+	const obj = entry as Record<string, unknown>;
+	const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : undefined;
+	if (!id) return undefined;
+
+	const base = normalizeModelOverride(obj) ?? {};
+	return {
+		...base,
+		id,
+		...(typeof obj.api === "string" && obj.api.trim() ? { api: obj.api.trim() } : {}),
+		...(typeof obj.base_url === "string" && obj.base_url.trim()
+			? { baseUrl: obj.base_url.trim() }
+			: typeof obj.baseUrl === "string" && obj.baseUrl.trim()
+				? { baseUrl: obj.baseUrl.trim() }
+				: {}),
+	};
 }
 
 export function normalizeProvidersTable(rawProviders: unknown): Record<string, PiProviderConfig> | undefined {
@@ -207,8 +232,8 @@ export function normalizeProvidersTable(rawProviders: unknown): Record<string, P
 		const obj = val as Record<string, unknown>;
 		const rawModels = Array.isArray(obj.models) ? obj.models : [];
 		const models = rawModels.map(normalizeProviderModel).filter((m): m is PiModelConfig => Boolean(m));
-		if (models.length === 0) continue;
 
+		const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : undefined;
 		const baseUrl =
 			typeof obj.base_url === "string" && obj.base_url.trim()
 				? obj.base_url.trim()
@@ -232,18 +257,51 @@ export function normalizeProvidersTable(rawProviders: unknown): Record<string, P
 						),
 					)
 				: undefined;
+		const authHeader =
+			typeof obj.auth_header === "boolean"
+				? obj.auth_header
+				: typeof obj.authHeader === "boolean"
+					? obj.authHeader
+					: undefined;
 		const compat =
 			obj.compat && typeof obj.compat === "object" && !Array.isArray(obj.compat)
 				? (obj.compat as Record<string, unknown>)
 				: undefined;
+		const rawModelOverrides =
+			obj.model_overrides && typeof obj.model_overrides === "object" && !Array.isArray(obj.model_overrides)
+				? (obj.model_overrides as Record<string, unknown>)
+				: obj.modelOverrides && typeof obj.modelOverrides === "object" && !Array.isArray(obj.modelOverrides)
+					? (obj.modelOverrides as Record<string, unknown>)
+					: undefined;
+		const modelOverrides = rawModelOverrides
+			? Object.fromEntries(
+					Object.entries(rawModelOverrides)
+						.map(([id, entry]) => [id, normalizeModelOverride(entry)] as const)
+						.filter((pair): pair is [string, PiModelOverrideConfig] => Boolean(pair[1])),
+				)
+			: undefined;
+
+		const hasOverride = Boolean(
+			name ||
+				baseUrl ||
+				apiKey ||
+				(headers && Object.keys(headers).length > 0) ||
+				authHeader !== undefined ||
+				compat ||
+				(modelOverrides && Object.keys(modelOverrides).length > 0),
+		);
+		if (models.length === 0 && !hasOverride) continue;
 
 		result[providerId] = {
+			...(name ? { name } : {}),
 			...(baseUrl ? { baseUrl } : {}),
 			...(apiKey ? { apiKey } : {}),
 			...(api ? { api } : {}),
 			...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+			...(authHeader !== undefined ? { authHeader } : {}),
 			...(compat ? { compat } : {}),
-			models,
+			...(models.length > 0 ? { models } : {}),
+			...(modelOverrides && Object.keys(modelOverrides).length > 0 ? { modelOverrides } : {}),
 		};
 	}
 

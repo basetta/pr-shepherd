@@ -28,6 +28,7 @@ import {
 } from "../src/extension.ts";
 import type { GitHubAdapter } from "../src/git.ts";
 import { envReferenceName } from "../src/pi-models.ts";
+import { runStartupPreflight } from "../src/preflight.ts";
 import { PrShepherd } from "../src/shepherd.ts";
 import { createTempGitRepo, execFileAsync, waitUntil } from "./helpers.ts";
 
@@ -1001,8 +1002,10 @@ test("CLI flag normalization supports --flag=value and rejects unknown or malfor
 
 // Built with join() so the linter does not flag the pi-style brace reference.
 const BRACED_REF = ["$", "{PROXY_KEY}"].join("");
+const BRACED_TAG = ["$", "{TAG}"].join("");
+const BRACED_MISSING = ["$", "{MISSING_HDR}"].join("");
 
-test("Pi models.json apiKey accepts $NAME, braces, a bare env name, and a literal key", async () => {
+test("Pi models.json apiKey resolves $NAME, braces, bare env, literals, escapes, !command, and rejects unset env refs", async () => {
 	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-pi-apikey-"));
 	try {
 		const provider = (apiKey: string) => ({
@@ -1017,26 +1020,221 @@ test("Pi models.json apiKey accepts $NAME, braces, a bare env name, and a litera
 				providers: {
 					dollar: provider("$PROXY_KEY"),
 					braces: provider(BRACED_REF),
+					embedded: provider(`tok-$PROXY_KEY-${BRACED_TAG}`),
 					bare: provider("PROXY_KEY"),
+					bareUnset: provider("ollama"),
 					literal: provider("sk-literal-value"),
+					escapedDollar: provider("$$LITERAL_KEY"),
+					escapedBang: provider("$!not-a-command"),
+					cmd: provider("!printf cmd-secret-key"),
+					cmdFail: provider("!exit 1"),
 					unset: provider("$MISSING_KEY"),
 				},
 			}),
 		);
-		// Credential lookup reads the real process environment.
-		process.env.PROXY_KEY = "from-env";
-		const { models } = createConfiguredModels({ piAgentDir: tmpDir, env: {} });
+		const { models } = createConfiguredModels({
+			piAgentDir: tmpDir,
+			env: { PROXY_KEY: "from-env", TAG: "prod" },
+		});
 		assert.equal((await models.getAuth("dollar"))?.auth.apiKey, "from-env");
 		assert.equal((await models.getAuth("braces"))?.auth.apiKey, "from-env");
+		assert.equal((await models.getAuth("embedded"))?.auth.apiKey, "tok-from-env-prod");
 		assert.equal((await models.getAuth("bare"))?.auth.apiKey, "from-env");
+		assert.equal((await models.getAuth("bareUnset"))?.auth.apiKey, "ollama");
 		assert.equal((await models.getAuth("literal"))?.auth.apiKey, "sk-literal-value");
-		assert.equal((await models.getAuth("unset"))?.auth.apiKey, "$MISSING_KEY", "unresolved references stay literal");
+		assert.equal((await models.getAuth("escapedDollar"))?.auth.apiKey, "$LITERAL_KEY");
+		assert.equal((await models.getAuth("escapedBang"))?.auth.apiKey, "!not-a-command");
+		assert.equal((await models.getAuth("cmd"))?.auth.apiKey, "cmd-secret-key");
+
+		await assert.rejects(
+			() => models.getAuth("unset"),
+			(err: unknown) => {
+				assert.ok(err instanceof Error);
+				const cause = err.cause instanceof Error ? err.cause.message : "";
+				assert.match(cause, /MISSING_KEY/);
+				return true;
+			},
+		);
+		await assert.rejects(
+			() => models.getAuth("cmdFail"),
+			(err: unknown) => {
+				assert.ok(err instanceof Error);
+				const cause = err.cause instanceof Error ? err.cause.message : "";
+				assert.match(cause, /shell command: exit 1/);
+				return true;
+			},
+		);
+
+		// checkAuth() and getAvailable() skip unset env providers cleanly without crashing or running commands.
+		assert.equal(await models.checkAuth("unset"), undefined);
+		assert.ok(await models.checkAuth("dollar"));
+		assert.ok(await models.checkAuth("cmdFail"));
+		const available = await models.getAvailable();
+		assert.ok(available.some((m) => m.provider === "dollar"));
+		assert.ok(!available.some((m) => m.provider === "unset"));
+
 		assert.equal(envReferenceName("$A_1"), "A_1");
 		assert.equal(envReferenceName(["$", "{A_1}"].join("")), "A_1");
 		assert.equal(envReferenceName("$1BAD"), "$1BAD");
 		assert.equal(envReferenceName("plain"), "plain");
 	} finally {
-		delete process.env.PROXY_KEY;
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("Pi models.json resolves provider/model headers, authHeader, built-in overrides, and isolates options.env", async () => {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-pi-overrides-"));
+	const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+	try {
+		process.env.ANTHROPIC_API_KEY = "host-process-env-key";
+		await fs.writeFile(
+			path.join(tmpDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					anthropic: {
+						baseUrl: "https://proxy.example.com/anthropic",
+						apiKey: "$CUSTOM_ANTHROPIC_KEY",
+						authHeader: true,
+						headers: {
+							"X-Team": `team-${BRACED_TAG}`,
+							"X-Cmd": "!printf from-cmd",
+							"X-Literal": "$$100",
+						},
+						compat: {
+							supportsEagerToolInputStreaming: false,
+						},
+						modelOverrides: {
+							"claude-sonnet-5-5": {
+								name: "Sonnet via Proxy",
+								contextWindow: 500_000,
+								headers: {
+									"X-Model-Token": "Bearer $MODEL_TOKEN",
+								},
+							},
+						},
+					},
+					"broken-hdr": {
+						baseUrl: "https://proxy.example.com/broken",
+						apiKey: "literal-key",
+						api: "anthropic-messages",
+						models: [
+							{
+								id: "m",
+								headers: { "X-Missing": BRACED_MISSING },
+							},
+						],
+					},
+				},
+			}),
+		);
+
+		const { models, piConfig } = createConfiguredModels({
+			piAgentDir: tmpDir,
+			env: {
+				CUSTOM_ANTHROPIC_KEY: "proxy-secret",
+				TAG: "platform",
+				MODEL_TOKEN: "model-tok",
+			},
+		});
+
+		assert.ok(piConfig.loadedProviders.includes("anthropic"));
+		const sonnet = models.getModel("anthropic", "claude-sonnet-5-5");
+		assert.ok(sonnet, "built-in anthropic model preserved without requiring models array");
+		assert.equal(sonnet.baseUrl, "https://proxy.example.com/anthropic");
+		assert.equal(sonnet.name, "Sonnet via Proxy");
+		assert.equal(sonnet.contextWindow, 500_000);
+		assert.equal((sonnet.compat as Record<string, unknown> | undefined)?.supportsEagerToolInputStreaming, false);
+
+		const auth = await models.getAuth(sonnet);
+		assert.ok(auth);
+		assert.equal(auth.auth.apiKey, "proxy-secret");
+		assert.equal(auth.auth.headers?.Authorization, "Bearer proxy-secret");
+		assert.equal(auth.auth.headers?.["X-Team"], "team-platform");
+		assert.equal(auth.auth.headers?.["X-Cmd"], "from-cmd");
+		assert.equal(auth.auth.headers?.["X-Literal"], "$100");
+		assert.equal(auth.auth.headers?.["X-Model-Token"], "Bearer model-tok");
+
+		// Model header with unset env var throws clear error on getAuth(model).
+		const brokenModel = models.getModel("broken-hdr", "m")!;
+		await assert.rejects(
+			() => models.getAuth(brokenModel),
+			(err: unknown) => {
+				assert.ok(err instanceof Error);
+				const cause = err.cause instanceof Error ? err.cause.message : "";
+				assert.match(cause, /MISSING_HDR/);
+				return true;
+			},
+		);
+
+		// options.env isolates builtinModels() from global process.env.
+		const isolatedDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-env-iso-"));
+		try {
+			const { models: emptyEnvModels } = createConfiguredModels({ piAgentDir: isolatedDir, env: {} });
+			assert.equal(await emptyEnvModels.getAuth("anthropic"), undefined, "empty options.env does not leak process.env");
+
+			const { models: explicitEnvModels } = createConfiguredModels({
+				piAgentDir: isolatedDir,
+				env: { ANTHROPIC_API_KEY: "from-options-env" },
+			});
+			assert.equal((await explicitEnvModels.getAuth("anthropic"))?.auth.apiKey, "from-options-env");
+		} finally {
+			await fs.rm(isolatedDir, { recursive: true, force: true });
+		}
+
+		// config.toml [providers.anthropic] override without models array also applies.
+		const cfgDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr-shepherd-toml-override-"));
+		try {
+			const cfgPath = path.join(cfgDir, "config.toml");
+			await fs.writeFile(
+				cfgPath,
+				[
+					"[providers.anthropic]",
+					'base_url = "https://toml-proxy.example.com/v1"',
+					'api_key = "$TOML_PROXY_KEY"',
+					"auth_header = true",
+					"[providers.anthropic.headers]",
+					'X-Env = "$TOML_ENV"',
+					'[providers.anthropic.model_overrides."claude-sonnet-5-5"]',
+					'name = "TOML Sonnet"',
+				].join("\n"),
+			);
+			const parsed = loadConfigFile({ configPath: cfgPath });
+			const { models: tomlModels } = createConfiguredModels({
+				piAgentDir: cfgDir,
+				env: { TOML_PROXY_KEY: "toml-secret", TOML_ENV: "staging" },
+				extraProviders: parsed.data.providers,
+			});
+			const tomlSonnet = tomlModels.getModel("anthropic", "claude-sonnet-5-5")!;
+			assert.equal(tomlSonnet.baseUrl, "https://toml-proxy.example.com/v1");
+			assert.equal(tomlSonnet.name, "TOML Sonnet");
+			const tomlAuth = await tomlModels.getAuth(tomlSonnet);
+			assert.equal(tomlAuth?.auth.apiKey, "toml-secret");
+			assert.equal(tomlAuth?.auth.headers?.Authorization, "Bearer toml-secret");
+			assert.equal(tomlAuth?.auth.headers?.["X-Env"], "staging");
+
+			// Preflight surfaces the underlying missing env var name in its error detail.
+			const { models: missingModels } = createConfiguredModels({
+				piAgentDir: cfgDir,
+				env: {},
+				extraProviders: parsed.data.providers,
+			});
+			const report = await runStartupPreflight({
+				repos: [],
+				modelConfigured: true,
+				modelRef: { provider: "anthropic", modelId: "claude-sonnet-5-5" },
+				models: missingModels,
+				runner: async () => ({ stdout: "ok\n", stderr: "", exitCode: 0 }),
+				pathExists: async () => true,
+			});
+			const verifyCheck = report.checks.find((c) => c.id === "model-verify");
+			assert.equal(verifyCheck?.status, "fail");
+			assert.match(verifyCheck?.detail ?? "", /TOML_PROXY_KEY/);
+		} finally {
+			await fs.rm(cfgDir, { recursive: true, force: true });
+		}
+	} finally {
+		if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+		else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
 });

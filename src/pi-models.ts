@@ -3,43 +3,43 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type {
+	AnyModel,
 	Api,
 	AuthOperationOptions,
+	AuthResult,
 	Credential,
 	CredentialInfo,
 	CredentialStore,
 	Model,
 	ModelThinkingLevel,
 	MutableModels,
+	Provider,
+	ProviderAuth,
 	ProviderStreams,
 	ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
-import { createProvider } from "@earendil-works/pi-ai";
+import { createProvider, isModelType, ModelsError } from "@earendil-works/pi-ai";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
 import { googleGenerativeAIApi } from "@earendil-works/pi-ai/api/google-generative-ai.lazy";
 import { mistralConversationsApi } from "@earendil-works/pi-ai/api/mistral-conversations.lazy";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import type { ModelRef } from "@earendil-works/pi-durable";
+import {
+	type EnvLookup,
+	getConfigValueEnvVarNames,
+	isCommandConfigValue,
+	mergeHeadersCaseInsensitive,
+	resolveConfigValueOrThrow,
+	resolveHeadersOrThrow,
+} from "./pi-config-value.ts";
 
 interface PiModelsFile {
 	providers?: Record<string, PiProviderConfig>;
 }
 
-export interface PiProviderConfig {
-	baseUrl?: string;
-	apiKey?: string;
-	api?: string;
-	headers?: Record<string, string>;
-	compat?: Record<string, unknown>;
-	models?: PiModelConfig[];
-}
-
-export interface PiModelConfig {
-	id: string;
+export interface PiModelOverrideConfig {
 	name?: string;
-	api?: string;
-	baseUrl?: string;
 	reasoning?: boolean;
 	input?: ("text" | "image")[];
 	contextWindow?: number;
@@ -54,6 +54,24 @@ export interface PiModelConfig {
 		cacheRead?: number;
 		cacheWrite?: number;
 	};
+}
+
+export interface PiProviderConfig {
+	name?: string;
+	baseUrl?: string;
+	apiKey?: string;
+	api?: string;
+	headers?: Record<string, string>;
+	authHeader?: boolean;
+	compat?: Record<string, unknown>;
+	models?: PiModelConfig[];
+	modelOverrides?: Record<string, PiModelOverrideConfig>;
+}
+
+export interface PiModelConfig extends PiModelOverrideConfig {
+	id: string;
+	api?: string;
+	baseUrl?: string;
 }
 
 interface PiSettingsFile {
@@ -188,15 +206,563 @@ export function envReferenceName(configured: string): string {
 	return match?.[1] ?? configured;
 }
 
+export interface RegisterProvidersOptions {
+	readonly env?: NodeJS.ProcessEnv;
+}
+
+interface ModelHeadersState {
+	readonly headersByModel: Map<string, Record<string, string>>;
+	env?: NodeJS.ProcessEnv;
+}
+
+const MODEL_HEADERS_STATE = new WeakMap<MutableModels, ModelHeadersState>();
+
+const NESTED_COMPAT_KEYS = [
+	"openRouterRouting",
+	"vercelGatewayRouting",
+	"chatTemplateKwargs",
+	"chatTemplateArgs",
+] as const;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function mergeCompat(
+	baseCompat: Record<string, unknown> | undefined,
+	overrideCompat: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+	if (!baseCompat && !overrideCompat) return undefined;
+	const merged: Record<string, unknown> = {
+		...(baseCompat ?? {}),
+		...(overrideCompat ?? {}),
+	};
+	for (const key of NESTED_COMPAT_KEYS) {
+		const baseNested = baseCompat?.[key];
+		const overrideNested = overrideCompat?.[key];
+		if (isPlainRecord(baseNested) && isPlainRecord(overrideNested)) {
+			merged[key] = { ...baseNested, ...overrideNested };
+		}
+	}
+	return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function nonEmptyEnvValue(
+	env: NodeJS.ProcessEnv | Record<string, string> | undefined,
+	name: string,
+): string | undefined {
+	const value = env?.[name];
+	return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+function combineCommandEnv(
+	...envs: (NodeJS.ProcessEnv | Record<string, string> | undefined)[]
+): NodeJS.ProcessEnv | undefined {
+	const defined = envs.filter((entry): entry is NodeJS.ProcessEnv | Record<string, string> => entry !== undefined);
+	if (defined.length === 0) return undefined;
+	return Object.assign({}, ...defined) as NodeJS.ProcessEnv;
+}
+
+function getOrInstallModelHeadersState(models: MutableModels, env?: NodeJS.ProcessEnv): ModelHeadersState {
+	const existing = MODEL_HEADERS_STATE.get(models);
+	if (existing) {
+		if (env !== undefined) existing.env = env;
+		return existing;
+	}
+
+	const state: ModelHeadersState = {
+		headersByModel: new Map(),
+		env,
+	};
+	MODEL_HEADERS_STATE.set(models, state);
+
+	type GetAuthOverrides = Parameters<MutableModels["getAuth"]>[1];
+	const originalGetAuth = models.getAuth.bind(models) as (
+		providerOrModel: string | AnyModel,
+		overrides?: GetAuthOverrides,
+	) => Promise<AuthResult | undefined>;
+
+	models.getAuth = (async (
+		providerOrModel: string | AnyModel,
+		overrides?: GetAuthOverrides,
+	): Promise<AuthResult | undefined> => {
+		const result = await originalGetAuth(providerOrModel, overrides);
+		if (!result || typeof providerOrModel === "string") return result;
+
+		const rawHeaders = state.headersByModel.get(`${providerOrModel.provider}\0${providerOrModel.id}`);
+		if (!rawHeaders) return result;
+
+		const lookupEnv: EnvLookup = async (name) =>
+			nonEmptyEnvValue(overrides?.env, name) ??
+			nonEmptyEnvValue(result.env, name) ??
+			nonEmptyEnvValue(state.env ?? process.env, name);
+		const commandEnv = combineCommandEnv(state.env, result.env, overrides?.env);
+
+		try {
+			const resolvedHeaders = await resolveHeadersOrThrow(
+				rawHeaders,
+				`model "${providerOrModel.provider}/${providerOrModel.id}"`,
+				lookupEnv,
+				overrides?.signal,
+				commandEnv,
+			);
+			return {
+				...result,
+				auth: {
+					...result.auth,
+					headers: mergeHeadersCaseInsensitive(result.auth.headers, resolvedHeaders),
+				},
+			};
+		} catch (error) {
+			if (overrides?.signal?.aborted) throw error;
+			throw new ModelsError(
+				"auth",
+				`Header resolution failed for model ${providerOrModel.provider}/${providerOrModel.id}`,
+				{
+					cause: error,
+				},
+			);
+		}
+	}) as MutableModels["getAuth"];
+
+	return state;
+}
+
+function recordModelHeaders(
+	state: ModelHeadersState,
+	providerId: string,
+	modelId: string,
+	...headerMaps: (Record<string, string> | undefined)[]
+): void {
+	const merged = mergeHeadersCaseInsensitive(...headerMaps) as Record<string, string> | undefined;
+	const key = `${providerId}\0${modelId}`;
+	if (merged && Object.keys(merged).length > 0) {
+		state.headersByModel.set(key, merged);
+	}
+}
+
+async function applyProviderHeadersAndAuthHeader(
+	result: AuthResult,
+	providerId: string,
+	cfg: PiProviderConfig,
+	lookupEnv: EnvLookup,
+	signal: AbortSignal | undefined,
+	commandEnv: NodeJS.ProcessEnv | undefined,
+): Promise<AuthResult> {
+	const resolvedHeaders = await resolveHeadersOrThrow(
+		cfg.headers,
+		`provider "${providerId}"`,
+		lookupEnv,
+		signal,
+		commandEnv,
+	);
+	let headers = mergeHeadersCaseInsensitive(result.auth.headers, resolvedHeaders);
+	if (cfg.authHeader === true) {
+		const apiKey = result.auth.apiKey;
+		if (!apiKey) {
+			throw new Error(`Provider "${providerId}" has authHeader enabled, which requires a resolved API key`);
+		}
+		headers = mergeHeadersCaseInsensitive(headers, { Authorization: `Bearer ${apiKey}` });
+	}
+	return {
+		...result,
+		auth: {
+			...result.auth,
+			...(headers ? { headers } : {}),
+		},
+	};
+}
+
+function composeProviderAuth(
+	providerId: string,
+	cfg: PiProviderConfig,
+	sourceLabel: string,
+	base: Provider | undefined,
+	env: NodeJS.ProcessEnv | undefined,
+): ProviderAuth {
+	const configuredApiKey = cfg.apiKey?.trim() || undefined;
+	const inheritedApiKey = base?.auth.apiKey;
+	const inheritedOAuth = base?.auth.oauth;
+
+	const apiKeyAuth: ProviderAuth["apiKey"] = {
+		name: inheritedApiKey?.name ?? `${providerId} API key`,
+		login:
+			inheritedApiKey?.login ??
+			(async (interaction) => {
+				interaction.signal.throwIfAborted();
+				const key = await interaction.prompt({ type: "secret", message: `Enter ${providerId} API key` });
+				return { type: "api_key", key };
+			}),
+		check: async ({ ctx, credential, signal }) => {
+			signal.throwIfAborted();
+			if (credential) {
+				if (inheritedApiKey?.check) {
+					return inheritedApiKey.check({ ctx, credential, signal });
+				}
+				if (credential.key) {
+					return { type: "api_key", source: "stored credential" };
+				}
+				if (inheritedApiKey) {
+					const resolved = await inheritedApiKey.resolve({ ctx, credential, signal });
+					return resolved ? { type: "api_key", source: resolved.source } : undefined;
+				}
+				return undefined;
+			}
+			if (configuredApiKey) {
+				if (isCommandConfigValue(configuredApiKey)) {
+					return { type: "api_key", source: "configured API key" };
+				}
+				const envVars = getConfigValueEnvVarNames(configuredApiKey);
+				if (envVars.length > 0) {
+					for (const name of envVars) {
+						const value = await ctx.env(name);
+						signal.throwIfAborted();
+						if (!value) return undefined;
+					}
+					return {
+						type: "api_key",
+						source: envVars.length === 1 ? `env:${envVars[0]}` : "configured API key",
+					};
+				}
+				return { type: "api_key", source: sourceLabel };
+			}
+			if (inheritedApiKey) {
+				if (inheritedApiKey.check) {
+					return inheritedApiKey.check({ ctx, credential, signal });
+				}
+				const resolved = await inheritedApiKey.resolve({ ctx, credential, signal });
+				return resolved ? { type: "api_key", source: resolved.source } : undefined;
+			}
+			return { type: "api_key", source: `${sourceLabel} (keyless)` };
+		},
+		resolve: async ({ ctx, credential, signal }) => {
+			signal.throwIfAborted();
+			const lookupEnv: EnvLookup = async (name) => nonEmptyEnvValue(credential?.env, name) ?? (await ctx.env(name));
+			const commandEnv = combineCommandEnv(env, credential?.env);
+
+			let resolution: AuthResult | undefined;
+			if (credential) {
+				if (inheritedApiKey) {
+					resolution = await inheritedApiKey.resolve({ ctx, credential, signal });
+				} else if (credential.key) {
+					resolution = {
+						auth: { apiKey: credential.key },
+						...(credential.env ? { env: credential.env } : {}),
+						source: "stored credential",
+					};
+				}
+			} else if (configuredApiKey) {
+				const resolved = await resolveConfigValueOrThrow(
+					configuredApiKey,
+					`API key for provider "${providerId}"`,
+					lookupEnv,
+					signal,
+					{
+						allowBareEnvName: true,
+						literalSource: sourceLabel,
+						commandEnv,
+					},
+				);
+				if (inheritedApiKey) {
+					const inherited = await inheritedApiKey.resolve({
+						ctx,
+						credential: { type: "api_key", key: resolved.value },
+						signal,
+					});
+					resolution = inherited
+						? { ...inherited, source: resolved.source }
+						: { auth: { apiKey: resolved.value }, source: resolved.source };
+				} else {
+					resolution = { auth: { apiKey: resolved.value }, source: resolved.source };
+				}
+			} else if (inheritedApiKey) {
+				resolution = await inheritedApiKey.resolve({ ctx, credential, signal });
+			} else {
+				resolution = { auth: { apiKey: "dummy" }, source: `${sourceLabel} (keyless)` };
+			}
+
+			if (!resolution) return undefined;
+
+			const headerLookupEnv: EnvLookup = async (name) =>
+				nonEmptyEnvValue(resolution.env, name) ?? nonEmptyEnvValue(credential?.env, name) ?? (await ctx.env(name));
+			const headerCommandEnv = combineCommandEnv(commandEnv, resolution.env);
+
+			return applyProviderHeadersAndAuthHeader(resolution, providerId, cfg, headerLookupEnv, signal, headerCommandEnv);
+		},
+	};
+
+	const oauthAuth: ProviderAuth["oauth"] =
+		inheritedOAuth && (cfg.headers || cfg.authHeader === true)
+			? {
+					...inheritedOAuth,
+					toAuth: async (credential) => {
+						const baseAuth = await inheritedOAuth.toAuth(credential);
+						const lookupEnv: EnvLookup = async (name) => nonEmptyEnvValue(env ?? process.env, name);
+						const wrapped = await applyProviderHeadersAndAuthHeader(
+							{ auth: baseAuth, source: "OAuth" },
+							providerId,
+							cfg,
+							lookupEnv,
+							undefined,
+							env,
+						);
+						return wrapped.auth;
+					},
+				}
+			: inheritedOAuth;
+
+	return {
+		apiKey: apiKeyAuth,
+		...(oauthAuth ? { oauth: oauthAuth } : {}),
+	};
+}
+
+function buildChatModel(
+	providerId: string,
+	cfg: PiProviderConfig,
+	m: PiModelConfig,
+	models: MutableModels,
+	fallback?: Model<Api>,
+	fallbackBaseUrl?: string,
+): Model<Api> {
+	const apiName = (m.api ?? cfg.api ?? fallback?.api ?? "openai-completions") as Api;
+	const modelCompat = mergeCompat(m.compat, m.maxTokensField ? { maxTokensField: m.maxTokensField } : undefined);
+	const mergedCompat = mergeCompat(
+		mergeCompat(fallback?.compat as Record<string, unknown> | undefined, cfg.compat),
+		modelCompat,
+	);
+
+	const explicitCost = m.cost;
+	const hasExplicitCost =
+		explicitCost !== undefined &&
+		((explicitCost.input ?? 0) > 0 ||
+			(explicitCost.output ?? 0) > 0 ||
+			(explicitCost.cacheRead ?? 0) > 0 ||
+			(explicitCost.cacheWrite ?? 0) > 0);
+	const resolvedCost = hasExplicitCost
+		? {
+				input: explicitCost?.input ?? fallback?.cost.input ?? 0,
+				output: explicitCost?.output ?? fallback?.cost.output ?? 0,
+				cacheRead: explicitCost?.cacheRead ?? fallback?.cost.cacheRead ?? 0,
+				cacheWrite: explicitCost?.cacheWrite ?? fallback?.cost.cacheWrite ?? 0,
+			}
+		: (fallback?.cost ?? inferModelPricing(m.id, models));
+
+	const thinkingLevelMap = m.thinkingLevelMap ?? fallback?.thinkingLevelMap;
+
+	return {
+		...(fallback ?? {}),
+		id: m.id,
+		name: m.name ?? fallback?.name ?? m.id,
+		api: apiName,
+		provider: providerId,
+		baseUrl: m.baseUrl ?? cfg.baseUrl ?? fallback?.baseUrl ?? fallbackBaseUrl ?? "",
+		reasoning: m.reasoning ?? fallback?.reasoning ?? false,
+		input: m.input ?? fallback?.input ?? ["text"],
+		contextWindow: m.contextWindow ?? fallback?.contextWindow ?? 200_000,
+		maxTokens: m.maxTokens ?? fallback?.maxTokens ?? 16_384,
+		cost: resolvedCost,
+		headers: undefined,
+		...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+		...(mergedCompat ? { compat: mergedCompat as Model<Api>["compat"] } : {}),
+	};
+}
+
+function applyModelOverride(model: Model<Api>, override: PiModelOverrideConfig): Model<Api> {
+	const overrideCompat = mergeCompat(
+		override.compat,
+		override.maxTokensField ? { maxTokensField: override.maxTokensField } : undefined,
+	);
+	const mergedCompat = mergeCompat(model.compat as Record<string, unknown> | undefined, overrideCompat);
+	const cost = override.cost
+		? {
+				...model.cost,
+				...(override.cost.input !== undefined ? { input: override.cost.input } : {}),
+				...(override.cost.output !== undefined ? { output: override.cost.output } : {}),
+				...(override.cost.cacheRead !== undefined ? { cacheRead: override.cost.cacheRead } : {}),
+				...(override.cost.cacheWrite !== undefined ? { cacheWrite: override.cost.cacheWrite } : {}),
+			}
+		: model.cost;
+
+	return {
+		...model,
+		...(override.name !== undefined ? { name: override.name } : {}),
+		...(override.reasoning !== undefined ? { reasoning: override.reasoning } : {}),
+		...(override.thinkingLevelMap !== undefined ? { thinkingLevelMap: override.thinkingLevelMap } : {}),
+		...(override.input !== undefined ? { input: override.input } : {}),
+		...(override.contextWindow !== undefined ? { contextWindow: override.contextWindow } : {}),
+		...(override.maxTokens !== undefined ? { maxTokens: override.maxTokens } : {}),
+		cost,
+		...(mergedCompat ? { compat: mergedCompat as Model<Api>["compat"] } : {}),
+	};
+}
+
+function hasProviderOverrideConfig(cfg: PiProviderConfig): boolean {
+	return Boolean(
+		cfg.name !== undefined ||
+			cfg.baseUrl !== undefined ||
+			cfg.apiKey !== undefined ||
+			cfg.headers !== undefined ||
+			cfg.authHeader !== undefined ||
+			cfg.compat !== undefined ||
+			(Array.isArray(cfg.models) && cfg.models.length > 0) ||
+			(cfg.modelOverrides && Object.keys(cfg.modelOverrides).length > 0),
+	);
+}
+
+function composeOverriddenProvider(
+	base: Provider,
+	cfg: PiProviderConfig,
+	models: MutableModels,
+	sourceLabel: string,
+	headersState: ModelHeadersState,
+	env: NodeJS.ProcessEnv | undefined,
+): Provider {
+	const extraApiMap: Partial<Record<Api, ProviderStreams>> = {};
+	const baseChatApis = new Set(base.getModels().map((m) => m.api));
+
+	for (const m of cfg.models ?? []) {
+		if (!m?.id) continue;
+		const apiName = (m.api ?? cfg.api ?? base.getModels()[0]?.api ?? "openai-completions") as Api;
+		if (!baseChatApis.has(apiName) && !extraApiMap[apiName]) {
+			const factory = API_FACTORIES[apiName];
+			if (factory) extraApiMap[apiName] = factory();
+		}
+		const overrideHeaders = cfg.modelOverrides?.[m.id]?.headers;
+		if (overrideHeaders || m.headers) {
+			recordModelHeaders(headersState, base.id, m.id, overrideHeaders, m.headers);
+		}
+	}
+
+	for (const [modelId, override] of Object.entries(cfg.modelOverrides ?? {})) {
+		if (override?.headers) {
+			const customModelHeaders = cfg.models?.find((m) => m?.id === modelId)?.headers;
+			recordModelHeaders(headersState, base.id, modelId, override.headers, customModelHeaders);
+		}
+	}
+
+	let cachedBaseAll: readonly AnyModel[] | undefined;
+	let cachedAll: readonly AnyModel[] = [];
+	let cachedChat: readonly Model<Api>[] = [];
+
+	const computeModels = (): { all: readonly AnyModel[]; chat: readonly Model<Api>[] } => {
+		const rawBaseAll = base.getAllModels?.() ?? base.getModels();
+		if (rawBaseAll === cachedBaseAll) {
+			return { all: cachedAll, chat: cachedChat };
+		}
+
+		const merged: AnyModel[] = rawBaseAll.map((entry) => {
+			if (isModelType(entry, "chat")) {
+				const compat = mergeCompat(entry.compat as Record<string, unknown> | undefined, cfg.compat);
+				return {
+					...entry,
+					...(cfg.baseUrl !== undefined ? { baseUrl: cfg.baseUrl } : {}),
+					...(compat ? { compat: compat as Model<Api>["compat"] } : {}),
+				};
+			}
+			return cfg.baseUrl !== undefined ? { ...entry, baseUrl: cfg.baseUrl } : entry;
+		});
+
+		const chatIndexById = new Map<string, number>();
+		merged.forEach((entry, idx) => {
+			if (isModelType(entry, "chat") && !chatIndexById.has(entry.id)) {
+				chatIndexById.set(entry.id, idx);
+			}
+		});
+
+		for (const m of cfg.models ?? []) {
+			if (!m?.id) continue;
+			const existingIdx = chatIndexById.get(m.id);
+			const existingChat = existingIdx !== undefined ? (merged[existingIdx] as Model<Api>) : undefined;
+			const apiName = (m.api ??
+				cfg.api ??
+				existingChat?.api ??
+				base.getModels()[0]?.api ??
+				"openai-completions") as Api;
+			if (!baseChatApis.has(apiName) && !extraApiMap[apiName]) continue;
+			const built = buildChatModel(base.id, cfg, m, models, existingChat, base.baseUrl);
+			if (existingIdx !== undefined) {
+				merged[existingIdx] = built;
+			} else {
+				chatIndexById.set(built.id, merged.length);
+				merged.push(built);
+			}
+		}
+
+		if (cfg.modelOverrides) {
+			for (let i = 0; i < merged.length; i++) {
+				const entry = merged[i]!;
+				if (!isModelType(entry, "chat")) continue;
+				const override = cfg.modelOverrides[entry.id];
+				if (!override) continue;
+				merged[i] = applyModelOverride(entry, override);
+			}
+		}
+
+		cachedBaseAll = rawBaseAll;
+		cachedAll = merged;
+		cachedChat = merged.filter((entry): entry is Model<Api> => isModelType(entry, "chat"));
+		return { all: cachedAll, chat: cachedChat };
+	};
+
+	const composed: Provider = {
+		id: base.id,
+		name: cfg.name ?? base.name,
+		baseUrl: cfg.baseUrl ?? base.baseUrl,
+		headers: undefined,
+		auth: composeProviderAuth(base.id, cfg, sourceLabel, base, env),
+		getModels: () => computeModels().chat,
+		getAllModels: () => computeModels().all,
+		refreshModels: base.refreshModels?.bind(base),
+		refreshModelsAuth: base.refreshModelsAuth,
+		filterModels: base.filterModels?.bind(base),
+		filterAllModels: base.filterAllModels?.bind(base),
+		stream: (model, context, options) => {
+			const extra = !baseChatApis.has(model.api) ? extraApiMap[model.api] : undefined;
+			return extra ? extra.stream(model, context, options) : base.stream(model, context, options);
+		},
+		streamSimple: (model, context, options) => {
+			const extra = !baseChatApis.has(model.api) ? extraApiMap[model.api] : undefined;
+			return extra ? extra.streamSimple(model, context, options) : base.streamSimple(model, context, options);
+		},
+		...(base.fetchDeferred ? { fetchDeferred: base.fetchDeferred.bind(base) } : {}),
+		...(base.cancelDeferred ? { cancelDeferred: base.cancelDeferred.bind(base) } : {}),
+		...(base.generateImages ? { generateImages: base.generateImages.bind(base) } : {}),
+		...(base.classify ? { classify: base.classify.bind(base) } : {}),
+	};
+
+	return composed;
+}
+
 export function registerCustomProviders(
 	models: MutableModels,
 	providers: Record<string, PiProviderConfig>,
 	sourceLabel: string,
+	options?: RegisterProvidersOptions,
 ): string[] {
 	const registered: string[] = [];
+	const headersState = getOrInstallModelHeadersState(models, options?.env);
 
 	for (const [providerId, cfg] of Object.entries(providers)) {
-		if (!cfg || !Array.isArray(cfg.models) || cfg.models.length === 0) continue;
+		if (!cfg) continue;
+
+		const existingProvider = models.getProvider(providerId);
+		if (existingProvider) {
+			if (!hasProviderOverrideConfig(cfg)) continue;
+			const composed = composeOverriddenProvider(
+				existingProvider,
+				cfg,
+				models,
+				sourceLabel,
+				headersState,
+				options?.env,
+			);
+			models.setProvider(composed);
+			registered.push(providerId);
+			continue;
+		}
+
+		if (!Array.isArray(cfg.models) || cfg.models.length === 0) continue;
 
 		const apiMap: Partial<Record<Api, ProviderStreams>> = {};
 		const builtModels: Model<Api>[] = [];
@@ -210,45 +776,14 @@ export function registerCustomProviders(
 				apiMap[apiName] = factory();
 			}
 
-			const mergedCompat: Record<string, unknown> = {
-				...(cfg.compat ?? {}),
-				...(m.compat ?? {}),
-				...(m.maxTokensField ? { maxTokensField: m.maxTokensField } : {}),
-			};
-
-			const mergedHeaders = cfg.headers || m.headers ? { ...(cfg.headers ?? {}), ...(m.headers ?? {}) } : undefined;
-
-			const explicitCost = m.cost;
-			const hasExplicitCost =
-				explicitCost !== undefined &&
-				((explicitCost.input ?? 0) > 0 ||
-					(explicitCost.output ?? 0) > 0 ||
-					(explicitCost.cacheRead ?? 0) > 0 ||
-					(explicitCost.cacheWrite ?? 0) > 0);
-			const resolvedCost = hasExplicitCost
-				? {
-						input: explicitCost?.input ?? 0,
-						output: explicitCost?.output ?? 0,
-						cacheRead: explicitCost?.cacheRead ?? 0,
-						cacheWrite: explicitCost?.cacheWrite ?? 0,
-					}
-				: inferModelPricing(m.id, models);
-
-			const modelEntry: Model<Api> = {
-				id: m.id,
-				name: m.name ?? m.id,
-				api: apiName,
-				provider: providerId,
-				baseUrl: m.baseUrl ?? cfg.baseUrl ?? "",
-				reasoning: Boolean(m.reasoning),
-				input: m.input ?? ["text"],
-				contextWindow: m.contextWindow ?? 200_000,
-				maxTokens: m.maxTokens ?? 16_384,
-				cost: resolvedCost,
-				...(m.thinkingLevelMap ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
-				...(mergedHeaders ? { headers: mergedHeaders } : {}),
-				...(Object.keys(mergedCompat).length > 0 ? { compat: mergedCompat as Model<Api>["compat"] } : {}),
-			};
+			let modelEntry = buildChatModel(providerId, cfg, m, models);
+			const override = cfg.modelOverrides?.[m.id];
+			if (override) {
+				modelEntry = applyModelOverride(modelEntry, override);
+			}
+			if (override?.headers || m.headers) {
+				recordModelHeaders(headersState, providerId, m.id, override?.headers, m.headers);
+			}
 
 			builtModels.push(modelEntry);
 		}
@@ -257,36 +792,10 @@ export function registerCustomProviders(
 
 		const provider = createProvider({
 			id: providerId,
-			name: providerId,
+			name: cfg.name ?? providerId,
 			baseUrl: cfg.baseUrl,
-			headers: cfg.headers,
-			auth: {
-				apiKey: {
-					name: `${providerId} API key`,
-					login: async (interaction) => {
-						interaction.signal.throwIfAborted();
-						const key = await interaction.prompt({ type: "secret", message: `Enter ${providerId} API key` });
-						return { type: "api_key", key };
-					},
-					resolve: async ({ ctx, credential, signal }) => {
-						signal.throwIfAborted();
-						if (credential?.key) {
-							return { auth: { apiKey: credential.key }, source: "stored credential" };
-						}
-						const configured = cfg.apiKey?.trim();
-						if (configured) {
-							const envName = envReferenceName(configured);
-							const fromEnv = await ctx.env(envName);
-							signal.throwIfAborted();
-							if (fromEnv) {
-								return { auth: { apiKey: fromEnv }, source: `env:${envName}` };
-							}
-							return { auth: { apiKey: configured }, source: sourceLabel };
-						}
-						return { auth: { apiKey: "dummy" }, source: `${sourceLabel} (keyless)` };
-					},
-				},
-			},
+			headers: undefined,
+			auth: composeProviderAuth(providerId, cfg, sourceLabel, undefined, options?.env),
 			models: builtModels,
 			api: apiMap,
 		});
@@ -317,7 +826,7 @@ export function loadPiCustomProviders(
 
 	if (fs.existsSync(modelsPath)) {
 		const raw = JSON.parse(fs.readFileSync(modelsPath, "utf8")) as PiModelsFile;
-		loadedProviders.push(...registerCustomProviders(models, raw.providers ?? {}, modelsPath));
+		loadedProviders.push(...registerCustomProviders(models, raw.providers ?? {}, modelsPath, { env: options?.env }));
 	}
 
 	let authProviders: string[] = [];
