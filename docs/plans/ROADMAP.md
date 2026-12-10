@@ -1,6 +1,6 @@
 # PR Shepherd Improvement Roadmap
 
-This roadmap tracks four sequential phases of reliability, UX, architectural modularity, and packaging improvements for `pr-shepherd`.
+This roadmap tracks sequential phases of reliability, UX, architectural modularity, packaging, and simplification improvements for `pr-shepherd`.
 
 ## Phases
 
@@ -12,10 +12,11 @@ This roadmap tracks four sequential phases of reliability, UX, architectural mod
 | **4** | [`04-packaging-and-dx.md`](./04-packaging-and-dx.md) | Global `pr-shepherd` CLI binary (`package.json` `bin`, shebang, `engines`), `.gitignore` polish, linting/formatting, GitHub Actions CI | Completed |
 | **5** | [`05-repo-views-and-skills.md`](./05-repo-views-and-skills.md) | Repo Views (Repos Hub + 6-tab Repo Inspector), auto-discovered `SKILL.md` skills, isolated worktree repo runs, structured reports & approval-gated PR creation | Completed |
 | **6** | [`06-refactors-and-ux-followups.md`](./06-refactors-and-ux-followups.md) | Split `tui/index.ts`, `shepherd.ts`, `git.ts`, `cli.ts`, sandbox/guards; TUI command palette | Completed |
+| **7** | [`07-docs-and-module-simplification.md`](./07-docs-and-module-simplification.md) | Clean up user docs (`tui.md`, `configuration.md`, `development.md`, `plans/`), split `pi-models.ts`, thin `shepherd.ts`, split large TUI modules | Planned |
 
 ## Execution & Commit Discipline
 
-- Implement tasks sequentially (Phase 1 → 2 → 3 → 4).
+- Implement tasks sequentially within each phase.
 - Every task must include unit/integration tests and pass `npm run typecheck && npm test` before committing.
 - Create one focused Conventional Commit per completed task (never push automatically unless requested).
 - Update checkboxes in the corresponding phase plan file as tasks are completed.
