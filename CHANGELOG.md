@@ -8,6 +8,16 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-10
+
+### Fixed
+
+- **config:** Accept $NAME and ${NAME} env references in provider apiKey ([`035ab2b`](https://github.com/basetta/pr-shepherd/commit/035ab2bc5ea03adf0e277189335b5877164ecfc1))
+
+### Documentation
+
+- Split the README into short overview plus focused pages under docs/ ([`79ea730`](https://github.com/basetta/pr-shepherd/commit/79ea7301c7d9ac74c73cea9a2433b45f98703114))
+
 ## [0.13.0] - 2026-12-09
 
 ### Added
@@ -241,7 +251,8 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 - Split monolithic test/shepherd.test.ts into domain-focused test files ([`07611d3`](https://github.com/basetta/pr-shepherd/commit/07611d3ea1bed693054b671aa37cafbcf5c16d30))
 - Initial Commit ([`90281de`](https://github.com/basetta/pr-shepherd/commit/90281de4b8f73bf498beb717f8d830bd77d0996d))
 
-[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/basetta/pr-shepherd/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/basetta/pr-shepherd/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/basetta/pr-shepherd/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/basetta/pr-shepherd/compare/v0.10.2...v0.11.0
