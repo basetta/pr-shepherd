@@ -1,131 +1,80 @@
 # PR Shepherd
 
-A stateful, local AI pull-request review and fix shepherd built on [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable) and Node.js SQLite.
+A local AI assistant that watches your GitHub pull requests, reviews changes in isolated git worktrees, and helps you fix issues from a terminal UI.
 
-Each open pull request gets its own persistent conversation thread and isolated git worktree. Reviews, findings, Q&A, pending approvals, and model selections survive crashes and restarts locally in SQLite.
+Reviews stay local and survive crashes in SQLite. Nothing is posted, pushed, or opened on GitHub until you approve it.
 
 ![PR Shepherd — PR Table & Live Activity](docs/screenshots/pr-table.png)
 
-## Contents
+## How it works
 
-- [Highlights](#highlights)
-- [Install & Quick Start](#install--quick-start)
-- [Configure](#configure)
-- [Using the TUI](#using-the-tui)
-- [Documentation](#documentation)
+- **Durable per-PR reviews**: Each open PR gets its own isolated worktree and persistent conversation thread. New commits trigger incremental reviews without re-raising resolved findings.
+- **Human-gated actions**: Reviews stay local by default. Posting comments, pushing fixes, rebasing, or opening a PR always stops at an approval gate where you approve, edit in `$EDITOR`, or reject.
+- **Sandboxed agent execution**: Agent commands run inside a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes) microVM (`sbx`) with no credentials and no network by default. Publishing applies a frozen, hash-checked patch from the host. See [Security model](docs/security.md).
+- **Flexible models & repo runs**: Use standard LLM env vars, `~/.pi/agent/` configs, or custom proxies. Run repo-wide tasks with `SKILL.md` skills and track per-PR token cost.
 
-## Highlights
+## Quick start
 
-- **Local-only by default, human-gated actions**: reviews stay local. Posting a review, pushing, or opening a PR always parks on a durable approval gate that you approve (`a`), edit (`e`), or reject (`x`). A bash guard blocks direct `git push` and other destructive commands. It is defense in depth, not the security boundary: see [Security model](docs/security.md).
-- **Sandboxed agents**: agent code runs in a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes) microVM (`sbx`) with no credentials, no network by default, and a frozen, hash-bound patch for publishing.
-- **Durable per-PR conversations and worktrees**: each PR has its own isolated worktree, reviews incremental diffs, and never re-raises resolved findings.
-- **Repo agents with `SKILL.md` skills**: press `w` for the Repos Hub, launch repo-wide runs in isolated worktrees, and open approval-gated PRs. See [Repo runs & skills](docs/repo-runs-and-skills.md).
-- **Findings, Q&A, and editor jump**: track `critical` / `major` / `minor` / `question` findings with inline replies and jump to `file:line` in your editor.
-- **Full PR diff, CI logs, and GitHub comments**: inspect diffs, hand failing CI logs to the agent, and read comment threads with unread detection.
-- **Fast filtering and live search**: filter pills (`1`–`7`), status, repo, sort, and token search such as `status:`, `repo:`, `@me`, `ci:`, `is:`.
-- **Command palette (`Ctrl+K`)**: forgot a hotkey? Type a few letters and run the action. Only actions that work in the current view are listed.
-- **Any model, with cost tracking**: standard provider env vars, `~/.pi/agent/` configs, or custom proxies. Switch models live (`m` / `M`), cycle reasoning effort (`T`), and watch per-PR cost (`g`).
-
-The full text of each feature is in [Features in detail](docs/features.md).
-
-## Install & Quick Start
-
-### Prerequisites
-
-- **Git** and authenticated **GitHub CLI** (`gh auth status`)
-- **Node.js 24+** (installed automatically by Homebrew)
-- **Docker Sandboxes** (`sbx`) for agent code execution: macOS 14+ on Apple silicon, or Linux with KVM, and a Docker sign-in. Without `sbx`, reviews use the fetched diff only. See [Security model](docs/security.md).
-- **LLM credentials** via an env var (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`) or `~/.pi/agent/`
-
-### Install via Homebrew (macOS / Linux)
+Requires `git`, authenticated `gh` (`gh auth status`), and an LLM credential (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `~/.pi/agent/`). Install [Docker Sandboxes](https://docs.docker.com/ai/sandboxes) (`sbx`) to let agents run code; without it, reviews use the fetched diff only.
 
 ```bash
 brew install basetta/tap/pr-shepherd
-```
 
-Upgrade later with `brew upgrade pr-shepherd`. On startup, PR Shepherd performs a cached daily background check against GitHub Releases and shows an update notice when a newer version is available (set `PR_SHEPHERD_NO_UPDATE_CHECK=1` to disable).
-
-### First Run
-
-```bash
-# 1. Generate ~/.config/pr-shepherd/config.toml (optional)
-pr-shepherd --init-config
-
-# 2. Verify git, gh auth, and model connectivity
+# Verify git, gh auth, and model connectivity
 pr-shepherd doctor
 
-# 3. Start the interactive TUI watching a local repository
+# Start the TUI watching a local repository (saved for future runs)
 pr-shepherd --repo /path/to/your/repo
 ```
 
-Watched repositories are saved in SQLite — subsequent runs of `pr-shepherd` automatically resume watching them.
-
 <details>
-<summary>Run from source or install locally with <code>npm link</code></summary>
+<summary>Run from source (Node.js 24+)</summary>
 
 ```bash
 git clone https://github.com/basetta/pr-shepherd.git
 cd pr-shepherd
 npm install
 
-# Run directly in dev mode (Node 24 native TypeScript)
+# Run directly in dev mode
 npm start -- --repo /path/to/your/repo
 
-# Or build & link globally as `pr-shepherd`
+# Or build and link globally
 npm run build
 npm link
-pr-shepherd --version
 ```
 
 </details>
 
-## Configure
+## Configuration
 
-PR Shepherd loads `~/.config/pr-shepherd/config.toml` (or `--config <path>` / `PR_SHEPHERD_CONFIG`). Precedence is **CLI flags > environment variables > `config.toml` > defaults**. Most setups need only a few lines:
+Run `pr-shepherd --init-config` to generate `~/.config/pr-shepherd/config.toml`. Most setups need only a few lines:
 
 ```toml
-repos = ["~/code/my-app", "~/code/my-api"]   # local git checkouts to watch
-post_comments = false                        # keep reviews local (use `P` to draft a GitHub comment)
-model = "anthropic/claude-sonnet-4-6"        # optional: auto-detected if omitted
-thinking_level = "medium"                    # off | minimal | low | medium | high | xhigh | max
+repos = ["~/code/my-app", "~/code/my-api"]
+post_comments = false
+model = "anthropic/claude-sonnet-4-6" # optional: auto-detected if omitted
+thinking_level = "medium"
 
 [filters]
 ignore_authors = ["dependabot[bot]", "renovate[bot]"]
 ignore_labels = ["wip", "do-not-review"]
 ```
 
-See [Configuration](docs/configuration.md) for custom review prompts, per-repo overrides, custom proxy providers, skills sources, and budgets.
+See [Configuration](docs/configuration.md) for prompts, per-repo overrides, custom proxy providers, skills, and cost budgets.
 
 ## Using the TUI
 
-Press **`Ctrl+K`** in any main view for the **command palette**. Type to search every action that works right now, then press `Enter`. Each row shows its hotkey.
+- Press **`Enter`** on a PR to open the inspector (`Findings`, `Approval`, `Live`, `Changes`, `CI`, `Comments`).
+- Press **`Ctrl+K`** in any view to search and run available actions from the command palette.
+- Press **`?`** for full keybinding help.
 
-![PR Shepherd — Command Palette (Ctrl+K)](docs/screenshots/command-palette.png)
-
-`Enter` opens the 6-tab PR inspector: `1:Findings`, `2:Approval`, `3:Live`, `4:Changes`, `5:CI`, `6:Comments`.
-
-| Key | Action |
-|---|---|
-| `Ctrl+K` | Command palette |
-| `↑` / `↓`, `Enter`, `Esc` | Navigate, inspect, go back |
-| `/` | Search PRs or the current tab |
-| `a` / `x` / `e` | Approve / reject / edit a parked draft |
-| `r` / `s` / `f` | Review / steer the agent / fork a side question |
-| `w` / `g` / `L` | Repos Hub / Agents & Cost / event log |
-| `m` / `T` | Model picker / thinking level |
-| `?` | Full help |
-
-All keybindings, the inspector tabs, and more screenshots are in [Interactive TUI](docs/tui.md).
+See [Interactive TUI](docs/tui.md) for all keybindings, search filters, and more screenshots.
 
 ## Documentation
 
-| Page | What it covers |
-|---|---|
-| [Security model](docs/security.md) | Sandbox, credentials, network, trusted publishing, limits |
-| [Configuration](docs/configuration.md) | `config.toml`, prompts, per-repo overrides, proxies, budgets |
-| [Repo runs & skills](docs/repo-runs-and-skills.md) | Repos Hub, `SKILL.md` discovery, isolated worktrees, PR creation |
-| [Interactive TUI](docs/tui.md) | Inspector tabs, all keybindings, search syntax, screenshots |
-| [CLI & REPL](docs/cli.md) | One-shot commands, flags, environment variables, REPL commands |
-| [Features in detail](docs/features.md) | Full text of each highlight |
-| [Development & releasing](docs/development.md) | Checks, tests, golden tests, releases, project structure |
-| [Plans](docs/plans/ROADMAP.md) | Design plans and roadmap |
+- [Security model](docs/security.md) — sandbox isolation, credentials, network policy, and trusted publishing
+- [Configuration](docs/configuration.md) — `config.toml`, custom prompts, per-repo overrides, proxies, and budgets
+- [Interactive TUI](docs/tui.md) — inspector tabs, keybindings, live search syntax, and screenshots
+- [Repo runs & skills](docs/repo-runs-and-skills.md) — Repos Hub, `SKILL.md` discovery, and approval-gated PR creation
+- [CLI & REPL](docs/cli.md) — one-shot subcommands, flags, environment variables, and REPL commands
+- [Development & releasing](docs/development.md) — checks, tests, release workflow, and project layout
