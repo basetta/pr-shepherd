@@ -99,8 +99,8 @@ Recommended sequence: 7.1 → 7.2 → 7.5 → 7.6 → 7.7 → 7.3 → 7.4 (so `d
 3. Refresh the `Project structure` block so every top-level file and folder under `src/` matches the codebase.
 
 ### Acceptance Criteria
-- [ ] `npm run screenshots` path comment matches actual script output.
-- [ ] Project structure tree matches `src/` after Tasks 7.5–7.7.
+- [x] `npm run screenshots` path comment matches actual script output.
+- [x] Project structure tree matches `src/` after Tasks 7.5–7.7.
 
 ---
 
