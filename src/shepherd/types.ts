@@ -1,11 +1,13 @@
 import type { Models } from "@earendil-works/pi-ai";
 import type { ConversationId, HarnessOptions, LiveState, ModelRef, Storage, TaskId } from "@earendil-works/pi-durable";
 import type { BudgetConfig, ShepherdConfig } from "../config.ts";
-import type { GitHubAdapter } from "../git.ts";
+import type { GitHubAdapter, WorktreeChangesResult } from "../git.ts";
 import type { SandboxNetwork } from "../sandbox/index.ts";
 import type {
 	ApprovalKind,
 	InlineReviewComment,
+	PrCiStatus,
+	PrCommentsSnapshot,
 	PrLifecycleStatus,
 	PrState,
 	RepoRunState,
@@ -203,6 +205,37 @@ export interface SandboxStatus {
 	readonly executionKind: "sbx" | "off" | "unavailable";
 	readonly network: SandboxNetwork;
 	readonly notice?: string;
+}
+
+export interface ApprovalDecisionInput {
+	readonly allow: boolean;
+	readonly note?: string;
+	readonly overrideEvent?: ReviewEvent;
+	readonly overrideBody?: string;
+	readonly overrideCommitMessage?: string;
+	readonly overrideTitle?: string;
+	readonly overrideBranchName?: string;
+	readonly overrideDraft?: boolean;
+}
+
+export interface PrDetailsResult {
+	readonly ref: TrackedPrRef;
+	readonly state: PrState | undefined;
+	readonly model: ModelRef | undefined;
+	readonly usage: UsageSummary;
+	readonly live: LiveState | undefined;
+	readonly recentMessages: readonly TranscriptMessage[];
+	readonly pendingApproval: PendingApproval | undefined;
+	readonly agentChanges: WorktreeChangesResult | undefined;
+	readonly ciStatus: PrCiStatus | undefined;
+	readonly commentsSnapshot: PrCommentsSnapshot | undefined;
+}
+
+export interface StartRepoRunOptions {
+	readonly prompt?: string;
+	readonly skills?: readonly string[];
+	readonly baseBranch?: string;
+	readonly ignoreBudget?: boolean;
 }
 
 export interface OpenShepherdOptions {

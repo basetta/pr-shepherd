@@ -173,10 +173,10 @@ Recommended sequence: 7.1 → 7.2 → 7.5 → 7.6 → 7.7 → 7.3 → 7.4 (so `d
 4. Run `npm run check` and verify all integration tests pass.
 
 ### Acceptance Criteria
-- [ ] Public API and exports of `src/shepherd.ts` are unchanged.
-- [ ] `src/shepherd.ts` drops below 700 lines and contains only facade wiring/delegation.
-- [ ] `src/shepherd/open.ts` is < 400 lines.
-- [ ] `npm run check` passes.
+- [x] Public API and exports of `src/shepherd.ts` are unchanged.
+- [x] `src/shepherd.ts` drops below 700 lines and contains only facade wiring/delegation.
+- [x] `src/shepherd/open.ts` is < 400 lines.
+- [x] `npm run check` passes.
 
 ---
 
