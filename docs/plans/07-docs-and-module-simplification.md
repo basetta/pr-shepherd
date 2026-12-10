@@ -151,9 +151,9 @@ Recommended sequence: 7.1 → 7.2 → 7.5 → 7.6 → 7.7 → 7.3 → 7.4 (so `d
 4. Run `npm run check` and verify zero behavior change.
 
 ### Acceptance Criteria
-- [ ] Public exports of `src/pi-models.ts` are unchanged.
-- [ ] Every file under `src/pi-models/` is < 450 lines.
-- [ ] `npm run check` passes.
+- [x] Public exports of `src/pi-models.ts` are unchanged.
+- [x] Every file under `src/pi-models/` is < 450 lines.
+- [x] `npm run check` passes.
 
 ---
 
