@@ -79,8 +79,8 @@ Recommended sequence: 7.1 → 7.2 → 7.5 → 7.6 → 7.7 → 7.3 → 7.4 (so `d
 3. Restructure `## Budget & Cost Calculation` into a table plus short bullets without losing any pricing or enforcement detail.
 
 ### Acceptance Criteria
-- [ ] All `v0.14.0` provider config features (`$NAME` in headers, `!command`, escapes, `auth_header`, `model_overrides`, unset env errors) are documented accurately.
-- [ ] `## Budget & Cost Calculation` uses a concise table and short bullets with no lost details.
+- [x] All `v0.14.0` provider config features (`$NAME` in headers, `!command`, escapes, `auth_header`, `model_overrides`, unset env errors) are documented accurately.
+- [x] `## Budget & Cost Calculation` uses a concise table and short bullets with no lost details.
 
 ---
 

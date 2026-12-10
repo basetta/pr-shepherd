@@ -112,8 +112,12 @@ include_labels = ["needs-review"]
 # Custom OpenAI / Anthropic / Gemini-compatible proxy providers
 [providers.my-proxy]
 base_url = "https://llm-proxy.example.com/v1"
-api_key = "MY_PROXY_API_KEY"   # env var name, $NAME or ${NAME} (checked first), or a literal key
+api_key = "$MY_PROXY_API_KEY"  # $NAME, ${NAME}, !command, bare env name, or literal key
+auth_header = false            # set true to send Authorization: Bearer <api_key>
 api = "openai-completions"     # openai-completions | openai-responses | anthropic-messages | google-generative-ai
+
+[providers.my-proxy.headers]
+X-Tenant = "$MY_TENANT"
 
 [[providers.my-proxy.models]]
 id = "anthropic--claude-4.6-sonnet"
@@ -123,14 +127,39 @@ reasoning = true
 context_window = 200000
 max_tokens = 16384
 # cost = { input = 3, output = 15, cache_read = 0.3, cache_write = 3.75 }
+
+# Override a built-in provider without redefining its models list
+[providers.anthropic]
+base_url = "https://anthropic-proxy.example.com"
+api_key = "$CUSTOM_ANTHROPIC_KEY"
+auth_header = true
+
+[providers.anthropic.model_overrides."claude-sonnet-4-6"]
+context_window = 500000
 ```
 
 </details>
 
+## Providers & Pi `models.json`
+
+PR Shepherd loads providers from `~/.pi/agent/models.json` (or `--pi-agent-dir` / `pi_agent_dir`) and `[providers.<id>]` in `config.toml`. Both follow Pi value resolution:
+
+- **Env references and templates**: `api_key` and `headers` (provider-level and model-level) expand `$NAME`, `${NAME}`, and embedded templates such as `Bearer $TOKEN`. Unset `$NAME` / `${NAME}` references fail fast with the missing variable name in `pr-shepherd doctor`.
+- **Commands and escapes**: Prefix a value with `!` (`!op read ...`) to run a shell command at request time. Use `$$` for a literal `$` and `$!` for a literal `!`.
+- **Auth header**: Set `auth_header = true` (`authHeader: true` in `models.json`) to add `Authorization: Bearer <resolved api_key>`.
+- **Built-in provider overrides**: You can override `base_url`, `api_key`, `headers`, `auth_header`, `compat`, or `model_overrides` for a built-in provider without listing `models`.
+
 ## Budget & Cost Calculation
 
-When `[budget]` is configured (`max_cost_per_pr` / `max_cost_per_run` / `max_daily_cost` / `max_session_cost`, or `--max-cost-per-pr` / `--max-cost-per-run` / `--max-daily-cost` / `--max-session-cost`):
+Configure optional USD caps under `[budget]` or via `--max-cost-per-pr`, `--max-cost-per-run`, `--max-daily-cost`, and `--max-session-cost`:
 
-- **Scope**: `max_cost_per_pr` caps cumulative USD spend on a single PR conversation; `max_cost_per_run` caps spend on a single repo-level agent run (falling back to `max_cost_per_pr` if unset); `max_daily_cost` caps spend in the current UTC day (auto-rolling at UTC midnight); `max_session_cost` caps cumulative USD spend across all conversations stored in the SQLite database.
-- **How USD cost is calculated**: Each model turn records input, output, cache-read, and cache-write token counts in SQLite (`UsageDoc`). Cost uses `pi-ai`'s configured provider/model pricing first (including any custom `cost = { input, output, cache_read, cache_write }` per 1M tokens under `[providers.*.models]`). For proxies that report `$0` cost, `pr-shepherd` automatically estimates USD spend from token counts using per-1M-token family defaults (Claude Opus `$15/$75`, Sonnet `$3/$15`, Haiku `$0.80/$4`, GPT `$2.50/$10`, GPT mini/nano `$0.40/$1.60`, Gemini `$1.25/$10`, Flash `$0.30/$2.50`, DeepSeek `$0.27/$1.10`). Unknown custom model names without configured `cost` report `$0`.
-- **Enforcement & live override**: Checked before poller auto-reviews (excess PRs stay tracked as `queued`), before manual reviews and repo runs, and before each tool call (`beforeTool`, still allowing `record_findings` / `record_repo_report` so an in-flight agent can save findings and wrap up). In the TUI, pressing **`r`** on an over-budget PR (or starting an over-budget repo run) offers a `[y/N]` one-run override, and pressing **`B`** (or `budget` in the REPL) lets you adjust or clear limits live without restarting. Because checks run between turns/tool calls, spend can slightly overshoot a cap by up to one in-flight turn.
+| Setting | Scope |
+|---|---|
+| `max_cost_per_pr` | Cumulative USD spend for one PR conversation |
+| `max_cost_per_run` | Cumulative USD spend for one repo-level run (falls back to `max_cost_per_pr` if unset) |
+| `max_daily_cost` | Spend in the current UTC day (resets at UTC midnight) |
+| `max_session_cost` | Cumulative USD spend across all conversations in SQLite |
+
+- **Pricing sources**: Each model turn records input, output, cache-read, and cache-write tokens in SQLite (`UsageDoc`). Cost uses `pi-ai` provider/model pricing first, including custom `cost = { input, output, cache_read, cache_write }` (per 1M tokens) under `[providers.*.models]`.
+- **Proxy fallback**: When a proxy reports `$0`, `pr-shepherd` estimates cost from per-1M-token family defaults (Claude Opus `$15/$75`, Sonnet `$3/$15`, Haiku `$0.80/$4`, GPT `$2.50/$10`, GPT mini/nano `$0.40/$1.60`, Gemini `$1.25/$10`, Flash `$0.30/$2.50`, DeepSeek `$0.27/$1.10`). Unknown custom models without `cost` report `$0`.
+- **Enforcement & live override**: Budgets are checked before poller auto-reviews (excess PRs stay `queued`), before manual reviews/repo runs, and before each tool call (`record_findings` and `record_repo_report` stay allowed so in-flight runs can wrap up). Press **`r`** on an over-budget item for a `[y/N]` one-run override, or press **`B`** (`budget` in REPL) to edit caps live. Spend can overshoot a cap by up to one in-flight turn.
