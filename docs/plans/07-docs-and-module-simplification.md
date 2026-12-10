@@ -209,7 +209,7 @@ Split each file cleanly while keeping existing exports intact via re-exports:
 4. Extract filtering/sorting out of `src/tui/views/table.ts` and run `npm run check`.
 
 ### Acceptance Criteria
-- [ ] Public exports of `src/tui/palette.ts`, `src/tui/views/events.ts`, and `src/tui/views/table.ts` are unchanged.
-- [ ] Every resulting TUI file is < 600 lines (except pure data table `palette/actions.ts` if kept as one registry list).
-- [ ] `test/tui-render-golden.test.ts` and `test/tui-palette.test.ts` pass with unchanged golden hashes.
-- [ ] `npm run check` passes.
+- [x] Public exports of `src/tui/palette.ts`, `src/tui/views/events.ts`, and `src/tui/views/table.ts` are unchanged.
+- [x] Every resulting TUI file is < 600 lines (except pure data table `palette/actions.ts` if kept as one registry list).
+- [x] `test/tui-render-golden.test.ts` and `test/tui-palette.test.ts` pass with unchanged golden hashes.
+- [x] `npm run check` passes.
