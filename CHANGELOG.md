@@ -8,6 +8,12 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-10
+
+### Added
+
+- **config:** Match Pi models.json value resolution and provider overrides ([`5592e2e`](https://github.com/basetta/pr-shepherd/commit/5592e2eb085f7202fa7eff3fabf1b59f8aa1fef8))
+
 ## [0.13.1] - 2026-12-10
 
 ### Fixed
@@ -251,7 +257,8 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 - Split monolithic test/shepherd.test.ts into domain-focused test files ([`07611d3`](https://github.com/basetta/pr-shepherd/commit/07611d3ea1bed693054b671aa37cafbcf5c16d30))
 - Initial Commit ([`90281de`](https://github.com/basetta/pr-shepherd/commit/90281de4b8f73bf498beb717f8d830bd77d0996d))
 
-[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/basetta/pr-shepherd/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/basetta/pr-shepherd/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/basetta/pr-shepherd/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/basetta/pr-shepherd/compare/v0.11.0...v0.12.0
