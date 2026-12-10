@@ -121,8 +121,8 @@ Recommended sequence: 7.1 → 7.2 → 7.5 → 7.6 → 7.7 → 7.3 → 7.4 (so `d
 3. Update `docs/plans/ROADMAP.md` links and check for any dangling references across the repo with `rg`.
 
 ### Acceptance Criteria
-- [ ] Completed phases no longer clutter active `docs/plans/`.
-- [ ] Zero broken links to `docs/plans/*` across `README.md` and `docs/`.
+- [x] Completed phases no longer clutter active `docs/plans/`.
+- [x] Zero broken links to `docs/plans/*` across `README.md` and `docs/`.
 
 ---
 
