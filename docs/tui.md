@@ -2,7 +2,9 @@
 
 [← Back to the README](../README.md) · [All documentation](README.md)
 
-The TUI uses a dark-slate theme with rounded panels, keycap legends, and an automatic **side-by-side split-pane layout** on wide terminals (PR table + live preview, and PR queue sidebar + 6-tab inspector; press **`z`** anytime to zoom full-width). On `Enter`, switch into the 6-tab PR inspector (with styled ANSI Markdown in findings, drafts, transcripts, comments, and Fork modals, plus live in-tab search `/`, section jumping `{`/`}`, and cursor-editable inline prompts):
+The TUI uses a dark-slate theme with rounded panels and keycap legends. Wide terminals switch to a side-by-side split layout (PR table + preview, or PR sidebar + inspector); press **`z`** anytime to zoom full-width.
+
+Press **`Enter`** on a PR to open the 6-tab inspector. Findings, drafts, transcripts, comments, and Fork modals render styled Markdown, and every tab supports live search (`/`), section jumping (`{`/`}`), and cursor-editable inline prompts:
 
 1. **`1:Findings`** — Structured findings & inline Q&A (`Enter`/`w` reply, `D` jump to file in `4:Changes`, `O` open `file:line` in editor, `y` copy Markdown, `P` draft focused GitHub comment, `d` cycle status)
 2. **`2:Approval`** — Parked GitHub review or git push preview with inline push diff preview (`a` approve, `e` edit in `$EDITOR`, `x` reject, `y` copy draft)
@@ -61,7 +63,7 @@ Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked s
 ## More Screenshots
 
 <details>
-<summary>View Findings Q&A, Approval Gate, Repo Inspector, Skill Picker, Agents Dashboard, Command Palette, and Floating Help screenshots</summary>
+<summary>View Findings Q&A, Approval Gate, Repo Inspector, Skill Picker, Agents Dashboard, and Floating Help screenshots</summary>
 
 ### Findings Inspector & Inline Q&A (`1:Findings`)
 ![PR Shepherd — Findings Inspector & Inline Q&A](screenshots/pr-findings.png)
@@ -80,9 +82,6 @@ Press **`?`** anywhere for the floating Help modal, or **`f`** to ask a forked s
 
 ### Agents & Cost Dashboard (`g`)
 ![PR Shepherd — Agents & Cost Dashboard](screenshots/agents-dashboard.png)
-
-### Command Palette (`Ctrl+K`)
-![PR Shepherd — Command Palette](screenshots/command-palette.png)
 
 ### Floating Help Window (`?`)
 ![PR Shepherd — Floating Help Window](screenshots/help-modal.png)

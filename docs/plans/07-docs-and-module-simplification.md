@@ -52,9 +52,9 @@ Recommended sequence: 7.1 → 7.2 → 7.5 → 7.6 → 7.7 → 7.3 → 7.4 (so `d
 4. Verify all relative image and doc links in `docs/tui.md` resolve to real files.
 
 ### Acceptance Criteria
-- [ ] `screenshots/command-palette.png` appears once in `docs/tui.md`.
-- [ ] Opening section uses short, scannable sentences.
-- [ ] All screenshot paths and doc links are valid.
+- [x] `screenshots/command-palette.png` appears once in `docs/tui.md`.
+- [x] Opening section uses short, scannable sentences.
+- [x] All screenshot paths and doc links are valid.
 
 ---
 
