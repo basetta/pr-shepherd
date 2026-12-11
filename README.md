@@ -10,17 +10,19 @@ Reviews stay local and survive crashes in SQLite. Nothing is posted, pushed, or 
 
 - **Durable per-PR reviews**: Each open PR gets its own isolated worktree and persistent conversation thread. New commits trigger incremental reviews without re-raising resolved findings.
 - **Human-gated actions**: Reviews stay local by default. Posting comments, pushing fixes, rebasing, or opening a PR always stops at an approval gate where you approve, edit in `$EDITOR`, or reject.
-- **Sandboxed agent execution**: Agent commands run inside a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes) microVM (`sbx`) with no credentials and no network by default. Publishing applies a frozen, hash-checked patch from the host. See [Security model](docs/security.md).
+- **Sandboxed agent execution**: Agent commands run inside a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes) microVM (`sbx`) with no credentials and no network by default. The agent never pushes from the VM — PR Shepherd applies a frozen, hash-checked patch and pushes from your host after you approve. See [Security model](docs/security.md).
 - **Flexible models & repo runs**: Use standard LLM env vars, `~/.pi/agent/` configs, or custom proxies. Run repo-wide tasks with `SKILL.md` skills and track per-PR token cost.
 
 ## Quick start
 
-Requires `git`, authenticated `gh` (`gh auth status`), and an LLM credential (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `~/.pi/agent/`). Install [Docker Sandboxes](https://docs.docker.com/ai/sandboxes) (`sbx`) to let agents run code; without it, reviews use the fetched diff only.
+Requires `git`, authenticated `gh` (`gh auth status`), and an LLM credential (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `~/.pi/agent/`).
+
+To let agents run commands and read files from disk, install [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/get-started) (`sbx`), sign in, and disable SSH agent forwarding (`sbx settings set ssh.agentForwardingEnabled false && sbx daemon restart`). Without `sbx`, reviews use the fetched diff only — or pass `--sandbox off` to run tools directly on your host.
 
 ```bash
 brew install basetta/tap/pr-shepherd
 
-# Verify git, gh auth, and model connectivity
+# Verify git, gh auth, sbx settings, and model connectivity
 pr-shepherd doctor
 
 # Start the TUI watching a local repository (saved for future runs)
