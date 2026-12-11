@@ -31,6 +31,7 @@ export {
 	SANDBOX_REPO_MOUNT,
 	sandboxName,
 } from "./names.ts";
+export { lastLine } from "./probes.ts";
 export type { FrozenPatch } from "./snapshot.ts";
 export { prSandboxTarget, repoRunSandboxTarget } from "./target.ts";
 export { createSandboxCodingTools, resolveSandboxPath } from "./tools.ts";

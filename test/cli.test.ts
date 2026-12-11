@@ -1014,29 +1014,72 @@ test("preflight sandbox checks, one-shot config/status sandbox reporting, --init
 	assert.match(missingCheck?.detail ?? "", /not found/);
 	assert.match(missingCheck?.hint ?? "", /--sandbox off/);
 
+	const makeSbxRunner = (overrides?: {
+		readonly forwarding?: string;
+		readonly socket?: string;
+		readonly secrets?: string;
+	}): Parameters<typeof runStartupPreflight>[0]["runner"] => {
+		return async (file, args) => {
+			if (file === "sbx" && args.includes("version")) return { stdout: "sbx 0.12.0\n", stderr: "", exitCode: 0 };
+			if (file === "sbx" && args.includes("ssh.agentForwardingEnabled")) {
+				return { stdout: `${overrides?.forwarding ?? "false"}\n`, stderr: "", exitCode: 0 };
+			}
+			if (file === "sbx" && args.includes("ssh.agentSocketPath")) {
+				return { stdout: overrides?.socket !== undefined ? `${overrides.socket}\n` : "\n", stderr: "", exitCode: 0 };
+			}
+			if (file === "sbx" && args.includes("secret")) {
+				return { stdout: `${overrides?.secrets ?? "[]"}\n`, stderr: "", exitCode: 0 };
+			}
+			return baseRunner(file, args);
+		};
+	};
+
+	const forwardingReport = await runStartupPreflight({
+		repos: [],
+		sandbox: { mode: "sbx", network: "deny" },
+		runner: makeSbxRunner({ forwarding: "true" }),
+	});
+	const forwardingCheck = forwardingReport.checks.find((c) => c.id === "sandbox");
+	assert.equal(forwardingCheck?.status, "warn");
+	assert.match(forwardingCheck?.detail ?? "", /ssh\.agentForwardingEnabled is true/);
+	assert.match(forwardingCheck?.detail ?? "", /sandboxes will be refused/);
+	assert.match(forwardingCheck?.hint ?? "", /sbx settings set ssh\.agentForwardingEnabled false && sbx daemon restart/);
+
+	const socketReport = await runStartupPreflight({
+		repos: [],
+		sandbox: { mode: "sbx", network: "deny" },
+		runner: makeSbxRunner({ socket: "/tmp/ssh-agent.sock" }),
+	});
+	const socketCheck = socketReport.checks.find((c) => c.id === "sandbox");
+	assert.equal(socketCheck?.status, "warn");
+	assert.match(socketCheck?.detail ?? "", /ssh\.agentSocketPath is set/);
+	assert.match(socketCheck?.hint ?? "", /sbx settings unset ssh\.agentSocketPath && sbx daemon restart/);
+
 	const secretReport = await runStartupPreflight({
 		repos: [],
 		sandbox: { mode: "sbx", network: "deny" },
-		runner: async (file, args) => {
-			if (file === "sbx" && args.includes("version")) return { stdout: "sbx 0.12.0\n", stderr: "", exitCode: 0 };
-			if (file === "sbx" && args.includes("secret")) {
-				return { stdout: JSON.stringify([{ name: "GH_TOKEN" }]), stderr: "", exitCode: 0 };
-			}
-			return baseRunner(file, args);
-		},
+		runner: makeSbxRunner({ secrets: JSON.stringify([{ name: "GH_TOKEN" }]) }),
 	});
 	const secretCheck = secretReport.checks.find((c) => c.id === "sandbox");
 	assert.equal(secretCheck?.status, "warn");
 	assert.match(secretCheck?.detail ?? "", /global sbx secrets/);
 
+	const multiIssueReport = await runStartupPreflight({
+		repos: [],
+		sandbox: { mode: "sbx", network: "deny" },
+		runner: makeSbxRunner({ forwarding: "true", secrets: JSON.stringify([{ name: "GH_TOKEN" }]) }),
+	});
+	const multiIssueCheck = multiIssueReport.checks.find((c) => c.id === "sandbox");
+	assert.equal(multiIssueCheck?.status, "warn");
+	assert.match(
+		multiIssueCheck?.detail ?? "",
+		/ssh\.agentForwardingEnabled is true; global sbx secrets detected; sandboxes will be refused/,
+	);
+
 	const okReport = await runStartupPreflight({
 		repos: [],
 		sandbox: { mode: "sbx", network: "registries" },
-		runner: async (file, args) => {
-			if (file === "sbx" && args.includes("version")) return { stdout: "sbx 0.12.0\n", stderr: "", exitCode: 0 };
-			if (file === "sbx" && args.includes("secret")) return { stdout: "[]\n", stderr: "", exitCode: 0 };
-			return baseRunner(file, args);
-		},
+		runner: makeSbxRunner(),
 	});
 	const okCheck = okReport.checks.find((c) => c.id === "sandbox");
 	assert.equal(okCheck?.status, "ok");

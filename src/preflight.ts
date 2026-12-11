@@ -3,7 +3,7 @@ import net from "node:net";
 import type { Models } from "@earendil-works/pi-ai";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import { runCmd } from "./git.ts";
-import { globalSecretsHaveEntries, type SandboxNetwork } from "./sandbox/index.ts";
+import { globalSecretsHaveEntries, lastLine, type SandboxNetwork } from "./sandbox/index.ts";
 import type { WatchedRepo } from "./state.ts";
 
 export type PreflightStatus = "ok" | "warn" | "fail";
@@ -512,36 +512,80 @@ export async function runStartupPreflight(options: {
 				.map((l) => l.trim())
 				.find((l) => l.length > 0) ?? "available";
 
-		try {
-			const secretRes = await runner(bin, ["--no-input", "secret", "ls", "--global", "--json"], probeCwd, {
-				allowExitCodes: [0, 1, 2, 126, 127],
-				timeoutMs: 5_000,
+		type SandboxIssue = { readonly detail: string; readonly hint: string; readonly refused: boolean };
+		const runSbxProbe = async (args: readonly string[]) => {
+			try {
+				return await runner(bin, ["--no-input", ...args], probeCwd, {
+					allowExitCodes: [0, 1, 2, 126, 127],
+					timeoutMs: 5_000,
+				});
+			} catch {
+				return undefined;
+			}
+		};
+
+		const [forwardingRes, socketRes, secretRes] = await Promise.all([
+			runSbxProbe(["settings", "get", "ssh.agentForwardingEnabled"]),
+			runSbxProbe(["settings", "get", "ssh.agentSocketPath"]),
+			runSbxProbe(["secret", "ls", "--global", "--json"]),
+		]);
+
+		const issues: SandboxIssue[] = [];
+
+		if (forwardingRes?.exitCode !== 0) {
+			issues.push({
+				detail: "could not inspect sbx setting ssh.agentForwardingEnabled",
+				hint: "Verify sbx daemon status with 'sbx settings get ssh.agentForwardingEnabled'.",
+				refused: false,
 			});
-			if (secretRes.exitCode !== 0) {
-				return {
-					id: "sandbox",
-					label: "Agent sandbox",
-					status: "warn",
-					detail: `${versionLine} (could not inspect global sbx secrets)`,
-					hint: "Verify sbx authentication/daemon status with 'sbx secret ls --global --json'.",
-				};
+		} else {
+			const forwardingValue = lastLine(forwardingRes.stdout).toLowerCase();
+			if (forwardingValue !== "false") {
+				issues.push({
+					detail: `ssh.agentForwardingEnabled is ${forwardingValue || "unset"}`,
+					hint: "Run 'sbx settings set ssh.agentForwardingEnabled false && sbx daemon restart'.",
+					refused: true,
+				});
 			}
-			if (globalSecretsHaveEntries(secretRes.stdout)) {
-				return {
-					id: "sandbox",
-					label: "Agent sandbox",
-					status: "warn",
-					detail: `${versionLine} (global sbx secrets detected; sandboxes will be refused)`,
-					hint: "Remove global sbx secrets ('sbx secret rm --global <name>') or scope them per-sandbox.",
-				};
-			}
-		} catch {
+		}
+
+		if (socketRes?.exitCode !== 0) {
+			issues.push({
+				detail: "could not inspect sbx setting ssh.agentSocketPath",
+				hint: "Verify sbx daemon status with 'sbx settings get ssh.agentSocketPath'.",
+				refused: false,
+			});
+		} else if (lastLine(socketRes.stdout) !== "") {
+			issues.push({
+				detail: "ssh.agentSocketPath is set",
+				hint: "Run 'sbx settings unset ssh.agentSocketPath && sbx daemon restart'.",
+				refused: true,
+			});
+		}
+
+		if (secretRes?.exitCode !== 0) {
+			issues.push({
+				detail: "could not inspect global sbx secrets",
+				hint: "Verify sbx authentication/daemon status with 'sbx secret ls --global --json'.",
+				refused: false,
+			});
+		} else if (globalSecretsHaveEntries(secretRes.stdout)) {
+			issues.push({
+				detail: "global sbx secrets detected",
+				hint: "Remove global sbx secrets ('sbx secret rm --global <name>') or scope them per-sandbox.",
+				refused: true,
+			});
+		}
+
+		if (issues.length > 0) {
+			const detailSummary = issues.map((issue) => issue.detail).join("; ");
+			const suffix = issues.some((issue) => issue.refused) ? "; sandboxes will be refused" : "";
 			return {
 				id: "sandbox",
 				label: "Agent sandbox",
 				status: "warn",
-				detail: `${versionLine} (could not inspect global sbx secrets)`,
-				hint: "Verify sbx authentication/daemon status with 'sbx secret ls --global --json'.",
+				detail: `${versionLine} (${detailSummary}${suffix})`,
+				hint: issues.map((issue) => issue.hint).join(" "),
 			};
 		}
 
