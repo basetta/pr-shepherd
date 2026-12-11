@@ -8,6 +8,28 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-11
+
+### Fixed
+
+- **preflight:** Check sbx SSH forwarding settings in doctor ([`37c70a3`](https://github.com/basetta/pr-shepherd/commit/37c70a30b7c98ca07f761525f065ac0628a41875))
+
+### Changed
+
+- **tui:** Split palette, events/modals, and table view modules ([`15697ed`](https://github.com/basetta/pr-shepherd/commit/15697eddbe32f058cfbe4488600e84f9c8306cc8))
+- **shepherd:** Extract PrShepherd.open bootstrap into src/shepherd/open.ts ([`8b7961f`](https://github.com/basetta/pr-shepherd/commit/8b7961f23d7efb0951e083c164cdc49ca7e8a7f1))
+- **models:** Split src/pi-models.ts into focused modules behind barrel ([`6758a23`](https://github.com/basetta/pr-shepherd/commit/6758a233cd524716bb7dbc1ce6a6b2489a3e252b))
+
+### Documentation
+
+- **readme:** Clarify sbx setup, host-side push, and --sandbox off ([`bac2fda`](https://github.com/basetta/pr-shepherd/commit/bac2fdab51db71a5b7b3004ba616f8677625a213))
+- **plans:** Prune completed Phase 1-6 plans and mark Phase 7 complete ([`1bdca7a`](https://github.com/basetta/pr-shepherd/commit/1bdca7a12fd948e8968ea0bd733706610e533711))
+- **development:** Sync project tree and screenshots output path ([`2a3840f`](https://github.com/basetta/pr-shepherd/commit/2a3840f0452674bd14e60574d0e40487eb1c2a4a))
+- **config:** Document v0.14 provider resolution/overrides and simplify budget docs ([`ab3442e`](https://github.com/basetta/pr-shepherd/commit/ab3442e9b3e8d9322e2b421153fa1cc219883a85))
+- **tui:** Remove duplicate command palette screenshot and tighten intro ([`b0ab426`](https://github.com/basetta/pr-shepherd/commit/b0ab4269e4d465c54cb0628fbcaf5b262320c226))
+- **plans:** Add Phase 7 plan for docs polish and module simplification ([`e48ce33`](https://github.com/basetta/pr-shepherd/commit/e48ce33f25553b510d7e229074df5a2994e4f308))
+- **readme:** Simplify and restructure README ([`026f1c3`](https://github.com/basetta/pr-shepherd/commit/026f1c30840d2142dcbbf220abef7594992a71af))
+
 ## [0.14.0] - 2026-12-10
 
 ### Added
@@ -257,7 +279,8 @@ driven by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 - Split monolithic test/shepherd.test.ts into domain-focused test files ([`07611d3`](https://github.com/basetta/pr-shepherd/commit/07611d3ea1bed693054b671aa37cafbcf5c16d30))
 - Initial Commit ([`90281de`](https://github.com/basetta/pr-shepherd/commit/90281de4b8f73bf498beb717f8d830bd77d0996d))
 
-[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/basetta/pr-shepherd/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/basetta/pr-shepherd/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/basetta/pr-shepherd/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/basetta/pr-shepherd/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/basetta/pr-shepherd/compare/v0.12.0...v0.13.0
